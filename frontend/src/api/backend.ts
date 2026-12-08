@@ -62,9 +62,9 @@ export interface StudioBackend {
   readonly kind: 'remote' | 'offline' | 'hybrid';
   soundFontRequest(): Promise<{ url: string; headers: Record<string, string> }>;
   authStatus(): Promise<AuthStatus>;
-  login(secret: string): Promise<AuthSessionResult>;
-  loginAccount(username: string, password: string): Promise<AuthSessionResult>;
-  registerAccount(username: string, password: string, inviteCode?: string): Promise<AuthSessionResult>;
+  login(secret: string, rememberMe?: boolean): Promise<AuthSessionResult>;
+  loginAccount(username: string, password: string, rememberMe?: boolean): Promise<AuthSessionResult>;
+  registerAccount(username: string, password: string, inviteCode?: string, rememberMe?: boolean): Promise<AuthSessionResult>;
   redeemInviteCode(inviteCode: string): Promise<{ ok: boolean; aiAccess: boolean; username?: string }>;
   logout(): Promise<{ ok: boolean }>;
   systemInfo(): Promise<SystemInfo>;

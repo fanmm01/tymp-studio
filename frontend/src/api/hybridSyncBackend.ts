@@ -122,16 +122,16 @@ export class HybridSyncBackend implements StudioBackend {
     }
   }
 
-  public login(secret: string) {
-    return this.remote.login(secret);
+  public login(secret: string, rememberMe?: boolean) {
+    return this.remote.login(secret, rememberMe);
   }
 
-  public loginAccount(username: string, password: string) {
-    return this.remote.loginAccount(username, password);
+  public loginAccount(username: string, password: string, rememberMe?: boolean) {
+    return this.remote.loginAccount(username, password, rememberMe);
   }
 
-  public registerAccount(username: string, password: string, inviteCode = '') {
-    return this.remote.registerAccount(username, password, inviteCode);
+  public registerAccount(username: string, password: string, inviteCode = '', rememberMe?: boolean) {
+    return this.remote.registerAccount(username, password, inviteCode, rememberMe);
   }
 
   public redeemInviteCode(inviteCode: string) {

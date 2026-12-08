@@ -271,10 +271,22 @@ func (s *HTTPServer) routes() {
 		role := ""
 		aiAccess := !s.svc.Auth.Enabled()
 		allowFull := s.svc.Opts.AllowAIFullAccess
+		rememberMe := false
+		expiresAt := ""
 		if ok && sess != nil {
 			username = sess.Username
 			role = sess.Role
 			aiAccess = sess.AIEnabled || s.svc.Auth.SessionHasAI(sess.ID)
+			rememberMe = sess.RememberMe
+			if !sess.ExpiresAt.IsZero() && sess.ID != "local" && sess.ID != "bearer" {
+				expiresAt = sess.ExpiresAt.UTC().Format(time.RFC3339)
+			}
+			// Keep browser cookie expiry synced when a remembered session slides forward
+			if sess.RememberMe && r.Header.Get("Authorization") == "" {
+				if c, cerr := r.Cookie(auth.CookieName); cerr == nil && c.Value == sess.ID {
+					s.svc.Auth.SetSessionCookie(w, sess)
+				}
+			}
 			if sess.Role == auth.RoleUser {
 				allowFull = false
 			}
@@ -293,6 +305,8 @@ func (s *HTTPServer) routes() {
 			"role":               role,
 			"aiAccess":           aiAccess,
 			"aiInviteConfigured": s.svc.Auth.InviteConfigured(),
+			"rememberMe":         rememberMe,
+			"expiresAt":          expiresAt,
 			"allowAiFullAccess":  allowFull,
 			"elevated":           elev,
 			"elevatedUntil":      elevUntil,
@@ -308,14 +322,16 @@ func (s *HTTPServer) routes() {
 			Username   string `json:"username"`
 			Password   string `json:"password"`
 			InviteCode string `json:"inviteCode"`
-			Mode       string `json:"mode"` // optional: "token" returns session Bearer token for mobile clients
+			Mode       string `json:"mode"`       // optional: "token" returns session Bearer token for mobile clients
+			RememberMe *bool  `json:"rememberMe"` // optional: true => 30-day persisted sliding session
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil {
 			writeErr(w, 400, err)
 			return
 		}
 		tokenMode := strings.EqualFold(strings.TrimSpace(body.Mode), "token")
-		sess, err := s.svc.Auth.Register(auth.ClientIP(r), body.Username, body.Password, body.InviteCode, tokenMode)
+		ttl, _, remember := auth.ResolveSessionTTL(tokenMode, body.RememberMe)
+		sess, err := s.svc.Auth.RegisterWithOptions(auth.ClientIP(r), body.Username, body.Password, body.InviteCode, ttl, remember)
 		if err != nil {
 			code := http.StatusBadRequest
 			errCode := "register_failed"
@@ -346,11 +362,12 @@ func (s *HTTPServer) routes() {
 		// Ensure isolated per-user workspace directory exists immediately on registration.
 		_, _ = s.svc.ForSession(sess)
 		resp := map[string]any{
-			"ok":        true,
-			"expiresAt": sess.ExpiresAt.Format(time.RFC3339),
-			"username":  sess.Username,
-			"role":      sess.Role,
-			"aiAccess":  sess.AIEnabled,
+			"ok":         true,
+			"expiresAt":  sess.ExpiresAt.UTC().Format(time.RFC3339),
+			"rememberMe": sess.RememberMe,
+			"username":   sess.Username,
+			"role":       sess.Role,
+			"aiAccess":   sess.AIEnabled,
 		}
 		if tokenMode {
 			resp["token"] = sess.ID
@@ -366,24 +383,26 @@ func (s *HTTPServer) routes() {
 			return
 		}
 		var body struct {
-			Username string `json:"username"`
-			Password string `json:"password"`
-			Secret   string `json:"secret"`
-			Mode     string `json:"mode"` // optional: "token" returns session Bearer token for cross-origin mobile clients
+			Username   string `json:"username"`
+			Password   string `json:"password"`
+			Secret     string `json:"secret"`
+			Mode       string `json:"mode"`       // optional: "token" returns session Bearer token for cross-origin mobile clients
+			RememberMe *bool  `json:"rememberMe"` // optional: true => 30-day persisted sliding session
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil {
 			writeErr(w, 400, err)
 			return
 		}
 		tokenMode := strings.EqualFold(strings.TrimSpace(body.Mode), "token")
+		ttl, _, remember := auth.ResolveSessionTTL(tokenMode, body.RememberMe)
 		var (
 			sess *auth.Session
 			err  error
 		)
 		if strings.TrimSpace(body.Username) != "" {
-			sess, err = s.svc.Auth.LoginAccount(auth.ClientIP(r), body.Username, body.Password, tokenMode)
+			sess, err = s.svc.Auth.LoginAccountWithOptions(auth.ClientIP(r), body.Username, body.Password, ttl, remember)
 		} else {
-			sess, err = s.svc.Auth.Login(auth.ClientIP(r), body.Secret)
+			sess, err = s.svc.Auth.LoginWithOptions(auth.ClientIP(r), body.Secret, ttl, remember)
 		}
 		if err != nil {
 			code := http.StatusUnauthorized
@@ -396,11 +415,12 @@ func (s *HTTPServer) routes() {
 			return
 		}
 		resp := map[string]any{
-			"ok":        true,
-			"expiresAt": sess.ExpiresAt.Format(time.RFC3339),
-			"username":  sess.Username,
-			"role":      sess.Role,
-			"aiAccess":  sess.AIEnabled,
+			"ok":         true,
+			"expiresAt":  sess.ExpiresAt.UTC().Format(time.RFC3339),
+			"rememberMe": sess.RememberMe,
+			"username":   sess.Username,
+			"role":       sess.Role,
+			"aiAccess":   sess.AIEnabled,
 		}
 		if tokenMode {
 			resp["token"] = sess.ID

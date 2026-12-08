@@ -59,8 +59,32 @@ export function resolveApiConfig(): Promise<DesktopConfig> {
 
 let settings: EngineSettings = loadEngineSettings();
 const listeners = new Set<() => void>();
+const ephemeralTokens = new Map<string, string>();
 let pendingSyncCount = 0;
 let connectionGeneration = 0;
+
+async function readEffectiveToken(profileId: string | null): Promise<string> {
+  if (!profileId) return '';
+  const mem = ephemeralTokens.get(profileId);
+  if (mem !== undefined) return mem;
+  return getProfileToken(profileId);
+}
+
+async function storeProfileToken(profileId: string, token: string, persist: boolean): Promise<void> {
+  if (!token) {
+    ephemeralTokens.delete(profileId);
+    await deleteProfileToken(profileId);
+    return;
+  }
+  if (!persist) {
+    ephemeralTokens.set(profileId, token);
+    // Clear any previously saved persistent token so closing the app forgets the session.
+    await deleteProfileToken(profileId);
+    return;
+  }
+  ephemeralTokens.delete(profileId);
+  await saveProfileToken(profileId, token);
+}
 
 function computeActiveScopeKey(): string {
   if (isWailsDesktopEnv() || settings.mode === 'offline') return DEFAULT_SYNC_SCOPE;
@@ -102,7 +126,7 @@ const remoteBackend = new RemoteDirectBackend(
       return { profileId: 'desktop', baseUrl: '', bearerToken: '', useWasmAccel: false };
     }
     const prof = settings.profiles.find((p) => p.id === settings.activeServerId) ?? null;
-    const token = prof ? await getProfileToken(prof.id) : '';
+    const token = prof ? await readEffectiveToken(prof.id) : '';
     return {
       profileId: prof?.id ?? 'same-origin',
       baseUrl: prof?.url ? normalizeServerUrl(prof.url) : '',
@@ -114,7 +138,7 @@ const remoteBackend = new RemoteDirectBackend(
   },
   async (issuedToken, meta) => {
     if (settings.activeServerId) {
-      await saveProfileToken(settings.activeServerId, issuedToken);
+      await storeProfileToken(settings.activeServerId, issuedToken, meta?.rememberMe !== false);
       const cur = settings.profiles.find((p) => p.id === settings.activeServerId);
       if (cur) {
         const nextKind = meta?.authKind ?? (cur.authKind === 'account' ? 'account' : 'bearer');
@@ -194,10 +218,13 @@ export const engineController = {
     saveEngineSettings(settings);
     notifyEngineChange();
   },
+  getEffectiveToken(profileId: string | null): Promise<string> {
+    return readEffectiveToken(profileId);
+  },
   async upsertProfile(
     profile: ServerProfile,
     token?: string,
-    opts?: { activate?: boolean }
+    opts?: { activate?: boolean; persistToken?: boolean }
   ): Promise<ServerProfile> {
     const clean: ServerProfile = {
       ...profile,
@@ -221,12 +248,13 @@ export const engineController = {
     if (connChanged) connectionGeneration += 1;
     saveEngineSettings(settings);
     if (token !== undefined) {
-      await saveProfileToken(clean.id, token);
+      await storeProfileToken(clean.id, token, opts?.persistToken !== false);
     }
     notifyEngineChange();
     return clean;
   },
   async removeProfile(profileId: string): Promise<void> {
+    ephemeralTokens.delete(profileId);
     await deleteProfileToken(profileId);
     const profiles = settings.profiles.filter((p) => p.id !== profileId);
     const activeServerId = settings.activeServerId === profileId ? (profiles[0]?.id ?? null) : settings.activeServerId;
@@ -257,6 +285,7 @@ export const engineController = {
   async clearActiveSessionToken(): Promise<void> {
     if (isWailsDesktopEnv() || !settings.activeServerId) return;
     const id = settings.activeServerId;
+    ephemeralTokens.delete(id);
     await deleteProfileToken(id);
     settings = {
       ...settings,
@@ -291,10 +320,11 @@ export const api = {
     engineController.syncAuthProfileMeta(res);
     return res;
   },
-  login: (secret: string) => activeBackend().login(secret),
-  loginAccount: (username: string, password: string) => activeBackend().loginAccount(username, password),
-  registerAccount: (username: string, password: string, inviteCode = '') =>
-    activeBackend().registerAccount(username, password, inviteCode),
+  login: (secret: string, rememberMe?: boolean) => activeBackend().login(secret, rememberMe),
+  loginAccount: (username: string, password: string, rememberMe?: boolean) =>
+    activeBackend().loginAccount(username, password, rememberMe),
+  registerAccount: (username: string, password: string, inviteCode = '', rememberMe?: boolean) =>
+    activeBackend().registerAccount(username, password, inviteCode, rememberMe),
   redeemInviteCode: async (inviteCode: string) => {
     const res = await activeBackend().redeemInviteCode(inviteCode);
     if (res.ok && res.aiAccess) {

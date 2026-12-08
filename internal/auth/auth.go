@@ -37,6 +37,7 @@ type Config struct {
 	PasswordHash      string   // format: argon2id$v=19$m=65536,t=3,p=2$<saltB64>$<hashB64>
 	APITokenSHA256    string   // optional hex sha256 of static Bearer token (also serves as AI invite code!)
 	UsersFilePath     string   // optional path to persistent .tymp-users.json for multi-user login/register
+	SessionsFilePath  string   // optional path to persistent .tymp-sessions.json (hashed tokens only, mode 0600)
 	AllowRegister     bool     // whether public POST /api/v1/auth/register is allowed (when UsersFilePath is set)
 	AllowedOrigins    []string // optional explicit WS/CORS origins; empty = same-host only
 	SecureCookie      bool
@@ -50,6 +51,7 @@ type Session struct {
 	Username   string    // empty for legacy admin / bearer / local desktop sessions
 	Role       string    // RoleLocal | RoleAdmin | RoleUser
 	AIEnabled  bool      // true for local, admin, static token, or users who redeemed the invite code
+	RememberMe bool      // true => 30-day sliding session persisted across server restarts
 	CreatedAt  time.Time
 	ExpiresAt  time.Time
 	ElevatedTo time.Time // non-zero & future => unlocked for host-unrestricted AI
@@ -70,6 +72,7 @@ type Manager struct {
 	mu        sync.RWMutex
 	users     map[string]*UserRecord
 	sessions  map[string]*Session
+	persisted map[string]*persistedSession
 	wsTickets map[string]wsTicket
 	rlMu      sync.Mutex
 	buckets   map[string]*bucket
@@ -112,10 +115,14 @@ func NewManager(cfg Config) (*Manager, error) {
 		cfg:       cfg,
 		users:     make(map[string]*UserRecord),
 		sessions:  make(map[string]*Session),
+		persisted: make(map[string]*persistedSession),
 		wsTickets: make(map[string]wsTicket),
 		buckets:   make(map[string]*bucket),
 	}
 	if err := m.loadUsersLocked(); err != nil {
+		return nil, err
+	}
+	if err := m.loadSessionsLocked(); err != nil {
 		return nil, err
 	}
 	return m, nil
@@ -220,6 +227,10 @@ func (m *Manager) VerifySecret(secret string) bool {
 }
 
 func (m *Manager) Login(ip, secret string) (*Session, error) {
+	return m.LoginWithOptions(ip, secret, DefaultSessTTL, false)
+}
+
+func (m *Manager) LoginWithOptions(ip, secret string, ttl time.Duration, rememberMe bool) (*Session, error) {
 	if !m.AllowRate(ip) {
 		return nil, ErrRateLimited
 	}
@@ -230,37 +241,60 @@ func (m *Manager) Login(ip, secret string) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	if ttl <= 0 {
+		ttl = DefaultSessTTL
+	}
 	now := time.Now()
 	s := &Session{
-		ID:        id,
-		Username:  "admin",
-		Role:      RoleAdmin,
-		AIEnabled: true,
-		CreatedAt: now,
-		ExpiresAt: now.Add(DefaultSessTTL),
+		ID:         id,
+		Username:   "admin",
+		Role:       RoleAdmin,
+		AIEnabled:  true,
+		RememberMe: rememberMe,
+		CreatedAt:  now,
+		ExpiresAt:  now.Add(ttl),
 	}
 	m.mu.Lock()
 	m.sessions[id] = s
+	if rememberMe {
+		m.persistSessionLocked(s)
+	}
 	m.mu.Unlock()
 	return s, nil
 }
 
 func (m *Manager) Logout(sid string) {
+	if sid == "" {
+		return
+	}
+	h := HashToken(sid)
 	m.mu.Lock()
 	delete(m.sessions, sid)
+	if _, ok := m.persisted[h]; ok {
+		delete(m.persisted, h)
+		_ = m.saveSessionsLocked()
+	}
 	m.mu.Unlock()
 }
 
 func (m *Manager) SetSessionCookie(w http.ResponseWriter, s *Session) {
-	http.SetCookie(w, &http.Cookie{
+	ck := &http.Cookie{
 		Name:     CookieName,
 		Value:    s.ID,
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 		Secure:   m.cfg.SecureCookie,
-		Expires:  s.ExpiresAt,
-	})
+	}
+	if s.RememberMe {
+		ck.Expires = s.ExpiresAt
+		if sec := int(time.Until(s.ExpiresAt).Seconds()); sec > 0 {
+			ck.MaxAge = sec
+		}
+	} else {
+		ck.Expires = s.ExpiresAt
+	}
+	http.SetCookie(w, ck)
 }
 
 func (m *Manager) ClearSessionCookie(w http.ResponseWriter) {
@@ -287,18 +321,12 @@ func (m *Manager) AuthenticateRequest(r *http.Request) (*Session, bool) {
 				return &Session{ID: "bearer", Username: "admin", Role: RoleAdmin, AIEnabled: true, ExpiresAt: time.Now().Add(time.Hour)}, true
 			}
 		}
-		m.mu.RLock()
-		s, ok := m.sessions[tok]
-		m.mu.RUnlock()
-		if ok && time.Now().Before(s.ExpiresAt) {
+		if s, ok := m.lookupOrHydrateSession(tok); ok {
 			return s, true
 		}
 	}
 	if c, err := r.Cookie(CookieName); err == nil && c.Value != "" {
-		m.mu.RLock()
-		s, ok := m.sessions[c.Value]
-		m.mu.RUnlock()
-		if ok && time.Now().Before(s.ExpiresAt) {
+		if s, ok := m.lookupOrHydrateSession(c.Value); ok {
 			return s, true
 		}
 	}

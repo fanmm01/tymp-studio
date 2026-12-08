@@ -183,6 +183,15 @@ func (m *Manager) VerifyInviteCode(code string) bool {
 // If inviteCode is non-empty, it must match the current server --token; once verified,
 // AIUnlocked is permanently stored on the user account.
 func (m *Manager) Register(ip, rawUsername, password, inviteCode string, mobileTTL bool) (*Session, error) {
+	ttl := DefaultSessTTL
+	if mobileTTL {
+		ttl = DefaultMobileSessTTL
+	}
+	return m.RegisterWithOptions(ip, rawUsername, password, inviteCode, ttl, false)
+}
+
+// RegisterWithOptions creates a new user account with explicit TTL and 30-day persistence policy.
+func (m *Manager) RegisterWithOptions(ip, rawUsername, password, inviteCode string, ttl time.Duration, rememberMe bool) (*Session, error) {
 	if !m.AccountsEnabled() {
 		return nil, ErrAccountsDisabled
 	}
@@ -226,12 +235,11 @@ func (m *Manager) Register(ip, rawUsername, password, inviteCode string, mobileT
 	if err != nil {
 		return nil, err
 	}
+	if ttl <= 0 {
+		ttl = DefaultSessTTL
+	}
 	now := time.Now()
 	nowStr := now.UTC().Format(time.RFC3339)
-	ttl := DefaultSessTTL
-	if mobileTTL {
-		ttl = DefaultMobileSessTTL
-	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -254,19 +262,32 @@ func (m *Manager) Register(ip, rawUsername, password, inviteCode string, mobileT
 		return nil, err
 	}
 	s := &Session{
-		ID:        sid,
-		Username:  username,
-		Role:      RoleUser,
-		AIEnabled: aiUnlocked,
-		CreatedAt: now,
-		ExpiresAt: now.Add(ttl),
+		ID:         sid,
+		Username:   username,
+		Role:       RoleUser,
+		AIEnabled:  aiUnlocked,
+		RememberMe: rememberMe,
+		CreatedAt:  now,
+		ExpiresAt:  now.Add(ttl),
 	}
 	m.sessions[sid] = s
+	if rememberMe {
+		m.persistSessionLocked(s)
+	}
 	return s, nil
 }
 
 // LoginAccount authenticates a registered user by username + password.
 func (m *Manager) LoginAccount(ip, rawUsername, password string, mobileTTL bool) (*Session, error) {
+	ttl := DefaultSessTTL
+	if mobileTTL {
+		ttl = DefaultMobileSessTTL
+	}
+	return m.LoginAccountWithOptions(ip, rawUsername, password, ttl, false)
+}
+
+// LoginAccountWithOptions authenticates a registered user with explicit TTL and 30-day persistence policy.
+func (m *Manager) LoginAccountWithOptions(ip, rawUsername, password string, ttl time.Duration, rememberMe bool) (*Session, error) {
 	if !m.AccountsEnabled() {
 		return nil, ErrAccountsDisabled
 	}
@@ -295,18 +316,18 @@ func (m *Manager) LoginAccount(ip, rawUsername, password string, mobileTTL bool)
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now()
-	ttl := DefaultSessTTL
-	if mobileTTL {
-		ttl = DefaultMobileSessTTL
+	if ttl <= 0 {
+		ttl = DefaultSessTTL
 	}
+	now := time.Now()
 	s := &Session{
-		ID:        sid,
-		Username:  username,
-		Role:      RoleUser,
-		AIEnabled: aiUnlocked,
-		CreatedAt: now,
-		ExpiresAt: now.Add(ttl),
+		ID:         sid,
+		Username:   username,
+		Role:       RoleUser,
+		AIEnabled:  aiUnlocked,
+		RememberMe: rememberMe,
+		CreatedAt:  now,
+		ExpiresAt:  now.Add(ttl),
 	}
 
 	m.mu.Lock()
@@ -316,6 +337,9 @@ func (m *Manager) LoginAccount(ip, rawUsername, password string, mobileTTL bool)
 		_ = m.saveUsersLocked()
 	}
 	m.sessions[sid] = s
+	if rememberMe {
+		m.persistSessionLocked(s)
+	}
 	m.mu.Unlock()
 	return s, nil
 }
@@ -361,6 +385,16 @@ func (m *Manager) RedeemInvite(ip string, sess *Session, inviteCode string) erro
 			if active.Role == RoleUser && active.Username == sess.Username {
 				active.AIEnabled = true
 			}
+		}
+		persistedDirty := false
+		for _, ps := range m.persisted {
+			if ps.Role == RoleUser && ps.Username == sess.Username && !ps.AIEnabled {
+				ps.AIEnabled = true
+				persistedDirty = true
+			}
+		}
+		if persistedDirty {
+			_ = m.saveSessionsLocked()
 		}
 	}
 	sess.AIEnabled = true

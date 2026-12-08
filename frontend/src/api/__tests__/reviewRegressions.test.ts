@@ -42,8 +42,13 @@ import { RemoteDirectBackend, type RemoteTargetConfig } from '../remoteDirectBac
 import {
   DEFAULT_SERVER_PROFILE_ID,
   DEFAULT_SERVER_URL,
+  exchangePasswordForToken,
   loadEngineSettings,
+  loadRememberedAccount,
+  loginAccountForToken,
   normalizeServerUrl,
+  registerAccountForToken,
+  saveRememberedAccount,
 } from '../serverProfiles';
 import type { AstResponse, ProjectMeta } from '../types';
 import { resolveGridPastePayload, TYMP_BUNDLE_MIME } from '../../editor/clipboardPaste';
@@ -110,6 +115,7 @@ class MockTympNode {
   public putDelayGate: (() => Promise<void>) | null = null;
   public putCount = 0;
   public deleteHeaders: Array<string | undefined> = [];
+  public authRequests: Array<{ path: string; body: Record<string, unknown> }> = [];
 
   constructor(public readonly workspaceRoot: string, initialFiles?: Record<string, string>) {
     if (initialFiles) {
@@ -153,16 +159,19 @@ class MockTympNode {
       };
 
       if (url.pathname === '/api/v1/auth/register' && req.method === 'POST') {
-        const body = JSON.parse(await readBody()) as { username?: string; password?: string; inviteCode?: string };
+        const body = JSON.parse(await readBody()) as { username?: string; password?: string; inviteCode?: string; rememberMe?: boolean };
+        this.authRequests.push({ path: url.pathname, body: body as Record<string, unknown> });
         const u = (body.username || '').trim().toLowerCase();
         if (body.inviteCode && body.inviteCode !== 'INVITE-TOK') {
           sendJson(403, { code: 'invalid_invite_code', error: '邀请码无效' });
           return;
         }
+        const rem = body.rememberMe === true;
         sendJson(200, {
           ok: true,
           token: `sess-${u}`,
-          expiresAt: new Date(Date.now() + 86400_000).toISOString(),
+          rememberMe: rem,
+          expiresAt: new Date(Date.now() + (rem ? 30 : 1) * 86400_000).toISOString(),
           username: u,
           role: 'user',
           aiAccess: body.inviteCode === 'INVITE-TOK',
@@ -171,12 +180,15 @@ class MockTympNode {
       }
 
       if (url.pathname === '/api/v1/auth/login' && req.method === 'POST') {
-        const body = JSON.parse(await readBody()) as { username?: string; secret?: string };
+        const body = JSON.parse(await readBody()) as { username?: string; secret?: string; rememberMe?: boolean };
+        this.authRequests.push({ path: url.pathname, body: body as Record<string, unknown> });
         const u = (body.username || 'admin').trim().toLowerCase();
+        const rem = body.rememberMe === true;
         sendJson(200, {
           ok: true,
           token: `sess-${u}`,
-          expiresAt: new Date(Date.now() + 86400_000).toISOString(),
+          rememberMe: rem,
+          expiresAt: new Date(Date.now() + (rem ? 30 : 1) * 86400_000).toISOString(),
           username: u,
           role: body.username ? 'user' : 'admin',
           aiAccess: !body.username,
@@ -997,5 +1009,60 @@ describe('Round-2 cross-layer review regressions (#1-#3, #5-#8, #13-#16)', () =>
     const logged = await remote.loginAccount('bob', 'secret456');
     expect(logged.username).toBe('bob');
     expect(issuedTok).toBe('sess-bob');
+  });
+
+  it('persists remembered username preference without passwords and forwards rememberMe across auth flows', async () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
+      setItem: (k: string, v: string) => { store.set(k, v); },
+      removeItem: (k: string) => { store.delete(k); },
+    });
+
+    // Default: remember enabled, empty username
+    expect(loadRememberedAccount()).toEqual({ remember: true, username: '' });
+
+    saveRememberedAccount(true, '  Alice  ');
+    expect(loadRememberedAccount()).toEqual({ remember: true, username: 'Alice' });
+    const raw = store.get('tymp_remember_account_v1') || '';
+    expect(raw).not.toContain('password');
+
+    // Disabling clears stored username
+    saveRememberedAccount(false, 'Alice');
+    expect(loadRememberedAccount()).toEqual({ remember: false, username: '' });
+
+    // RemoteDirectBackend forwards rememberMe (default true, explicit false) & passes meta.rememberMe
+    const node = await spawnNode('/ws-rem', {});
+    const metaEvents: Array<{ tok: string; rememberMe?: boolean }> = [];
+    const remote = new RemoteDirectBackend(
+      async () => ({
+        profileId: 'srv-rem',
+        baseUrl: node.baseUrl,
+        bearerToken: '',
+        useWasmAccel: true,
+      }),
+      (tok, meta) => {
+        metaEvents.push({ tok, rememberMe: meta?.rememberMe });
+      }
+    );
+
+    await remote.loginAccount('alice', 'pw1'); // default true
+    await remote.loginAccount('bob', 'pw2', false);
+    await remote.registerAccount('carol', 'pw3', '', true);
+    await remote.login('admin-sec', false);
+
+    expect(node.authRequests.map((r) => r.body.rememberMe)).toEqual([true, false, true, false]);
+    expect(metaEvents).toEqual([
+      { tok: 'sess-alice', rememberMe: true },
+      { tok: 'sess-bob', rememberMe: false },
+      { tok: 'sess-carol', rememberMe: true },
+      { tok: 'sess-admin', rememberMe: false },
+    ]);
+
+    // Standalone pairing helpers forward rememberMe
+    const p1 = await loginAccountForToken(node.baseUrl, 'dave', 'pw4', false);
+    const p2 = await registerAccountForToken(node.baseUrl, 'erin', 'pw5', '', true);
+    const p3 = await exchangePasswordForToken(node.baseUrl, 'sec', true);
+    expect([p1.rememberMe, p2.rememberMe, p3.rememberMe]).toEqual([false, true, true]);
   });
 });

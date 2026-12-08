@@ -81,6 +81,7 @@ Tymp Studio 将类 TXT 文本记谱规范（详见 [`docs_rule.md`](docs_rule.md
 - **共享前端 + 纯 C99 WASM 离线核（`tymp-core.wasm`，`262 KB`）**：在手机 Web Worker 中完整离线运行 AST 解析、`MusicXML 4.0` 导入导出（含 `fflate` 解压 `.mxl`）、`tympTools` 与**字节一致的纯 C99 SV2 `v196` `.svp` 导出**，搭配纯 TS 简谱 SVG 与 SMF MIDI 写入器。
 - **多账号登录/注册 + 邀请码解锁 AI**：
   - 服务端开启鉴权后默认开放账号注册（`POST /api/v1/auth/register`，可用 `--disable-register` 关闭；Argon2id 哈希持久化至 `<workspace>/.tymp-users.json`，权限 `0600`，`SafePath` 禁止 API 读取）。
+  - **记住账号（30 天免重复登录）**：登录/注册默认勾选 `rememberMe: true`，签发 **30 天滑动续期会话**（剩余 `< 15` 天自动续满 30 天），服务端仅以 **SHA-256 哈希**原子持久化至 `<workspace>/.tymp-sessions.json`（权限 `0600`，`SafePath` 禁止 API 读取，不存明文 Token，不持久化 Tier 4 提权），`tymp-server` 重启后仍保持登录；取消勾选则仅在本次运行内存中保留 24 小时会话，客户端绝不保存明文密码。
   - 每名注册用户拥有**独立隔离工作区** `<workspace>/users/<username>/`、独立 `ai.Orchestrator` 与独立 WebSocket 事件通道，互不可见、互不覆盖；客户端同步 `scopeKey` 也纳入用户名隔离。
   - 普通账号注册后即可正常联机读写与双向同步（**AI 编曲默认锁定**，服务端全部 `/api/v1/ai/*` 写/查询接口强制返回 `403 ai_invite_required`）。
   - 注册时或登录后在 AI 面板 / 节点管理中输入**邀请码（即服务端 `--token`）**即可通过 `POST /api/v1/auth/redeem-invite` **一次验证、永久解锁**该账号的 AI 辅助编曲（服务端日后更换 `--token` 不影响已解锁账号；普通账号不可提权至 Tier 4 `host-unrestricted`）。

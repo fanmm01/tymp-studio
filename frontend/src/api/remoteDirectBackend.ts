@@ -45,6 +45,7 @@ export interface IssuedTokenMeta {
   role?: string;
   aiAccess?: boolean;
   authKind?: 'bearer' | 'account';
+  rememberMe?: boolean;
 }
 
 export function isWailsDesktopEnv(): boolean {
@@ -180,12 +181,12 @@ export class RemoteDirectBackend implements StudioBackend {
     return this.reqJSON<AuthStatus>('/api/v1/auth/status');
   }
 
-  public async login(secret: string): Promise<AuthSessionResult> {
+  public async login(secret: string, rememberMe = true): Promise<AuthSessionResult> {
     const tgt = await this.getTarget();
     const useTokenMode = Boolean(tgt.baseUrl) || isCapacitorNative();
     const res = await this.reqJSON<AuthSessionResult>('/api/v1/auth/login', {
       method: 'POST',
-      body: JSON.stringify(useTokenMode ? { secret, mode: 'token' } : { secret }),
+      body: JSON.stringify(useTokenMode ? { secret, mode: 'token', rememberMe } : { secret, rememberMe }),
     });
     if (res.token && this.onTokenIssued) {
       await this.onTokenIssued(res.token, {
@@ -193,17 +194,18 @@ export class RemoteDirectBackend implements StudioBackend {
         role: res.role,
         aiAccess: res.aiAccess ?? true,
         authKind: 'bearer',
+        rememberMe: typeof res.rememberMe === 'boolean' ? res.rememberMe : rememberMe,
       });
     }
     return res;
   }
 
-  public async loginAccount(username: string, password: string): Promise<AuthSessionResult> {
+  public async loginAccount(username: string, password: string, rememberMe = true): Promise<AuthSessionResult> {
     const tgt = await this.getTarget();
     const useTokenMode = Boolean(tgt.baseUrl) || isCapacitorNative();
     const payload = useTokenMode
-      ? { username: username.trim(), password, mode: 'token' }
-      : { username: username.trim(), password };
+      ? { username: username.trim(), password, mode: 'token', rememberMe }
+      : { username: username.trim(), password, rememberMe };
     const res = await this.reqJSON<AuthSessionResult>('/api/v1/auth/login', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -214,17 +216,24 @@ export class RemoteDirectBackend implements StudioBackend {
         role: res.role || 'user',
         aiAccess: Boolean(res.aiAccess),
         authKind: 'account',
+        rememberMe: typeof res.rememberMe === 'boolean' ? res.rememberMe : rememberMe,
       });
     }
     return res;
   }
 
-  public async registerAccount(username: string, password: string, inviteCode = ''): Promise<AuthSessionResult> {
+  public async registerAccount(
+    username: string,
+    password: string,
+    inviteCode = '',
+    rememberMe = true
+  ): Promise<AuthSessionResult> {
     const tgt = await this.getTarget();
     const useTokenMode = Boolean(tgt.baseUrl) || isCapacitorNative();
     const payload = {
       username: username.trim(),
       password,
+      rememberMe,
       ...(inviteCode.trim() ? { inviteCode: inviteCode.trim() } : {}),
       ...(useTokenMode ? { mode: 'token' } : {}),
     };
@@ -238,6 +247,7 @@ export class RemoteDirectBackend implements StudioBackend {
         role: res.role || 'user',
         aiAccess: Boolean(res.aiAccess),
         authKind: 'account',
+        rememberMe: typeof res.rememberMe === 'boolean' ? res.rememberMe : rememberMe,
       });
     }
     return res;

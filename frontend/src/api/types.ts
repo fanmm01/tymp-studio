@@ -231,6 +231,8 @@ export interface AuthStatus {
   role?: 'local' | 'admin' | 'user' | '';
   aiAccess?: boolean;
   aiInviteConfigured?: boolean;
+  rememberMe?: boolean;
+  expiresAt?: string;
   allowAiFullAccess: boolean;
   elevated: boolean;
   elevatedUntil: string;
@@ -239,6 +241,7 @@ export interface AuthStatus {
 export interface AuthSessionResult {
   ok: boolean;
   expiresAt: string;
+  rememberMe?: boolean;
   token?: string;
   username?: string;
   role?: 'local' | 'admin' | 'user' | '';

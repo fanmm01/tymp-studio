@@ -138,6 +138,9 @@ func NewService(opts Options) (*Service, error) {
 		if strings.TrimSpace(opts.AuthConfig.UsersFilePath) == "" {
 			opts.AuthConfig.UsersFilePath = filepath.Join(store.Root(), ".tymp-users.json")
 		}
+		if strings.TrimSpace(opts.AuthConfig.SessionsFilePath) == "" {
+			opts.AuthConfig.SessionsFilePath = filepath.Join(store.Root(), ".tymp-sessions.json")
+		}
 		if !opts.DisableRegister {
 			opts.AuthConfig.AllowRegister = true
 		}

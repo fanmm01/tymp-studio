@@ -11,6 +11,7 @@
   - GitHub（备用）：`https://github.com/fanmm01/tymp-studio.git`
 - **多账号与 AI 邀请码机制**：
   - 服务端开启鉴权后**默认开放账号注册**（`"disableRegister": false`），账号持久化在 `/srv/tymp-scores/.tymp-users.json`（Argon2id 哈希，权限 `0600`，API 禁止访问）。
+  - **30 天记住账号会话持久化**：客户端勾选「记住账号」后，服务端仅将 Token 的 **SHA-256 哈希**原子写入 `/srv/tymp-scores/.tymp-sessions.json`（权限 `0600`，API 禁止访问，30 天滑动续期，剩余 `< 15` 天自动续满，绝不落盘明文 Token 或 Tier 4 提权），因此重启/升级 `tymp-server` 不会迫使用户重新登录；主动退出登录会自动删除对应哈希。
   - 注册用户拥有各自独立的 `/srv/tymp-scores/users/<username>/` 工作区与 WebSocket 通道，默认可联机同步但**无 AI 权限**（服务端返回 `403 ai_invite_required`）。
   - 配置文件中的 `"token"`（即 `--token`）即为 **AI 辅助编曲邀请码**；用户注册时填写或登录后在 AI 面板兑换，**一次验证永久有效**（日后轮换 `token` 仅影响新兑换，不影响已解锁账号）。
   - 建议同时设置 `"passwordHash"`（仅管理员私藏，用于管理员登录及可选 Tier 4 提权）与 `"token"`（作为分发给受邀用户的 AI 邀请码）。

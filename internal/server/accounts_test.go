@@ -327,3 +327,133 @@ func TestMultiUserWebSocketEventIsolation(t *testing.T) {
 		t.Fatalf("bob expected own AI event, got: %s", string(msgB))
 	}
 }
+
+func TestRememberMe30DaySessionPersistenceAcrossRestart(t *testing.T) {
+	ws := t.TempDir()
+	const adminPass = "admin-pass-remember-888"
+	const inviteTok = "tymp_remember_invite_secret"
+
+	_, hs1 := newMultiUserServer(t, ws, adminPass, inviteTok, false)
+	h1 := hs1.Handler()
+
+	// 1. Alice registers with rememberMe=true -> ~30-day TTL & persisted hash
+	rRegA := doRec(h1, http.MethodPost, "/api/v1/auth/register", "10.9.1.1", "",
+		`{"username":"alice","password":"alice-password","mode":"token","rememberMe":true}`)
+	if rRegA.Code != 200 {
+		t.Fatalf("alice register failed: %d %s", rRegA.Code, rRegA.Body.String())
+	}
+	var regA struct {
+		OK         bool   `json:"ok"`
+		Token      string `json:"token"`
+		RememberMe bool   `json:"rememberMe"`
+		ExpiresAt  string `json:"expiresAt"`
+		AIAccess   bool   `json:"aiAccess"`
+	}
+	if err := json.Unmarshal(rRegA.Body.Bytes(), &regA); err != nil {
+		t.Fatal(err)
+	}
+	if !regA.OK || regA.Token == "" || !regA.RememberMe || regA.AIAccess {
+		t.Fatalf("unexpected alice register payload: %+v", regA)
+	}
+	expA, err := time.Parse(time.RFC3339, regA.ExpiresAt)
+	if err != nil {
+		t.Fatalf("invalid alice expiresAt %q: %v", regA.ExpiresAt, err)
+	}
+	if rem := time.Until(expA); rem < 29*24*time.Hour || rem > 31*24*time.Hour {
+		t.Fatalf("expected ~30d TTL for alice, got %v", rem)
+	}
+
+	// Verify .tymp-sessions.json exists, stores SHA-256 hash only, NEVER raw token
+	sessPath := filepath.Join(ws, ".tymp-sessions.json")
+	rawSess, err := os.ReadFile(sessPath)
+	if err != nil {
+		t.Fatalf("expected .tymp-sessions.json: %v", err)
+	}
+	if strings.Contains(string(rawSess), regA.Token) {
+		t.Fatal(".tymp-sessions.json must never contain raw bearer token")
+	}
+	if !strings.Contains(string(rawSess), auth.HashToken(regA.Token)) {
+		t.Fatal(".tymp-sessions.json missing alice token SHA-256 hash")
+	}
+
+	// SafePath blocks .tymp-sessions.json and .tmp for both regular user and admin
+	for _, reserved := range []string{".tymp-sessions.json", ".tymp-sessions.json.tmp"} {
+		if rec := doRec(h1, http.MethodGet, "/api/v1/file?path="+reserved+"&raw=1", "10.9.1.1", regA.Token, ""); rec.Code != 403 {
+			t.Fatalf("alice reading %s expected 403, got %d", reserved, rec.Code)
+		}
+		if rec := doRec(h1, http.MethodGet, "/api/v1/file?path="+reserved+"&raw=1", "10.9.1.9", inviteTok, ""); rec.Code != 403 {
+			t.Fatalf("admin reading %s expected 403, got %d", reserved, rec.Code)
+		}
+	}
+
+	// 2. Bob registers with rememberMe=false -> ~24h memory-only session
+	rRegB := doRec(h1, http.MethodPost, "/api/v1/auth/register", "10.9.1.2", "",
+		`{"username":"bob","password":"bob-password","mode":"token","rememberMe":false}`)
+	if rRegB.Code != 200 {
+		t.Fatalf("bob register failed: %d %s", rRegB.Code, rRegB.Body.String())
+	}
+	var regB struct {
+		Token      string `json:"token"`
+		RememberMe bool   `json:"rememberMe"`
+		ExpiresAt  string `json:"expiresAt"`
+	}
+	_ = json.Unmarshal(rRegB.Body.Bytes(), &regB)
+	if regB.RememberMe || regB.Token == "" {
+		t.Fatalf("unexpected bob payload: %+v", regB)
+	}
+	expB, err := time.Parse(time.RFC3339, regB.ExpiresAt)
+	if err != nil {
+		t.Fatalf("invalid bob expiresAt %q: %v", regB.ExpiresAt, err)
+	}
+	if rem := time.Until(expB); rem < 23*time.Hour || rem > 25*time.Hour {
+		t.Fatalf("expected ~24h TTL for bob, got %v", rem)
+	}
+
+	// 3. Full server restart -> alice's SAME token still works; bob's token is rejected (401)
+	_, hs2 := newMultiUserServer(t, ws, adminPass, inviteTok, false)
+	h2 := hs2.Handler()
+
+	rStatA := doRec(h2, http.MethodGet, "/api/v1/auth/status", "10.9.2.1", regA.Token, "")
+	if rStatA.Code != 200 {
+		t.Fatalf("alice status after restart failed: %d %s", rStatA.Code, rStatA.Body.String())
+	}
+	var statA struct {
+		Authenticated bool   `json:"authenticated"`
+		Username      string `json:"username"`
+		RememberMe    bool   `json:"rememberMe"`
+		AIAccess      bool   `json:"aiAccess"`
+		ExpiresAt     string `json:"expiresAt"`
+	}
+	_ = json.Unmarshal(rStatA.Body.Bytes(), &statA)
+	if !statA.Authenticated || statA.Username != "alice" || !statA.RememberMe || statA.AIAccess || statA.ExpiresAt == "" {
+		t.Fatalf("unexpected alice status after restart: %+v", statA)
+	}
+	if rec := doRec(h2, http.MethodGet, "/api/v1/files", "10.9.2.1", regA.Token, ""); rec.Code != 200 {
+		t.Fatalf("alice /files after restart expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doRec(h2, http.MethodGet, "/api/v1/files", "10.9.2.2", regB.Token, ""); rec.Code != 401 {
+		t.Fatalf("bob non-remembered token expected 401 after restart, got %d", rec.Code)
+	}
+
+	// 4. Alice redeems invite code -> restart #3 -> same token now has aiAccess=true
+	if rec := doRec(h2, http.MethodPost, "/api/v1/auth/redeem-invite", "10.9.2.1", regA.Token,
+		`{"inviteCode":"`+inviteTok+`"}`); rec.Code != 200 {
+		t.Fatalf("alice redeem invite failed: %d %s", rec.Code, rec.Body.String())
+	}
+	_, hs3 := newMultiUserServer(t, ws, adminPass, inviteTok, false)
+	h3 := hs3.Handler()
+	rStatA3 := doRec(h3, http.MethodGet, "/api/v1/auth/status", "10.9.3.1", regA.Token, "")
+	if rStatA3.Code != 200 || !strings.Contains(rStatA3.Body.String(), `"aiAccess":true`) {
+		t.Fatalf("alice persisted session expected aiAccess=true after restart: %d %s", rStatA3.Code, rStatA3.Body.String())
+	}
+
+	// 5. Alice logs out -> restart #4 -> token is permanently revoked (401)
+	if rec := doRec(h3, http.MethodPost, "/api/v1/auth/logout", "10.9.3.1", regA.Token, ""); rec.Code != 200 {
+		t.Fatalf("alice logout failed: %d %s", rec.Code, rec.Body.String())
+	}
+	_, hs4 := newMultiUserServer(t, ws, adminPass, inviteTok, false)
+	h4 := hs4.Handler()
+	if rec := doRec(h4, http.MethodGet, "/api/v1/files", "10.9.4.1", regA.Token, ""); rec.Code != 401 {
+		t.Fatalf("alice logged-out token expected 401 after restart, got %d", rec.Code)
+	}
+}

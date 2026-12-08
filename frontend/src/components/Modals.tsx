@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, engineController, type ApiError } from '../api/client';
+import { loadRememberedAccount, saveRememberedAccount } from '../api/serverProfiles';
 import type { Sv2Instance, Sv2PushPlan } from '../api/types';
 import { ServerPairModal } from './ServerPairModal';
 import { useStudioStore } from '../store/studioStore';
@@ -60,8 +61,10 @@ export const LoginScreen: React.FC = () => {
   const accountsEnabled = auth?.accountsEnabled !== false;
   const allowRegister = auth?.allowRegister !== false && accountsEnabled;
 
+  const initialRemember = useMemo(() => loadRememberedAccount(), []);
   const [tab, setTab] = useState<'login' | 'register' | 'secret'>(accountsEnabled ? 'login' : 'secret');
-  const [username, setUsername] = useState('');
+  const [username, setUsername] = useState(initialRemember.username);
+  const [rememberMe, setRememberMe] = useState(initialRemember.remember);
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [inviteCode, setInviteCode] = useState('');
@@ -84,7 +87,8 @@ export const LoginScreen: React.FC = () => {
       if (!secret.trim()) return;
       setBusy(true);
       try {
-        await api.login(secret.trim());
+        await api.login(secret.trim(), rememberMe);
+        saveRememberedAccount(rememberMe, rememberMe ? loadRememberedAccount().username : '');
         await boot();
       } catch (ex) {
         setErr(ex instanceof Error ? ex.message : '认证失败');
@@ -117,7 +121,8 @@ export const LoginScreen: React.FC = () => {
     setBusy(true);
     try {
       if (tab === 'register') {
-        const res = await api.registerAccount(u, password, inviteCode.trim());
+        const res = await api.registerAccount(u, password, inviteCode.trim(), rememberMe);
+        saveRememberedAccount(rememberMe, res.username || u);
         showToast(
           res.aiAccess
             ? `欢迎 @${res.username || u}，已解锁 AI 辅助编曲`
@@ -125,7 +130,8 @@ export const LoginScreen: React.FC = () => {
           'success'
         );
       } else {
-        await api.loginAccount(u, password);
+        const res = await api.loginAccount(u, password, rememberMe);
+        saveRememberedAccount(rememberMe, res.username || u);
       }
       await boot();
     } catch (ex) {
@@ -202,7 +208,8 @@ export const LoginScreen: React.FC = () => {
               <label>用户名</label>
               <input
                 type="text"
-                autoFocus
+                autoFocus={!initialRemember.username}
+                autoComplete="username"
                 autoCapitalize="none"
                 autoCorrect="off"
                 value={username}
@@ -214,6 +221,8 @@ export const LoginScreen: React.FC = () => {
               <label>密码</label>
               <input
                 type="password"
+                autoFocus={Boolean(initialRemember.username)}
+                autoComplete={tab === 'register' ? 'new-password' : 'current-password'}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder={tab === 'register' ? '至少 6 位密码' : '输入账号密码'}
@@ -246,6 +255,31 @@ export const LoginScreen: React.FC = () => {
             )}
           </>
         )}
+
+        <label
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 7,
+            fontSize: 12,
+            color: 'var(--text-secondary)',
+            cursor: 'pointer',
+            userSelect: 'none',
+          }}
+        >
+          <input
+            type="checkbox"
+            checked={rememberMe}
+            onChange={(e) => {
+              const checked = e.target.checked;
+              setRememberMe(checked);
+              if (!checked) saveRememberedAccount(false, '');
+            }}
+          />
+          <span>
+            记住账号（<strong>30 天</strong>免重复登录，仅保存加密会话不存明文密码）
+          </span>
+        </label>
 
         {err && <div style={{ color: 'var(--danger)', fontSize: 12, lineHeight: 1.4 }}>{err}</div>}
 

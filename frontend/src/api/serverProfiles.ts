@@ -75,6 +75,45 @@ export interface EngineSettings {
 }
 
 const STORAGE_KEY = 'tymp_studio_engine_settings_v1';
+const REMEMBER_STORAGE_KEY = 'tymp_remember_account_v1';
+
+export interface RememberedAccountPref {
+  remember: boolean;
+  username: string;
+}
+
+/**
+ * Loads the user's "记住账号 (30天免登录)" preference & last username convenience prefill.
+ * SECURITY: NEVER stores plaintext passwords or session tokens here.
+ */
+export function loadRememberedAccount(): RememberedAccountPref {
+  const fallback: RememberedAccountPref = { remember: true, username: '' };
+  if (typeof localStorage === 'undefined') return fallback;
+  try {
+    const raw = localStorage.getItem(REMEMBER_STORAGE_KEY);
+    if (!raw) return fallback;
+    const p = JSON.parse(raw) as Partial<RememberedAccountPref>;
+    const remember = typeof p.remember === 'boolean' ? p.remember : true;
+    const username = remember && typeof p.username === 'string' ? p.username.trim() : '';
+    return { remember, username };
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * Persists only the boolean remember preference and (when enabled) the username.
+ * Plaintext passwords are NEVER persisted.
+ */
+export function saveRememberedAccount(remember: boolean, username = ''): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    const payload: RememberedAccountPref = remember
+      ? { remember: true, username: username.trim() }
+      : { remember: false, username: '' };
+    localStorage.setItem(REMEMBER_STORAGE_KEY, JSON.stringify(payload));
+  } catch { /* ignore */ }
+}
 
 function defaultMode(): EngineMode {
   if (typeof window === 'undefined') return 'remote';
@@ -240,18 +279,20 @@ export async function pingServer(baseUrl: string, token = ''): Promise<PingResul
 
 export async function exchangePasswordForToken(
   baseUrl: string,
-  secret: string
-): Promise<{ token: string; expiresAt: string; username?: string; role?: string; aiAccess?: boolean }> {
+  secret: string,
+  rememberMe = true
+): Promise<{ token: string; expiresAt: string; rememberMe?: boolean; username?: string; role?: string; aiAccess?: boolean }> {
   const norm = normalizeServerUrl(baseUrl);
   const res = await fetch(`${norm}/api/v1/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ secret, mode: 'token' }),
+    body: JSON.stringify({ secret, mode: 'token', rememberMe }),
   });
   const j = (await res.json().catch(() => ({}))) as {
     ok?: boolean;
     token?: string;
     expiresAt?: string;
+    rememberMe?: boolean;
     username?: string;
     role?: string;
     aiAccess?: boolean;
@@ -260,24 +301,33 @@ export async function exchangePasswordForToken(
   if (!res.ok || !j.token) {
     throw new Error(j.error || `登录失败 (HTTP ${res.status})`);
   }
-  return { token: j.token, expiresAt: j.expiresAt || '', username: j.username, role: j.role, aiAccess: j.aiAccess };
+  return {
+    token: j.token,
+    expiresAt: j.expiresAt || '',
+    rememberMe: typeof j.rememberMe === 'boolean' ? j.rememberMe : rememberMe,
+    username: j.username,
+    role: j.role,
+    aiAccess: j.aiAccess,
+  };
 }
 
 export async function loginAccountForToken(
   baseUrl: string,
   username: string,
-  password: string
-): Promise<{ token: string; expiresAt: string; username: string; role?: string; aiAccess: boolean }> {
+  password: string,
+  rememberMe = true
+): Promise<{ token: string; expiresAt: string; rememberMe?: boolean; username: string; role?: string; aiAccess: boolean }> {
   const norm = normalizeServerUrl(baseUrl);
   const res = await fetch(`${norm}/api/v1/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: username.trim(), password, mode: 'token' }),
+    body: JSON.stringify({ username: username.trim(), password, mode: 'token', rememberMe }),
   });
   const j = (await res.json().catch(() => ({}))) as {
     ok?: boolean;
     token?: string;
     expiresAt?: string;
+    rememberMe?: boolean;
     username?: string;
     role?: string;
     aiAccess?: boolean;
@@ -289,6 +339,7 @@ export async function loginAccountForToken(
   return {
     token: j.token,
     expiresAt: j.expiresAt || '',
+    rememberMe: typeof j.rememberMe === 'boolean' ? j.rememberMe : rememberMe,
     username: j.username || username.trim().toLowerCase(),
     role: j.role,
     aiAccess: Boolean(j.aiAccess),
@@ -299,8 +350,9 @@ export async function registerAccountForToken(
   baseUrl: string,
   username: string,
   password: string,
-  inviteCode = ''
-): Promise<{ token: string; expiresAt: string; username: string; role?: string; aiAccess: boolean }> {
+  inviteCode = '',
+  rememberMe = true
+): Promise<{ token: string; expiresAt: string; rememberMe?: boolean; username: string; role?: string; aiAccess: boolean }> {
   const norm = normalizeServerUrl(baseUrl);
   const res = await fetch(`${norm}/api/v1/auth/register`, {
     method: 'POST',
@@ -310,12 +362,14 @@ export async function registerAccountForToken(
       password,
       inviteCode: inviteCode.trim() || undefined,
       mode: 'token',
+      rememberMe,
     }),
   });
   const j = (await res.json().catch(() => ({}))) as {
     ok?: boolean;
     token?: string;
     expiresAt?: string;
+    rememberMe?: boolean;
     username?: string;
     role?: string;
     aiAccess?: boolean;
@@ -327,6 +381,7 @@ export async function registerAccountForToken(
   return {
     token: j.token,
     expiresAt: j.expiresAt || '',
+    rememberMe: typeof j.rememberMe === 'boolean' ? j.rememberMe : rememberMe,
     username: j.username || username.trim().toLowerCase(),
     role: j.role,
     aiAccess: Boolean(j.aiAccess),

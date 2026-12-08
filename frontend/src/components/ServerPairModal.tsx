@@ -20,12 +20,13 @@ import { api, engineController, type EngineMode, type ServerProfile, type SyncCo
 import {
   DEFAULT_SERVER_URL,
   exchangePasswordForToken,
-  getProfileToken,
+  loadRememberedAccount,
   loginAccountForToken,
   normalizeServerUrl,
   parsePairingString,
   pingServer,
   registerAccountForToken,
+  saveRememberedAccount,
   type PingResult,
 } from '../api/serverProfiles';
 import { isCapacitorNative } from '../platform/mobileBridge';
@@ -62,6 +63,7 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
   const [acctInvite, setAcctInvite] = useState('');
   const [authInput, setAuthInput] = useState('');
   const [authInputKind, setAuthInputKind] = useState<'account-login' | 'account-register' | 'password' | 'token' | 'none'>('account-login');
+  const [rememberMe, setRememberMe] = useState<boolean>(() => loadRememberedAccount().remember);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -99,7 +101,7 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
   };
 
   const handlePing = async (prof: ServerProfile) => {
-    const tok = await getProfileToken(prof.id);
+    const tok = await engineController.getEffectiveToken(prof.id);
     const res = await pingServer(prof.url, tok);
     setPings((prev) => ({ ...prev, [prof.id]: res }));
     if (res.ok) {
@@ -139,6 +141,7 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
       let resolvedUsername: string | undefined;
       let resolvedAiAccess: boolean | undefined;
       let resolvedAuthKind: ServerProfile['authKind'] = 'none';
+      let persistToken = true;
 
       if (authInputKind === 'account-login') {
         if (!acctUser.trim() || !authInput) {
@@ -146,32 +149,38 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
           setBusy(false);
           return;
         }
-        const res = await loginAccountForToken(normUrl, acctUser.trim(), authInput);
+        const res = await loginAccountForToken(normUrl, acctUser.trim(), authInput, rememberMe);
         token = res.token;
         resolvedUsername = res.username;
         resolvedAiAccess = res.aiAccess;
         resolvedAuthKind = 'account';
+        persistToken = res.rememberMe !== false;
+        saveRememberedAccount(rememberMe, res.username || acctUser.trim());
       } else if (authInputKind === 'account-register') {
         if (!acctUser.trim() || !authInput) {
           showToast('请输入要注册的用户名和密码（≥6 位）', 'warn');
           setBusy(false);
           return;
         }
-        const res = await registerAccountForToken(normUrl, acctUser.trim(), authInput, acctInvite.trim());
+        const res = await registerAccountForToken(normUrl, acctUser.trim(), authInput, acctInvite.trim(), rememberMe);
         token = res.token;
         resolvedUsername = res.username;
         resolvedAiAccess = res.aiAccess;
         resolvedAuthKind = 'account';
+        persistToken = res.rememberMe !== false;
+        saveRememberedAccount(rememberMe, res.username || acctUser.trim());
       } else if (authInputKind === 'password' && authInput.trim()) {
-        const res = await exchangePasswordForToken(normUrl, authInput.trim());
+        const res = await exchangePasswordForToken(normUrl, authInput.trim(), rememberMe);
         token = res.token;
         resolvedUsername = res.username;
         resolvedAiAccess = res.aiAccess ?? true;
         resolvedAuthKind = 'bearer';
+        persistToken = res.rememberMe !== false;
       } else if (authInputKind === 'token' && authInput.trim()) {
         token = authInput.trim();
         resolvedAiAccess = true;
         resolvedAuthKind = 'bearer';
+        persistToken = true;
       }
 
       const pr = await pingServer(normUrl, token);
@@ -190,7 +199,7 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
         lastConnectedAt: pr.ok ? new Date().toISOString() : undefined,
       };
       // Do NOT switch active server until unsaved changes check passes!
-      await engineController.upsertProfile(prof, token, { activate: false });
+      await engineController.upsertProfile(prof, token, { activate: false, persistToken });
       setPings((prev) => ({ ...prev, [id]: pr }));
       setName('');
       setUrl('');
@@ -451,15 +460,29 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
                         <div style={{ fontFamily: 'var(--font-mono)', fontSize: 10.5, color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                           {p.url}
                         </div>
-                        {(p.username || (isAct && auth?.authenticated && auth.username)) && (
+                        {(p.username || (isAct && auth?.authenticated && (auth.username || auth.rememberMe))) && (
                           <div style={{ display: 'flex', alignItems: 'center', gap: 5, marginTop: 3, flexWrap: 'wrap' }}>
-                            <span className="badge badge-info" style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-                              <User size={10} /> @{isAct && auth?.username ? auth.username : p.username}
-                            </span>
+                            {(p.username || (isAct && auth?.username)) && (
+                              <span className="badge badge-info" style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                                <User size={10} /> @{isAct && auth?.username ? auth.username : p.username}
+                              </span>
+                            )}
                             {(isAct && typeof auth?.aiAccess === 'boolean' ? auth.aiAccess : p.aiAccess) ? (
                               <span className="badge badge-success">AI 已解锁</span>
                             ) : (
                               <span className="badge badge-warn">AI 未解锁（需邀请码）</span>
+                            )}
+                            {isAct && auth?.authenticated && auth.rememberMe && (
+                              <span
+                                className="badge badge-info"
+                                title={
+                                  auth.expiresAt
+                                    ? `已开启 30 天免登录（滑动续期），当前有效期至 ${new Date(auth.expiresAt).toLocaleString()}`
+                                    : '已开启 30 天免登录（滑动续期）'
+                                }
+                              >
+                                30天免登录
+                              </span>
                             )}
                           </div>
                         )}
@@ -662,6 +685,33 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
                   </div>
                 )}
               </div>
+            )}
+
+            {(authInputKind === 'account-login' || authInputKind === 'account-register' || authInputKind === 'password') && (
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 7,
+                  fontSize: 12,
+                  color: 'var(--text-secondary)',
+                  cursor: 'pointer',
+                  userSelect: 'none',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={rememberMe}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setRememberMe(checked);
+                    if (!checked) saveRememberedAccount(false, '');
+                  }}
+                />
+                <span>
+                  记住账号（<strong>30 天</strong>免重复登录；取消勾选则仅在本次运行内存中有效）
+                </span>
+              </label>
             )}
 
             <button
