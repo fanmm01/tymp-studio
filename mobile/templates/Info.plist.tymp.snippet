@@ -1,0 +1,43 @@
+<!-- Add inside <dict> of mobile/ios/App/App/Info.plist after `npx cap add ios` -->
+<key>UIFileSharingEnabled</key>
+<true/>
+<key>LSSupportsOpeningDocumentsInPlace</key>
+<true/>
+<key>CFBundleDocumentTypes</key>
+<array>
+  <dict>
+    <key>CFBundleTypeName</key>
+    <string>Tymp Score Document</string>
+    <key>LSHandlerRank</key>
+    <string>Owner</string>
+    <key>LSItemContentTypes</key>
+    <array>
+      <string>studio.tymp.score</string>
+    </array>
+  </dict>
+</array>
+<key>UTExportedTypeDeclarations</key>
+<array>
+  <dict>
+    <key>UTTypeIdentifier</key>
+    <string>studio.tymp.score</string>
+    <key>UTTypeDescription</key>
+    <string>Tymp Notation Score (.tymp)</string>
+    <key>UTTypeConformsTo</key>
+    <array>
+      <string>public.utf8-plain-text</string>
+      <string>public.text</string>
+    </array>
+    <key>UTTypeTagSpecification</key>
+    <dict>
+      <key>public.filename-extension</key>
+      <array>
+        <string>tymp</string>
+      </array>
+      <key>public.mime-type</key>
+      <array>
+        <string>text/plain</string>
+      </array>
+    </dict>
+  </dict>
+</array>

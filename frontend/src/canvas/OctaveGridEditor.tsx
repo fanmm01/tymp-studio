@@ -7,15 +7,21 @@ import {
   buildAuxInsertTx,
   buildAuxPopTx,
   buildAuxSegmentTx,
+  buildBatchAuxInsertTx,
+  buildBatchAuxPopTx,
   buildPasteVoiceBundleTx,
   copyVoiceBundle,
   isAuxSym,
   type AuxSym,
+  type VoiceClipboardBundle,
 } from '../editor/auxTransaction';
 import {
   colToMeasureBeat,
+  getActiveTimeSeg,
   getBeatMetrics,
+  getWorkTimeSegs,
   nextBeatCol,
+  nextBeatGroupCol,
   nextHalfBeatCol,
   nextMeasureCol,
   prevBeatCol,
@@ -26,30 +32,87 @@ import {
   detectHeadWidth,
   musicOfLine,
   splitDocLines,
+  type DocOp,
   type Transaction,
 } from '../editor/documentModel';
-import { tokenizeLyricLine } from '../editor/lyricTokenizer';
-import { buildSetNoteLyricTx } from '../editor/lyricTransaction';
+import {
+  inspectInlineLyricDraft,
+  mapClickToLyricOffset,
+  tokenizeLyricLine,
+  type RenderedLyricSlot,
+} from '../editor/lyricTokenizer';
+import { buildInlineLyricCommitTx, buildSetNoteLyricTx } from '../editor/lyricTransaction';
+import {
+  buildBlockSelection,
+  isColSelected,
+  normalizeSelections,
+  selectionBoundingCols,
+  selectionEqual,
+  selectionStats,
+  toggleSelectionRange,
+  type SelectionRange,
+} from '../editor/selectionModel';
 import { getCompletions, type CompletionItem } from '../intellisense/providers';
+import { getVisualViewportBounds, useViewportMode } from '../hooks/useViewportMode';
+import { hapticTap } from '../platform/mobileBridge';
 import { useStudioStore } from '../store/studioStore';
+import { registerGridActionHandler, type GridAction } from './gridActionBus';
+import {
+  stepMomentum,
+  TouchGestureController,
+  type TouchSelectMode,
+} from './touchGestureController';
 
-const GUTTER_W = 154;
+interface InlineLyricState {
+  voiceLine: number;
+  lyricLine: number; // -1 if no lyric line exists yet
+  mode: 'bare' | 'control';
+  segmentIdx: number;
+  segmentStartSlot: number;
+  contentStart: number;
+  contentEnd: number;
+  draft: string;
+  caretOffset: number;
+  initialCaretOffset: number;
+  clickedCol: number;
+  missingLeadingSlots: number;
+  sessionId: number;
+}
+
 const RULER_H = 30;
+const WORK_H = 26;
 const CHORD_H = 26;
-const HEAD_H = 22;
+const HEAD_H = 23;
 const AUX_ROW_H = 18;
 const LYRIC_H = 24;
 const OCT_BAND_H = 24;
 const DIA_STEP_H = 8;
 const CHROM_STEP_H = 7;
 
+const FULLWIDTH_MAP: Record<string, string> = {
+  '。': '.', '．': '.', '‘': "'", '’': "'", '＇': "'",
+  '－': '-', '—': '-', '＋': '+', '＊': '*', '～': '~',
+  '｜': '|', '（': '(', '）': ')', '【': '[', '】': ']',
+  '｛': '{', '｝': '}', '＝': '=', '＿': '_', '　': ' ',
+  '０': '0', '１': '1', '２': '2', '３': '3', '４': '4',
+  '５': '5', '６': '6', '７': '7', '８': '8', '９': '9',
+};
+
+function normalizeFullWidth(ch: string): string {
+  return FULLWIDTH_MAP[ch] ?? ch;
+}
+
 interface LayoutStrip {
-  kind: 'group_head' | 'chord' | 'voice';
+  kind: 'work_banner' | 'group_head' | 'chord' | 'voice';
   line: number; // 1-based physical line (for voice: voice.line)
   groupIdx: number;
   workIdx: number;
   y: number;
   h: number;
+  title?: string;
+  collapsed?: boolean;
+  hiddenVoiceCount?: number;
+  groupHasNotes?: boolean;
   voice?: AstVoice;
   visibleAuxAbove?: number[]; // top-to-bottom (farthest first -> nearest voice)
   visibleAuxBelow?: number[];
@@ -132,13 +195,28 @@ function drawRoundedRect(
   ctx.closePath();
 }
 
-export const OctaveGridEditor: React.FC = () => {
+export interface OctaveGridEditorProps {
+  touchSelectMode?: TouchSelectMode;
+  onChangeTouchSelectMode?: (m: TouchSelectMode) => void;
+}
+
+export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
+  touchSelectMode = 'normal',
+  onChangeTouchSelectMode,
+}) => {
+  const viewport = useViewportMode();
+  const GUTTER_W = viewport.gutterWidth;
+  const isPhone = viewport.layoutTier === 'phone';
+  const isTouchUi = viewport.isCoarsePointer || isPhone;
+  const setColWidth = useStudioStore((s) => s.setColWidth);
+  const updateMixerChannel = useStudioStore((s) => s.updateMixerChannel);
+  const filePath = useStudioStore((s) => s.filePath);
   const content = useStudioStore((s) => s.content);
   const ast = useStudioStore((s) => s.ast);
   const instruments = useStudioStore((s) => s.instruments);
   const meta = useStudioStore((s) => s.meta);
   const caret = useStudioStore((s) => s.caret);
-  const selection = useStudioStore((s) => s.selection);
+  const selections = useStudioStore((s) => s.selections);
   const editMode = useStudioStore((s) => s.editMode);
   const pitchMode = useStudioStore((s) => s.pitchMode);
   const auxMode = useStudioStore((s) => s.auxMode);
@@ -161,7 +239,9 @@ export const OctaveGridEditor: React.FC = () => {
   const activeDiffTurnId = useStudioStore((s) => s.activeDiffTurnId);
 
   const setCaret = useStudioStore((s) => s.setCaret);
-  const setSelection = useStudioStore((s) => s.setSelection);
+  const setSelections = useStudioStore((s) => s.setSelections);
+  const clearSelections = useStudioStore((s) => s.clearSelections);
+  const setSelectionAnchor = useStudioStore((s) => s.setSelectionAnchor);
   const toggleEditMode = useStudioStore((s) => s.toggleEditMode);
   const cyclePitchMode = useStudioStore((s) => s.cyclePitchMode);
   const cycleAuxMode = useStudioStore((s) => s.cycleAuxMode);
@@ -179,20 +259,51 @@ export const OctaveGridEditor: React.FC = () => {
   const togglePlay = useStudioStore((s) => s.togglePlay);
   const setLoopRange = useStudioStore((s) => s.setLoopRange);
   const sendAiPrompt = useStudioStore((s) => s.sendAiPrompt);
+  const collapsedGroups = useStudioStore((s) => s.collapsedGroups);
+  const toggleGroupCollapsed = useStudioStore((s) => s.toggleGroupCollapsed);
+  const gridFocusNonce = useStudioStore((s) => s.gridFocusNonce);
 
   const hostRef = useRef<HTMLDivElement>(null);
+  const lastTouchTsRef = useRef(0);
+  const touchSelectModeRef = useRef<TouchSelectMode>(touchSelectMode);
+  touchSelectModeRef.current = touchSelectMode;
+  const momentumRafRef = useRef<number | null>(null);
+  const momentumVelRef = useRef({ vx: 0, vy: 0 });
+  const scrollRef = useRef({ x: 0, y: 0 });
+  const [gutterPop, setGutterPop] = useState<{ voice: AstVoice; x: number; y: number } | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const imeInputRef = useRef<HTMLInputElement>(null);
+  const composingRef = useRef(false);
+  const keydownDedupRef = useRef<{ ch: string; ts: number }>({ ch: '', ts: 0 });
+  const lastCopiedPlainRef = useRef<string | null>(null);
+  const pastePlainOnlyRef = useRef(false);
+  const pasteHandledTsRef = useRef(0);
+  const [gridFocused, setGridFocused] = useState(false);
   const [size, setSize] = useState({ w: 960, h: 520 });
   const [scrollX, setScrollX] = useState(0);
   const [scrollY, setScrollY] = useState(0);
   const [hoverInfo, setHoverInfo] = useState<{ voiceLine: number; lyricSlot: number; col: number } | null>(null);
   const [lyricPill, setLyricPill] = useState<LyricPillState | null>(null);
+  const [inlineLyric, setInlineLyric] = useState<InlineLyricState | null>(null);
+  const inlineLyricRef = useRef<InlineLyricState | null>(null);
+  inlineLyricRef.current = inlineLyric;
+  const inlineLyricInputRef = useRef<HTMLInputElement>(null);
+  const inlineLyricComposingRef = useRef(false);
+  const inlineLyricCommittingRef = useRef(false);
+  const inlineLyricSeqRef = useRef(0);
   const [acState, setAcState] = useState<{ items: CompletionItem[]; idx: number; x: number; y: number } | null>(null);
   const [segPop, setSegPop] = useState<{ voiceLine: number; col: number; x: number; y: number; text: string } | null>(null);
+  const [meterPop, setMeterPop] = useState<{ headLine: number; col: number; x: number; y: number; text: string } | null>(null);
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; line: number; col: number; voice?: AstVoice } | null>(null);
 
-  const dragSelRef = useRef<{ active: boolean; line: number; anchorCol: number } | null>(null);
+  const dragSelRef = useRef<{
+    active: boolean;
+    anchorLine: number;
+    anchorCol: number;
+    mode: 'replace' | 'add';
+    baseSelections: SelectionRange[];
+    moved: boolean;
+  } | null>(null);
   const prevNoteYRef = useRef<Map<string, number>>(new Map());
   const animNoteRef = useRef<Map<string, { fromY: number; toY: number; startMs: number }>>(new Map());
   const animRafRef = useRef<number | null>(null);
@@ -232,21 +343,49 @@ export const OctaveGridEditor: React.FC = () => {
     gMaxO = Math.min(8, gMaxO + 1);
 
     let maxCol = 64;
-    for (const w of ast.works) if (w.maxCol + 24 > maxCol) maxCol = w.maxCol + 24;
+    for (const w of ast.works ?? []) if (w.maxCol + 48 > maxCol) maxCol = w.maxCol + 48;
     for (const ln of docLines) {
       const idx = ln.indexOf('||');
-      const mLen = idx >= 0 ? ln.length - idx - 2 : ln.length;
-      if (mLen + 20 > maxCol) maxCol = mLen + 20;
+      const m = idx >= 0 ? ln.slice(idx + 2) : ln;
+      // Use trimmed content width ONLY for scrollbar range (never mutates trailing spaces in document!)
+      const mLen = m.trimEnd().length;
+      if (mLen + 48 > maxCol) maxCol = mLen + 48;
     }
+    if (caret.col + 32 > maxCol) maxCol = caret.col + 32;
 
     const strips: LayoutStrip[] = [];
     let y = 6;
-    const groups = ast.groups.length
-      ? ast.groups
-      : [{ index: 0, work: 0, headLine: 1, tailLine: docLines.length, accompSplitLine: -1 }];
+    const collapsedSet = new Set(collapsedGroups);
+    const hasGroups = (ast.groups?.length ?? 0) > 0;
+    const groups = hasGroups ? ast.groups : [];
+    const multiWork = (ast.works?.length ?? 0) > 1;
+    let lastWorkIdx = -1;
 
     for (const g of groups) {
-      // Group head strip
+      // Multi-work divider banner
+      if (multiWork && g.work !== lastWorkIdx) {
+        const wk = ast.works?.find((w) => w.index === g.work);
+        strips.push({
+          kind: 'work_banner',
+          line: g.headLine,
+          groupIdx: g.index,
+          workIdx: g.work,
+          y,
+          h: WORK_H,
+          title: `作品 #${g.work + 1} · ${wk?.title || '未命名'}${wk?.maxMeasure ? ` (${wk.maxMeasure} 小节)` : ''}`,
+        });
+        y += WORK_H + 3;
+        lastWorkIdx = g.work;
+      }
+
+      // Voice rows in this group sorted strictly by physical line ascending (keeps empty LV slot above Harmony!)
+      const gVoices = [...(ast.voices ?? [])]
+        .filter((v) => v.groupIdx === g.index)
+        .sort((a, b) => a.line - b.line);
+      const groupHasNotes = gVoices.some((v) => !v.isEmpty && v.notes.length > 0);
+      const isCollapsed = collapsedSet.has(g.index);
+
+      // Group head strip (clickable to collapse/expand)
       if (g.headLine >= 1 && g.headLine <= docLines.length) {
         strips.push({
           kind: 'group_head',
@@ -255,11 +394,16 @@ export const OctaveGridEditor: React.FC = () => {
           workIdx: g.work,
           y,
           h: HEAD_H,
+          collapsed: isCollapsed,
+          hiddenVoiceCount: gVoices.length,
+          groupHasNotes,
         });
-        y += HEAD_H + 2;
+        y += HEAD_H + (isCollapsed ? 6 : 2);
       }
+      if (isCollapsed) continue;
+
       // Chord rows in this group
-      const chordRows = ast.rows.filter((r) => r.groupIdx === g.index && r.role === 'chord');
+      const chordRows = (ast.rows ?? []).filter((r) => r.groupIdx === g.index && r.role === 'chord');
       for (const cr of chordRows) {
         strips.push({
           kind: 'chord',
@@ -272,8 +416,6 @@ export const OctaveGridEditor: React.FC = () => {
         y += CHORD_H + 2;
       }
 
-      // Voice rows in this group
-      const gVoices = ast.voices.filter((v) => v.groupIdx === g.index);
       for (const v of gVoices) {
         const isActiveVoice =
           caret.line === v.line ||
@@ -396,7 +538,22 @@ export const OctaveGridEditor: React.FC = () => {
     }
 
     return { strips, totalH: Math.max(y + 40, 240), totalCols: maxCol };
-  }, [ast, docLines, auxMode, pitchMode, globalOctaveLock, editMode, caret.line, lyricDrafts]);
+  }, [ast, docLines, auxMode, pitchMode, globalOctaveLock, editMode, caret.line, caret.col, lyricDrafts, collapsedGroups]);
+
+  const focusGrid = useCallback(() => {
+    const el = imeInputRef.current;
+    if (!el) return;
+    if (document.activeElement !== el) {
+      el.focus({ preventScroll: true });
+    }
+  }, []);
+
+  // Return keyboard focus to grid whenever store signals (file open, modal close, toolbar click)
+  useEffect(() => {
+    if (gridFocusNonce === 0) return;
+    const id = requestAnimationFrame(() => focusGrid());
+    return () => cancelAnimationFrame(id);
+  }, [gridFocusNonce, focusGrid]);
 
   // Detect octave/vertical Y shifts and trigger smooth 120ms spring animation (0% CPU when idle!)
   useEffect(() => {
@@ -463,7 +620,7 @@ export const OctaveGridEditor: React.FC = () => {
     if (px < scrollX + 40 || px > scrollX + viewW - 80) {
       setScrollX(Math.max(0, px - viewW * 0.25));
     }
-  }, [playing, playCol, colWidth, size.w, scrollX]);
+  }, [playing, playCol, colWidth, size.w, scrollX, GUTTER_W]);
 
   // Keep caret scrolled into view
   const ensureCaretVisible = useCallback(
@@ -491,7 +648,7 @@ export const OctaveGridEditor: React.FC = () => {
         });
       }
     },
-    [colWidth, layout.strips, size.h, size.w]
+    [colWidth, layout.strips, size.h, size.w, GUTTER_W]
   );
 
   // Locate screen coordinates of caret for floating popups
@@ -515,7 +672,7 @@ export const OctaveGridEditor: React.FC = () => {
       }
       return { x, y };
     },
-    [colWidth, layout.strips, scrollX, scrollY]
+    [colWidth, layout.strips, scrollX, scrollY, GUTTER_W]
   );
 
   // Open LyricPill for a given voice & slot
@@ -711,12 +868,41 @@ export const OctaveGridEditor: React.FC = () => {
     }
 
     // Draw visible strips
+    if (layout.strips.length === 0) {
+      ctx.fillStyle = txtMut;
+      ctx.font = `13px ${fontUi}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(
+        '当前文件尚无乐谱组 — 请点击上方「+ 组/声部」新建段落组，或开启「源码对照」编辑',
+        GUTTER_W + viewW * 0.5,
+        RULER_H + Math.min(viewH * 0.4, 160)
+      );
+    }
+
     for (const s of layout.strips) {
       const sy = RULER_H + s.y - scrollY;
       if (sy + s.h < RULER_H - 10 || sy > H + 10) continue;
 
+      if (s.kind === 'work_banner') {
+        ctx.fillStyle = 'rgba(99, 102, 241, 0.14)';
+        ctx.fillRect(GUTTER_W, sy, viewW, s.h);
+        ctx.strokeStyle = 'rgba(99, 102, 241, 0.42)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(GUTTER_W, sy + s.h - 0.5);
+        ctx.lineTo(W, sy + s.h - 0.5);
+        ctx.stroke();
+        ctx.fillStyle = txtPri;
+        ctx.font = `700 11.5px ${fontUi}`;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(s.title ?? `作品 #${s.workIdx + 1}`, GUTTER_W + 10, sy + s.h * 0.5);
+        continue;
+      }
+
       if (s.kind === 'group_head') {
-        ctx.fillStyle = bgPanel;
+        ctx.fillStyle = s.collapsed ? bgPanelAlt : bgPanel;
         ctx.fillRect(GUTTER_W, sy, viewW, s.h);
         ctx.strokeStyle = borderSub;
         ctx.beginPath();
@@ -724,20 +910,45 @@ export const OctaveGridEditor: React.FC = () => {
         ctx.lineTo(W, sy + s.h);
         ctx.stroke();
 
+        if (s.collapsed) {
+          ctx.font = `11px ${fontUi}`;
+          ctx.fillStyle = txtMut;
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          const tag = s.groupHasNotes
+            ? `已折叠 · ${s.hiddenVoiceCount ?? 0} 个声部（点击展开）`
+            : `空续组 · ${s.hiddenVoiceCount ?? 0} 个空声部槽（点击展开即可直接记谱）`;
+          ctx.fillText(tag, GUTTER_W + 10, sy + s.h * 0.5);
+          continue;
+        }
+
         const raw = musicOfLine(docLines, s.line);
         const headRaw = (docLines[s.line - 1] ?? '').split('||')[0]?.trim() ?? '';
         ctx.font = `11px ${fontMono}`;
-        ctx.fillStyle = txtSec;
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
-        if (headRaw) {
-          ctx.fillText(headRaw, GUTTER_W + 8 - Math.min(scrollX, 0), sy + s.h * 0.5);
+        if (raw.trim().length === 0) {
+          if (headRaw) {
+            ctx.fillStyle = txtMut;
+            ctx.fillText(headRaw, GUTTER_W + 8, sy + s.h * 0.5);
+          }
+        } else {
+          for (let c = visStartCol; c < Math.min(raw.length, visEndCol); c++) {
+            const ch = raw[c];
+            if (ch === ' ') continue;
+            ctx.fillStyle = ch === '|' || ch === '&' ? accent : txtSec;
+            ctx.fillText(ch, GUTTER_W + c * colWidth - scrollX + 4, sy + s.h * 0.5);
+          }
         }
-        for (let c = visStartCol; c < Math.min(raw.length, visEndCol); c++) {
-          const ch = raw[c];
-          if (ch === ' ') continue;
-          ctx.fillStyle = ch === '|' || ch === '&' ? accent : txtSec;
-          ctx.fillText(ch, GUTTER_W + c * colWidth - scrollX + 4, sy + s.h * 0.5);
+        for (const sr of selections) {
+          if (sr.line !== s.line) continue;
+          const sx1 = GUTTER_W + sr.colStart * colWidth - scrollX;
+          const sw = Math.max(colWidth, (sr.colEnd - sr.colStart) * colWidth);
+          ctx.fillStyle = 'rgba(99,102,241,0.22)';
+          ctx.fillRect(sx1, sy + 1, sw, s.h - 2);
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 1;
+          ctx.strokeRect(sx1 + 0.5, sy + 1.5, sw - 1, s.h - 3);
         }
         if (caret.line === s.line) {
           const cx = GUTTER_W + caret.col * colWidth - scrollX;
@@ -795,6 +1006,16 @@ export const OctaveGridEditor: React.FC = () => {
             ctx.fillText(label, px + 7, sy + s.h * 0.5);
           }
         }
+        for (const sr of selections) {
+          if (sr.line !== s.line) continue;
+          const sx1 = GUTTER_W + sr.colStart * colWidth - scrollX;
+          const sw = Math.max(colWidth, (sr.colEnd - sr.colStart) * colWidth);
+          ctx.fillStyle = 'rgba(99,102,241,0.22)';
+          ctx.fillRect(sx1, sy + 1, sw, s.h - 2);
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 1;
+          ctx.strokeRect(sx1 + 0.5, sy + 1.5, sw - 1, s.h - 3);
+        }
         continue;
       }
 
@@ -840,6 +1061,17 @@ export const OctaveGridEditor: React.FC = () => {
           if (ch === ' ') continue;
           ctx.fillStyle = isAuxSym(ch) ? modeAux : ch === '|' || ch === '\\' ? accent : txtSec;
           ctx.fillText(ch, GUTTER_W + c * colWidth - scrollX + colWidth * 0.5, ay + AUX_ROW_H * 0.5);
+        }
+
+        for (const sr of selections) {
+          if (sr.line !== ln) continue;
+          const sx1 = GUTTER_W + sr.colStart * colWidth - scrollX;
+          const sw = Math.max(colWidth, (sr.colEnd - sr.colStart) * colWidth);
+          ctx.fillStyle = 'rgba(99,102,241,0.22)';
+          ctx.fillRect(sx1, ay + 1, sw, AUX_ROW_H - 2);
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 1;
+          ctx.strokeRect(sx1 + 0.5, ay + 1.5, sw - 1, AUX_ROW_H - 3);
         }
 
         if (caret.line === ln) {
@@ -912,18 +1144,29 @@ export const OctaveGridEditor: React.FC = () => {
         }
       }
 
-      // Vertical measure / beat / half-beat grid lines
-      const bm = getBeatMetrics(ast, v.workIdx, visStartCol);
+      // Vertical measure / beat / half-beat grid lines (dynamically switches TimeSeg per column for mid-score |7/8!)
+      const vSegs = getWorkTimeSegs(ast, v.workIdx);
+      let vSegIdx = 0;
+      while (vSegIdx + 1 < vSegs.length && vSegs[vSegIdx + 1].startCol <= visStartCol) vSegIdx++;
       for (let c = visStartCol; c <= visEndCol; c++) {
-        const rel = c - bm.segStart;
+        while (vSegIdx + 1 < vSegs.length && vSegs[vSegIdx + 1].startCol <= c) vSegIdx++;
+        const curSeg = vSegs[vSegIdx];
+        const segStart = curSeg ? curSeg.startCol : 0;
+        const beats = curSeg && curSeg.beats > 0 ? curSeg.beats : 4;
+        const beatType = curSeg && curSeg.beatType > 0 ? curSeg.beatType : 4;
+        const mcols = curSeg && curSeg.mcols > 0 ? curSeg.mcols : Math.max(1, Math.round((16 * beats) / beatType));
+        const beatCols = mcols % beats === 0 ? Math.max(1, mcols / beats) : Math.max(1, Math.round(16 / beatType));
+        const halfBeatCols = Math.max(1, Math.floor(beatCols / 2));
+        const rel = c - segStart;
         if (rel < 0) continue;
-        const isBar = rel % bm.measureCols === 0;
-        const isBeat = !isBar && rel % bm.beatCols === 0;
-        const isHalf = !isBar && !isBeat && bm.halfBeatCols >= 1 && rel % bm.halfBeatCols === 0;
+        const isMeterChange = vSegIdx > 0 && c === segStart;
+        const isBar = isMeterChange || rel % mcols === 0;
+        const isBeat = !isBar && rel % beatCols === 0;
+        const isHalf = !isBar && !isBeat && beatCols >= 2 && rel % halfBeatCols === 0;
         if (!isBar && !isBeat && !isHalf) continue;
         const gx = Math.floor(GUTTER_W + c * colWidth - scrollX) + 0.5;
-        ctx.strokeStyle = isBar ? cBar : isBeat ? cBeat : cHalf;
-        ctx.lineWidth = isBar ? 1.2 : 0.75;
+        ctx.strokeStyle = isMeterChange ? modeAux : isBar ? cBar : isBeat ? cBeat : cHalf;
+        ctx.lineWidth = isMeterChange ? 1.8 : isBar ? 1.2 : 0.75;
         if (isHalf) ctx.setLineDash([2, 3]);
         ctx.beginPath();
         ctx.moveTo(gx, sy);
@@ -944,26 +1187,56 @@ export const OctaveGridEditor: React.FC = () => {
         }
       }
 
-      // Selection range highlight
-      if (selection && selection.line === v.line) {
-        const lo = Math.min(selection.colStart, selection.colEnd);
-        const hi = Math.max(selection.colStart, selection.colEnd);
-        const sx1 = GUTTER_W + lo * colWidth - scrollX;
-        const sx2 = GUTTER_W + hi * colWidth - scrollX;
-        ctx.fillStyle = 'rgba(99, 102, 241, 0.22)';
-        ctx.fillRect(sx1, pTop, Math.max(colWidth, sx2 - sx1), pH);
+      // Multi-selection range highlights (supports Ctrl disjoint + Shift rectangular block)
+      for (const sr of selections) {
+        if (sr.line !== v.line) continue;
+        const sx1 = GUTTER_W + sr.colStart * colWidth - scrollX;
+        const sw = Math.max(colWidth, (sr.colEnd - sr.colStart) * colWidth);
+        ctx.fillStyle = 'rgba(99, 102, 241, 0.24)';
+        ctx.fillRect(sx1, pTop, sw, pH);
         ctx.strokeStyle = accent;
-        ctx.lineWidth = 1;
-        ctx.strokeRect(sx1 + 0.5, pTop + 0.5, Math.max(colWidth, sx2 - sx1) - 1, pH - 1);
+        ctx.lineWidth = 1.2;
+        ctx.strokeRect(sx1 + 0.5, pTop + 0.5, sw - 1, pH - 1);
       }
 
       // Active voice caret column highlight (works on virtual whitespace past EOL!)
       if (caret.line === v.line) {
         const cx = GUTTER_W + caret.col * colWidth - scrollX;
-        ctx.fillStyle = editMode === 'aux-ins' ? 'rgba(245, 158, 11, 0.16)' : 'rgba(99, 102, 241, 0.14)';
+        const cColor = editMode === 'aux-ins' ? modeAux : accent;
+        ctx.fillStyle =
+          editMode === 'aux-ins'
+            ? gridFocused ? 'rgba(245, 158, 11, 0.22)' : 'rgba(245, 158, 11, 0.09)'
+            : gridFocused ? 'rgba(99, 102, 241, 0.20)' : 'rgba(99, 102, 241, 0.08)';
         ctx.fillRect(cx, pTop, colWidth, pH);
-        ctx.fillStyle = editMode === 'aux-ins' ? modeAux : accent;
-        ctx.fillRect(cx, pTop, editMode === 'aux-ins' ? 2.5 : 2, pH);
+        if (gridFocused) {
+          ctx.fillStyle = cColor;
+          ctx.fillRect(cx, pTop, editMode === 'aux-ins' ? 2.8 : 2.2, pH);
+        } else {
+          ctx.save();
+          ctx.strokeStyle = cColor;
+          ctx.setLineDash([3, 3]);
+          ctx.lineWidth = 1.4;
+          ctx.strokeRect(cx + 0.5, pTop + 0.5, colWidth - 1, pH - 1);
+          ctx.restore();
+        }
+      }
+
+      // Subtle watermark inside empty voice slots so users immediately know they can type
+      if (v.isEmpty && voiceRaw.trim().length === 0 && scrollX < 260) {
+        ctx.save();
+        ctx.fillStyle = txtMut;
+        ctx.globalAlpha = 0.55;
+        ctx.font = `11px ${fontUi}`;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(
+          v.isMelody
+            ? '主唱空轨 · 点击任意列键入 1–7 记谱 · Space 插入空格 · Insert 进机动/歌词模式'
+            : '空声部 · 点击任意列键入 1–7 / 标记开始记谱',
+          GUTTER_W + 14 - scrollX,
+          pTop + pH * 0.5
+        );
+        ctx.restore();
       }
 
       // Group chord stem connectors (notes sharing same col)
@@ -1070,6 +1343,12 @@ export const OctaveGridEditor: React.FC = () => {
 
         const isHovered = hoverInfo && hoverInfo.voiceLine === v.line && hoverInfo.lyricSlot === n.lyricSlot && n.lyricSlot >= 0;
         const isAtCaret = caret.line === v.line && caret.col === n.col;
+        const isSelected = isColSelected(selections, v.line, n.col);
+        const liveLyricInfo =
+          inlineLyric && inlineLyric.voiceLine === v.line
+            ? inspectInlineLyricDraft(inlineLyric.draft, inlineLyric.caretOffset, inlineLyric.segmentStartSlot)
+            : null;
+        const isInlineLyricActive = !!(liveLyricInfo && n.lyricSlot >= 0 && n.lyricSlot === liveLyricInfo.activeSlot);
 
         ctx.save();
         if (isGhost) ctx.globalAlpha = 0.42;
@@ -1077,7 +1356,7 @@ export const OctaveGridEditor: React.FC = () => {
         // Duration tail bar
         drawRoundedRect(ctx, nx + 1, ny - pillH * 0.5, nw, pillH, 4.5);
         ctx.fillStyle = fillCol;
-        ctx.globalAlpha = isGhost ? 0.22 : 0.28;
+        ctx.globalAlpha = isGhost ? 0.22 : isSelected ? 0.44 : 0.28;
         ctx.fill();
 
         // Crisp note head capsule
@@ -1087,10 +1366,12 @@ export const OctaveGridEditor: React.FC = () => {
         ctx.fillStyle = fillCol;
         ctx.fill();
 
-        if (isAtCaret || isHovered || diffRing) {
+        if (isInlineLyricActive || isAtCaret || isSelected || isHovered || diffRing) {
           ctx.globalAlpha = 1;
-          ctx.strokeStyle = diffRing || (editMode === 'aux-ins' ? '#fff' : txtPri);
-          ctx.lineWidth = isAtCaret ? 2 : 1.5;
+          ctx.strokeStyle =
+            diffRing ||
+            (isInlineLyricActive ? playheadCol : isSelected ? '#ffffff' : editMode === 'aux-ins' ? '#fff' : txtPri);
+          ctx.lineWidth = isInlineLyricActive ? 2.2 : isAtCaret ? 2 : 1.5;
           drawRoundedRect(ctx, nx + 0.5, ny - pillH * 0.5 - 0.5, nw + 1, pillH + 1, 5);
           ctx.stroke();
         }
@@ -1132,15 +1413,46 @@ export const OctaveGridEditor: React.FC = () => {
         ctx.restore();
       }
 
-      // Draw unrecognized/raw non-note source characters (e.g., mark names, typing in progress) subtly
-      ctx.font = `10px ${fontMono}`;
-      ctx.fillStyle = txtMut;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'bottom';
+      // Draw 0ms optimistic digit capsules while awaiting C-core AST + raw non-note symbols
+      const parsedCols = new Set<number>();
+      for (const n of v.notes) parsedCols.add(n.col);
+      const baseOct = Math.max(s.minOct ?? 1, Math.min(s.maxOct ?? 6, v.octaveBase || 4));
+      const optY =
+        pitchMode === 'octave-band'
+          ? pTop + ((s.maxOct ?? 6) - baseOct) * OCT_BAND_H + OCT_BAND_H * 0.5
+          : pTop + pH * 0.5;
       for (let c = visStartCol; c < Math.min(voiceRaw.length, visEndCol); c++) {
         const ch = voiceRaw[c];
-        if (ch === ' ' || (ch >= '0' && ch <= '9') || ch === '_' || ch === '-') continue;
-        if (/[A-Za-z@~^{}()|]/.test(ch)) {
+        if (ch === ' ') continue;
+        if (ch >= '1' && ch <= '7' && !parsedCols.has(c)) {
+          const ox = GUTTER_W + c * colWidth - scrollX;
+          ctx.save();
+          ctx.globalAlpha = 0.72;
+          drawRoundedRect(ctx, ox + 1, optY - pillH * 0.5, Math.max(colWidth - 2, 16), pillH, 4.5);
+          ctx.fillStyle = vColor;
+          ctx.fill();
+          ctx.fillStyle = theme === 'dark' ? '#0b0e14' : '#ffffff';
+          ctx.font = `700 11px ${fontMono}`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(ch, ox + colWidth * 0.5, optY + 0.5);
+          ctx.restore();
+          continue;
+        }
+        if (ch === '0' && !parsedCols.has(c)) {
+          ctx.fillStyle = txtMut;
+          ctx.font = `500 11px ${fontMono}`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('0', GUTTER_W + c * colWidth - scrollX + colWidth * 0.5, pTop + pH * 0.5);
+          continue;
+        }
+        if ((ch >= '0' && ch <= '9') || ch === '_' || ch === '-') continue;
+        if (/[A-Za-z@~^{}()|+*'.]/.test(ch)) {
+          ctx.font = `10px ${fontMono}`;
+          ctx.fillStyle = txtMut;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'bottom';
           ctx.fillText(ch, GUTTER_W + c * colWidth - scrollX + colWidth * 0.5, pTop + pH - 2);
         }
       }
@@ -1233,6 +1545,49 @@ export const OctaveGridEditor: React.FC = () => {
             }
           }
         }
+        // 0ms live syllable-to-note pairing strip right above the active inline lyric input!
+        if (inlineLyric && inlineLyric.voiceLine === v.line) {
+          const live = inspectInlineLyricDraft(inlineLyric.draft, inlineLyric.caretOffset, inlineLyric.segmentStartSlot);
+          const liveMap = new Map<number, string>();
+          for (const tk of live.tokens) liveMap.set(tk.slot, tk.text);
+          const tagY = Math.max(pTop + 8, pTop + pH - 10);
+          ctx.save();
+          ctx.font = `600 10.5px ${fontUi}`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          for (const n of v.notes) {
+            if (n.lyricSlot < 0 || n.col < visStartCol - 4 || n.col > visEndCol + 4) continue;
+            const isAct = n.lyricSlot === live.activeSlot;
+            const segEndSlot = inlineLyric.segmentStartSlot + live.tokens.length;
+            const inEditedSeg =
+              inlineLyric.mode === 'bare' ||
+              (n.lyricSlot >= inlineLyric.segmentStartSlot && n.lyricSlot <= segEndSlot);
+            const txt = inEditedSeg ? (liveMap.get(n.lyricSlot) ?? (isAct ? '▏' : '')) : (n.lyric ?? '');
+            if (!txt && !isAct) continue;
+            const lx = GUTTER_W + n.col * colWidth - scrollX + colWidth * 0.5;
+            const tw = Math.max(15, ctx.measureText(txt || ' ').width + 6);
+            drawRoundedRect(ctx, lx - tw * 0.5, tagY - 7.5, tw, 15, 3.5);
+            ctx.fillStyle = isAct ? 'rgba(45, 212, 191, 0.28)' : 'rgba(15, 23, 42, 0.62)';
+            ctx.fill();
+            if (isAct) {
+              ctx.strokeStyle = playheadCol;
+              ctx.lineWidth = 1.2;
+              ctx.stroke();
+              const head = noteHeadBySlot.get(n.lyricSlot);
+              if (head) {
+                ctx.beginPath();
+                ctx.setLineDash([2, 2]);
+                ctx.moveTo(lx, tagY - 8);
+                ctx.lineTo(head.x, head.y);
+                ctx.stroke();
+                ctx.setLineDash([]);
+              }
+            }
+            ctx.fillStyle = isAct ? playheadCol : '#f8fafc';
+            ctx.fillText(txt, lx, tagY + 0.5);
+          }
+          ctx.restore();
+        }
       }
 
       // Lane bottom border
@@ -1272,7 +1627,14 @@ export const OctaveGridEditor: React.FC = () => {
     ctx.rect(GUTTER_W, 0, viewW, RULER_H);
     ctx.clip();
 
-    const rBm = getBeatMetrics(ast, 0, visStartCol);
+    const activeVoiceForRuler = ast.voices.find((v) => v.line === caret.line);
+    const activeRowForRuler = ast.rows.find((r) => r.line === caret.line);
+    const activeGrpForRuler = activeRowForRuler ? ast.groups.find((g) => g.index === activeRowForRuler.groupIdx) : undefined;
+    const rulerWorkIdx = activeVoiceForRuler?.workIdx ?? activeGrpForRuler?.work ?? 0;
+    const rSegs = getWorkTimeSegs(ast, rulerWorkIdx);
+    let rSegIdx = 0;
+    while (rSegIdx + 1 < rSegs.length && rSegs[rSegIdx + 1].startCol <= visStartCol) rSegIdx++;
+
     // Loop bracket on ruler
     if (loopEnabled && loopRange[1] > loopRange[0]) {
       const lx1 = GUTTER_W + loopRange[0] * colWidth - scrollX;
@@ -1282,23 +1644,49 @@ export const OctaveGridEditor: React.FC = () => {
     }
 
     for (let c = visStartCol; c <= visEndCol; c++) {
-      const rel = c - rBm.segStart;
+      while (rSegIdx + 1 < rSegs.length && rSegs[rSegIdx + 1].startCol <= c) rSegIdx++;
+      const curSeg = rSegs[rSegIdx];
+      const segStart = curSeg ? curSeg.startCol : 0;
+      const beats = curSeg && curSeg.beats > 0 ? curSeg.beats : 4;
+      const beatType = curSeg && curSeg.beatType > 0 ? curSeg.beatType : 4;
+      const mcols = curSeg && curSeg.mcols > 0 ? curSeg.mcols : Math.max(1, Math.round((16 * beats) / beatType));
+      const beatCols = mcols % beats === 0 ? Math.max(1, mcols / beats) : Math.max(1, Math.round(16 / beatType));
+      const rel = c - segStart;
       if (rel < 0) continue;
       const gx = Math.floor(GUTTER_W + c * colWidth - scrollX) + 0.5;
-      if (rel % rBm.measureCols === 0) {
-        const mb = colToMeasureBeat(ast, 0, c);
-        ctx.strokeStyle = cBar;
+      const isMeterChange = rSegIdx > 0 && c === segStart;
+      if (isMeterChange || rel % mcols === 0) {
+        const mb = colToMeasureBeat(ast, rulerWorkIdx, c);
+        ctx.strokeStyle = isMeterChange ? modeAux : cBar;
+        ctx.lineWidth = isMeterChange ? 1.8 : 1;
         ctx.beginPath();
-        ctx.moveTo(gx, 6);
+        ctx.moveTo(gx, isMeterChange ? 2 : 6);
         ctx.lineTo(gx, RULER_H);
         ctx.stroke();
-        ctx.fillStyle = txtPri;
+        ctx.lineWidth = 1;
+        const mLabel = `M${mb.measure}`;
+        ctx.fillStyle = isMeterChange ? modeAux : txtPri;
         ctx.font = `700 10.5px ${fontMono}`;
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
-        ctx.fillText(`M${mb.measure}`, gx + 4, 15);
-      } else if (rel % rBm.beatCols === 0) {
-        const beatNo = Math.floor((rel % rBm.measureCols) / rBm.beatCols) + 1;
+        ctx.fillText(mLabel, gx + 4, 15);
+        if (isMeterChange && curSeg) {
+          const tsTxt = `${curSeg.beats}/${curSeg.beatType}`;
+          const mW = ctx.measureText(mLabel).width;
+          ctx.font = `700 9.5px ${fontMono}`;
+          const pillW = ctx.measureText(tsTxt).width + 8;
+          const px = gx + 7 + mW;
+          drawRoundedRect(ctx, px, 7, pillW, 15, 3.5);
+          ctx.fillStyle = 'rgba(245, 158, 11, 0.22)';
+          ctx.fill();
+          ctx.strokeStyle = modeAux;
+          ctx.lineWidth = 0.9;
+          ctx.stroke();
+          ctx.fillStyle = modeAux;
+          ctx.fillText(tsTxt, px + 4, 15);
+        }
+      } else if (rel % beatCols === 0) {
+        const beatNo = Math.floor((rel % mcols) / beatCols) + 1;
         ctx.strokeStyle = cBeat;
         ctx.beginPath();
         ctx.moveTo(gx, 18);
@@ -1350,14 +1738,28 @@ export const OctaveGridEditor: React.FC = () => {
       const sy = RULER_H + s.y - scrollY;
       if (sy + s.h < RULER_H - 10 || sy > H + 10) continue;
 
+      if (s.kind === 'work_banner') {
+        ctx.fillStyle = 'rgba(99, 102, 241, 0.22)';
+        ctx.fillRect(0, sy, GUTTER_W, s.h);
+        ctx.fillStyle = accent;
+        ctx.fillRect(0, sy, 4, s.h);
+        ctx.fillStyle = txtPri;
+        ctx.font = `700 10.5px ${fontUi}`;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(`WORK #${s.workIdx + 1}`, 10, sy + s.h * 0.5);
+        continue;
+      }
+
       if (s.kind === 'group_head') {
         ctx.fillStyle = bgPanelAlt;
         ctx.fillRect(0, sy, GUTTER_W, s.h);
-        ctx.fillStyle = txtMut;
+        ctx.fillStyle = s.collapsed ? txtPri : txtMut;
         ctx.font = `600 10px ${fontMono}`;
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
-        ctx.fillText(`GROUP #${s.groupIdx + 1}  L${s.line}`, 10, sy + s.h * 0.5);
+        const arrow = s.collapsed ? '▸' : '▾';
+        ctx.fillText(`${arrow} GROUP #${s.groupIdx + 1}  L${s.line}`, 8, sy + s.h * 0.5);
         continue;
       }
 
@@ -1368,7 +1770,7 @@ export const OctaveGridEditor: React.FC = () => {
         ctx.font = `600 10.5px ${fontUi}`;
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
-        ctx.fillText('和弦 Chords', 10, sy + s.h * 0.5);
+        ctx.fillText(GUTTER_W < 105 ? '和弦' : '和弦 Chords', GUTTER_W < 105 ? 6 : 10, sy + s.h * 0.5);
         ctx.fillStyle = txtMut;
         ctx.font = `9.5px ${fontMono}`;
         ctx.textAlign = 'right';
@@ -1401,24 +1803,44 @@ export const OctaveGridEditor: React.FC = () => {
         ctx.fillText(`aux L${visAbove[i]}`, GUTTER_W - 6, ay + AUX_ROW_H * 0.5);
       }
 
-      // Voice title
-      ctx.fillStyle = txtPri;
+      // Voice title (distinguish bracketed [/*Harmony*/ promoted when LV row above is empty!)
+      const rawHeadTrim = (docLines[v.line - 1] ?? '').split('||')[0]?.trimStart() ?? '';
+      const groupHasExplicitLV = ast.voices.some(
+        (ov) => ov.groupIdx === v.groupIdx && ov.line < v.line && ov.isMelody
+      );
+      const isBracketHarm = rawHeadTrim.startsWith('[') && groupHasExplicitLV;
+      ctx.fillStyle = v.isEmpty ? txtSec : txtPri;
       ctx.font = `600 11.5px ${fontUi}`;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'top';
-      const label = v.isMelody
+      const label = isBracketHarm
+        ? `和声 [L${v.line}]`
+        : v.isMelody
         ? '主唱 Melody'
         : v.isHarmony
         ? `和声 ${v.id || 'H'}`
         : v.nameZh || v.nameEn || v.id || `Voice ${v.index + 1}`;
-      ctx.fillText(label.slice(0, 11), 10, pTop + 5);
+      const maxChars = GUTTER_W <= 90 ? 5 : GUTTER_W <= 124 ? 8 : 11;
+      const compactLabel =
+        GUTTER_W <= 90
+          ? isBracketHarm
+            ? `和[L${v.line}]`
+            : v.isMelody
+            ? '主唱'
+            : v.isHarmony
+            ? `和声`
+            : (v.nameZh || v.id || v.nameEn || `V${v.index + 1}`)
+          : label;
+      ctx.fillText(compactLabel.slice(0, maxChars), GUTTER_W <= 90 ? 6 : 10, pTop + 5);
 
-      ctx.fillStyle = txtMut;
-      ctx.font = `9.5px ${fontMono}`;
+      ctx.fillStyle = v.isEmpty ? modeAux : txtMut;
+      ctx.font = `${GUTTER_W <= 90 ? 8.5 : 9.5}px ${fontMono}`;
       const hiddenAux = v.auxAboveLines.length - visAbove.length;
       ctx.fillText(
-        `L${v.line} >${v.octaveBase}${hiddenAux > 0 ? ` +${hiddenAux}aux` : ''}`,
-        10,
+        GUTTER_W <= 90
+          ? `L${v.line} >${v.octaveBase}`
+          : `L${v.line} >${v.octaveBase}${v.isEmpty ? ' (空)' : ''}${hiddenAux > 0 ? ` +${hiddenAux}aux` : ''}`,
+        GUTTER_W <= 90 ? 6 : 10,
         pTop + 21
       );
 
@@ -1431,8 +1853,8 @@ export const OctaveGridEditor: React.FC = () => {
         for (let o = maxO; o >= minO; o--) {
           const by = pTop + (maxO - o) * OCT_BAND_H;
           ctx.fillStyle = o === 4 ? accent : txtMut;
-          ctx.font = `${o === 4 ? '700' : '500'} 9.5px ${fontMono}`;
-          ctx.fillText(`O${o} ${OCT_ZH[o] ?? ''}`, GUTTER_W - 6, by + OCT_BAND_H * 0.5);
+          ctx.font = `${o === 4 ? '700' : '500'} ${GUTTER_W <= 90 ? 8.5 : 9.5}px ${fontMono}`;
+          ctx.fillText(GUTTER_W <= 90 ? `O${o}` : `O${o} ${OCT_ZH[o] ?? ''}`, GUTTER_W - 4, by + OCT_BAND_H * 0.5);
         }
       } else if (!isPerc && pitchMode === 'chromatic-roll') {
         // Miniature piano-key ticks on right edge of gutter
@@ -1477,7 +1899,11 @@ export const OctaveGridEditor: React.FC = () => {
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
         const dCount = lyricDrafts.filter((d) => d.voiceLine === v.line).length;
-        ctx.fillText(dCount > 0 ? `歌词 (${dCount}草稿)` : '歌词 Lyrics', 10, ly + LYRIC_H * 0.5);
+        ctx.fillText(
+          GUTTER_W <= 90 ? (dCount > 0 ? `词(${dCount})` : '歌词') : dCount > 0 ? `歌词 (${dCount}草稿)` : '歌词 Lyrics',
+          GUTTER_W <= 90 ? 6 : 10,
+          ly + LYRIC_H * 0.5
+        );
       }
 
       ctx.strokeStyle = borderStr;
@@ -1500,21 +1926,152 @@ export const OctaveGridEditor: React.FC = () => {
     ctx.lineTo(GUTTER_W, RULER_H - 0.5);
     ctx.stroke();
 
-    const seg0 = ast.timeSegs?.[0];
+    const curCornerSeg = getActiveTimeSeg(ast, rulerWorkIdx, caret.col);
     ctx.fillStyle = txtSec;
     ctx.font = `700 10.5px ${fontMono}`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    const keyTxt = seg0 ? `${seg0.beats}/${seg0.beatType} · ♩${Math.round(seg0.tempo || 120)}` : '4/4';
-    ctx.fillText(keyTxt, 10, RULER_H * 0.5);
+    const keyTxt = curCornerSeg
+      ? GUTTER_W <= 90
+        ? `${curCornerSeg.beats}/${curCornerSeg.beatType}`
+        : `${curCornerSeg.beats}/${curCornerSeg.beatType} · ♩${Math.round(curCornerSeg.tempo || 120)}`
+      : '4/4';
+    ctx.fillText(keyTxt, GUTTER_W <= 90 ? 6 : 10, RULER_H * 0.5);
     ctx.fillStyle = editMode === 'aux-ins' ? modeAux : accent;
     ctx.textAlign = 'right';
-    ctx.fillText(editMode === 'aux-ins' ? 'AUX-INS' : 'EDIT', GUTTER_W - 8, RULER_H * 0.5);
+    ctx.fillText(
+      GUTTER_W <= 90 ? (editMode === 'aux-ins' ? 'AUX' : 'EDT') : editMode === 'aux-ins' ? 'AUX-INS' : 'EDIT',
+      GUTTER_W - (GUTTER_W <= 90 ? 5 : 8),
+      RULER_H * 0.5
+    );
   }, [
-    ast, docLines, layout, size, scrollX, scrollY, colWidth, caret, selection, editMode,
+    ast, docLines, layout, size, scrollX, scrollY, colWidth, caret, selections, editMode,
     pitchMode, auxMode, showGhostNotes, theme, playCol, loopEnabled, loopRange,
-    hoverInfo, lyricDrafts, diffPair, animTick,
+    hoverInfo, lyricDrafts, diffPair, animTick, gridFocused, inlineLyric, GUTTER_W,
   ]);
+
+  // Visual-order list of selectable lines for Shift rectangular block selection & Up/Down navigation
+  const navLines = useMemo(() => {
+    const out: number[] = [];
+    for (const s of layout.strips) {
+      if (s.kind === 'work_banner') continue;
+      if (s.kind === 'voice') {
+        for (const al of s.visibleAuxAbove ?? []) out.push(al);
+        out.push(s.line);
+      } else if (!s.collapsed) {
+        out.push(s.line);
+      }
+    }
+    return out;
+  }, [layout.strips]);
+
+  // Close inline lyric editor when switching files
+  useEffect(() => {
+    setInlineLyric(null);
+    setMeterPop(null);
+  }, [filePath]);
+
+  // Focus & place exact click cursor inside inline lyric <input> when opened
+  useEffect(() => {
+    if (!inlineLyric) return;
+    const el = inlineLyricInputRef.current;
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    const off = Math.max(0, Math.min(el.value.length, inlineLyric.initialCaretOffset));
+    try {
+      el.setSelectionRange(off, off);
+    } catch { /* ignore */ }
+    // Scroll input horizontally when starting deep inside a long lyric line
+    if (el.value.length > 0 && el.scrollWidth > el.clientWidth) {
+      const ratio = off / el.value.length;
+      el.scrollLeft = Math.max(0, ratio * el.scrollWidth - el.clientWidth * 0.45);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inlineLyric?.sessionId]);
+
+  const commitInlineLyric = useCallback(
+    async (returnFocus = true) => {
+      if (inlineLyricCommittingRef.current) return;
+      const cur = inlineLyricRef.current;
+      if (!cur) return;
+      inlineLyricCommittingRef.current = true;
+      inlineLyricRef.current = null;
+      setInlineLyric(null);
+      try {
+        const st = useStudioStore.getState();
+        if (st.ast) {
+          const res = buildInlineLyricCommitTx(st.content, st.ast, {
+            voiceLine: cur.voiceLine,
+            lyricLine: cur.lyricLine,
+            mode: cur.mode,
+            contentStart: cur.contentStart,
+            contentEnd: cur.contentEnd,
+            nextSegmentText: cur.draft,
+            returnCaret: { line: cur.voiceLine, col: cur.clickedCol },
+          });
+          if (res.tx) {
+            await commitTransaction(res.tx);
+          } else if (res.notice) {
+            showToast(res.notice, 'info');
+          }
+        }
+      } finally {
+        inlineLyricCommittingRef.current = false;
+        if (returnFocus) {
+          window.requestAnimationFrame(() => focusGrid());
+        }
+      }
+    },
+    [commitTransaction, focusGrid, showToast]
+  );
+
+  const openInlineLyricAt = useCallback(
+    (voice: AstVoice, clientX: number, clickedCol: number) => {
+      const rect = hostRef.current?.getBoundingClientRect();
+      const mx = rect ? clientX - rect.left : GUTTER_W + clickedCol * colWidth - scrollX;
+      const st = useStudioStore.getState();
+      const lines = splitDocLines(st.content).lines;
+      const lyrLine = voice.lyricLines[0] ?? -1;
+      const lyrMusic = lyrLine > 0 ? musicOfLine(lines, lyrLine) : '';
+      const measureCtx = canvasRef.current?.getContext('2d');
+      if (measureCtx) {
+        const cs = getComputedStyle(document.documentElement);
+        measureCtx.font = `12px ${cs.getPropertyValue('--font-sans').trim() || 'sans-serif'}`;
+      }
+      const slots: RenderedLyricSlot[] = [];
+      for (const n of voice.notes) {
+        if (n.lyricSlot < 0) continue;
+        const centerX = GUTTER_W + n.col * colWidth - scrollX + colWidth * 0.5;
+        const txt = n.lyric ?? '';
+        const tw = txt && measureCtx ? measureCtx.measureText(txt).width : colWidth * 0.8;
+        const halfW = Math.max(colWidth * 0.5, tw * 0.5 + 3);
+        slots.push({ slot: n.lyricSlot, col: n.col, leftX: centerX - halfW, rightX: centerX + halfW });
+      }
+      const mapped = mapClickToLyricOffset(lyrMusic, mx, slots);
+      setLyricPill(null);
+      setAcState(null);
+      setSegPop(null);
+      setMeterPop(null);
+      const next: InlineLyricState = {
+        voiceLine: voice.line,
+        lyricLine: lyrLine,
+        mode: mapped.mode,
+        segmentIdx: mapped.segmentIdx,
+        segmentStartSlot: mapped.segmentStartSlot,
+        contentStart: mapped.contentStart,
+        contentEnd: mapped.contentEnd,
+        draft: mapped.editableText,
+        caretOffset: mapped.caretOffset,
+        initialCaretOffset: mapped.caretOffset,
+        clickedCol,
+        missingLeadingSlots: mapped.missingLeadingSlots,
+        sessionId: ++inlineLyricSeqRef.current,
+      };
+      inlineLyricRef.current = next;
+      setInlineLyric(next);
+    },
+    [colWidth, scrollX, GUTTER_W]
+  );
 
   // Hit-test pointer coordinates -> physical line, column, zone
   const hitTest = useCallback(
@@ -1528,45 +2085,410 @@ export const OctaveGridEditor: React.FC = () => {
         return { zone: 'ruler' as const, col, line: caret.line };
       }
       const docY = my - RULER_H + scrollY;
+      const inGutter = mx < GUTTER_W;
       for (const s of layout.strips) {
         if (docY >= s.y && docY <= s.y + s.h) {
+          if (s.kind === 'work_banner') {
+            return { zone: 'work_banner' as const, col, line: s.line, strip: s, inGutter };
+          }
           if (s.kind !== 'voice') {
-            return { zone: s.kind, col, line: s.line, strip: s };
+            return { zone: s.kind, col, line: s.line, strip: s, inGutter };
           }
           const v = s.voice!;
           const relY = docY - s.y;
           const visAbove = s.visibleAuxAbove ?? [];
           if (relY < visAbove.length * AUX_ROW_H) {
             const idx = Math.floor(relY / AUX_ROW_H);
-            return { zone: 'aux' as const, col, line: visAbove[idx], voice: v, strip: s };
+            return { zone: 'aux' as const, col, line: visAbove[idx], voice: v, strip: s, inGutter };
           }
           if (s.hasLyricStrip && s.lyricY !== undefined && docY >= s.lyricY) {
-            return { zone: 'lyric' as const, col, line: v.line, voice: v, strip: s };
+            return { zone: 'lyric' as const, col, line: v.line, voice: v, strip: s, inGutter };
           }
-          return { zone: 'voice' as const, col, line: v.line, voice: v, strip: s };
+          return { zone: 'voice' as const, col, line: v.line, voice: v, strip: s, inGutter };
         }
       }
       return null;
     },
-    [caret.line, colWidth, layout.strips, scrollX, scrollY]
+    [caret.line, colWidth, layout.strips, scrollX, scrollY, GUTTER_W]
   );
 
-  // Mouse handlers (click anywhere virtual whitespace + drag select + double-click lyric!)
+  // Keep live scroll mirror for momentum & pinch gesture math
+  scrollRef.current = { x: scrollX, y: scrollY };
+
+  const stopMomentum = useCallback(() => {
+    if (momentumRafRef.current !== null) {
+      cancelAnimationFrame(momentumRafRef.current);
+      momentumRafRef.current = null;
+    }
+    momentumVelRef.current = { vx: 0, vy: 0 };
+  }, []);
+
+  useEffect(() => () => stopMomentum(), [stopMomentum]);
+
+  const touchHandlersRef = useRef<{
+    hitTest: typeof hitTest;
+    commitInlineLyric: typeof commitInlineLyric;
+    openInlineLyricAt: typeof openInlineLyricAt;
+    focusGrid: typeof focusGrid;
+    navLines: number[];
+    layout: typeof layout;
+    size: typeof size;
+    colWidth: number;
+    gutterW: number;
+    isPhone: boolean;
+    typingAudition: boolean;
+  }>({
+    hitTest,
+    commitInlineLyric,
+    openInlineLyricAt,
+    focusGrid,
+    navLines,
+    layout,
+    size,
+    colWidth,
+    gutterW: GUTTER_W,
+    isPhone,
+    typingAudition,
+  });
+  touchHandlersRef.current = {
+    hitTest,
+    commitInlineLyric,
+    openInlineLyricAt,
+    focusGrid,
+    navLines,
+    layout,
+    size,
+    colWidth,
+    gutterW: GUTTER_W,
+    isPhone,
+    typingAudition,
+  };
+
+  const touchCtrl = useMemo(
+    () =>
+      new TouchGestureController({
+        getMode: () => touchSelectModeRef.current,
+        getViewportState: () => {
+          const cur = touchHandlersRef.current;
+          return {
+            scrollX: scrollRef.current.x,
+            scrollY: scrollRef.current.y,
+            colWidth: cur.colWidth,
+            gutterWidth: cur.gutterW,
+            maxScrollX: Math.max(0, cur.layout.totalCols * cur.colWidth - (cur.size.w - cur.gutterW) + 160),
+            maxScrollY: Math.max(0, cur.layout.totalH - (cur.size.h - RULER_H) + 60),
+          };
+        },
+        onTap: (clientX, clientY, mode) => {
+          const cur = touchHandlersRef.current;
+          setCtxMenu(null);
+          setGutterPop(null);
+          const hit = cur.hitTest(clientX, clientY);
+          const hadInline = !!inlineLyricRef.current;
+          if (hadInline) void cur.commitInlineLyric(false);
+          if (!hit) return;
+
+          if (hit.zone === 'lyric' && hit.voice && !hit.inGutter && mode === 'normal') {
+            setCaret({ line: hit.voice.line, col: hit.col });
+            clearSelections();
+            setSelectionAnchor({ line: hit.voice.line, col: hit.col });
+            const tv = hit.voice;
+            const hcol = hit.col;
+            if (hadInline) window.setTimeout(() => cur.openInlineLyricAt(tv, clientX, hcol), 0);
+            else cur.openInlineLyricAt(tv, clientX, hcol);
+            return;
+          }
+
+          if (hit.zone === 'voice' && hit.voice && hit.inGutter && cur.isPhone) {
+            hapticTap('light');
+            setGutterPop({ voice: hit.voice, x: clientX, y: clientY });
+            return;
+          }
+
+          cur.focusGrid();
+          if (hit.zone === 'ruler') {
+            seekPlay(hit.col);
+            return;
+          }
+          if (hit.zone === 'work_banner') return;
+          if (hit.zone === 'group_head' && hit.strip && (hit.inGutter || hit.strip.collapsed)) {
+            toggleGroupCollapsed(hit.strip.groupIdx);
+            return;
+          }
+
+          setAcState(null);
+          setSegPop(null);
+          setMeterPop(null);
+          const st = useStudioStore.getState();
+          const target = { line: hit.line, col: hit.col };
+
+          if (mode === 'add') {
+            hapticTap('light');
+            let base = st.selections;
+            if (base.length === 0 && (st.caret.line !== hit.line || st.caret.col !== hit.col)) {
+              base = [{ line: st.caret.line, colStart: st.caret.col, colEnd: st.caret.col + 1 }];
+            }
+            const nextSels = toggleSelectionRange(base, { line: hit.line, colStart: hit.col, colEnd: hit.col + 1 });
+            setSelections(nextSels, target);
+            setCaret(target);
+          } else {
+            setCaret(target);
+            clearSelections();
+            setSelectionAnchor(target);
+          }
+
+          if (hit.zone === 'voice' && hit.voice && cur.typingAudition) {
+            const n = hit.voice.notes.find((x) => !x.isRest && x.col === hit.col);
+            if (n) {
+              const isPerc = hit.voice.kind === 1 || hit.voice.kind === 2;
+              audioEngine.auditionNote(n.midi, Math.max(0, hit.voice.program - 1), 0.25, 76, isPerc);
+            }
+          }
+        },
+        onLongPress: (clientX, clientY) => {
+          const cur = touchHandlersRef.current;
+          const hit = cur.hitTest(clientX, clientY);
+          if (!hit || hit.zone === 'ruler') return;
+          hapticTap('medium');
+          setGutterPop(null);
+          setCaret({ line: hit.line, col: hit.col });
+          setCtxMenu({ x: clientX, y: clientY, line: hit.line, col: hit.col, voice: hit.voice });
+        },
+        onPan: (dx, dy) => {
+          const cur = touchHandlersRef.current;
+          const maxX = Math.max(0, cur.layout.totalCols * cur.colWidth - (cur.size.w - cur.gutterW) + 160);
+          const maxY = Math.max(0, cur.layout.totalH - (cur.size.h - RULER_H) + 60);
+          setScrollX((x) => {
+            const nx = Math.max(0, Math.min(maxX, x + dx));
+            scrollRef.current.x = nx;
+            return nx;
+          });
+          setScrollY((y) => {
+            const ny = Math.max(0, Math.min(maxY, y + dy));
+            scrollRef.current.y = ny;
+            return ny;
+          });
+        },
+        onMomentumStart: (vx, vy) => {
+          stopMomentum();
+          momentumVelRef.current = { vx, vy };
+          const tick = () => {
+            const cur = touchHandlersRef.current;
+            const maxX = Math.max(0, cur.layout.totalCols * cur.colWidth - (cur.size.w - cur.gutterW) + 160);
+            const maxY = Math.max(0, cur.layout.totalH - (cur.size.h - RULER_H) + 60);
+            const res = stepMomentum(scrollRef.current.x, scrollRef.current.y, momentumVelRef.current, { maxX, maxY });
+            scrollRef.current.x = res.scrollX;
+            scrollRef.current.y = res.scrollY;
+            momentumVelRef.current = { vx: res.vx, vy: res.vy };
+            setScrollX(res.scrollX);
+            setScrollY(res.scrollY);
+            if (res.active) {
+              momentumRafRef.current = requestAnimationFrame(tick);
+            } else {
+              momentumRafRef.current = null;
+            }
+          };
+          momentumRafRef.current = requestAnimationFrame(tick);
+        },
+        onMomentumStop: () => stopMomentum(),
+        onPinch: (nextColWidth, nextScrollX, dy) => {
+          const cur = touchHandlersRef.current;
+          const rounded = Math.max(10, Math.min(34, Math.round(nextColWidth)));
+          if (rounded !== cur.colWidth) setColWidth(rounded);
+          const maxX = Math.max(0, cur.layout.totalCols * rounded - (cur.size.w - cur.gutterW) + 160);
+          const maxY = Math.max(0, cur.layout.totalH - (cur.size.h - RULER_H) + 60);
+          const clampedX = Math.max(0, Math.min(maxX, nextScrollX));
+          scrollRef.current.x = clampedX;
+          setScrollX(clampedX);
+          if (Math.abs(dy) > 0.2) {
+            setScrollY((y) => {
+              const ny = Math.max(0, Math.min(maxY, y + dy));
+              scrollRef.current.y = ny;
+              return ny;
+            });
+          }
+        },
+        onRangeStart: (clientX, clientY) => {
+          const cur = touchHandlersRef.current;
+          const hit = cur.hitTest(clientX, clientY);
+          if (!hit || hit.zone === 'ruler' || hit.zone === 'work_banner') return;
+          hapticTap('light');
+          dragSelRef.current = {
+            active: true,
+            anchorLine: hit.line,
+            anchorCol: hit.col,
+            mode: 'replace',
+            baseSelections: [],
+            moved: false,
+          };
+          setSelectionAnchor({ line: hit.line, col: hit.col });
+          setCaret({ line: hit.line, col: hit.col });
+        },
+        onRangeMove: (clientX, clientY) => {
+          const cur = touchHandlersRef.current;
+          const d = dragSelRef.current;
+          if (!d?.active) return;
+          const hit = cur.hitTest(clientX, clientY);
+          if (!hit || hit.zone === 'ruler' || hit.zone === 'work_banner') return;
+          d.moved = true;
+          const block = buildBlockSelection(
+            { line: d.anchorLine, col: d.anchorCol },
+            { line: hit.line, col: hit.col },
+            cur.navLines,
+            true
+          );
+          setSelections(block);
+          setCaret({ line: hit.line, col: hit.col });
+        },
+        onRangeEnd: () => {
+          if (dragSelRef.current) dragSelRef.current.active = false;
+        },
+      }),
+    [clearSelections, seekPlay, setCaret, setColWidth, setSelectionAnchor, setSelections, stopMomentum, toggleGroupCollapsed]
+  );
+
+  useEffect(() => () => touchCtrl.reset(), [touchCtrl]);
+
+  const onPointerDown = (e: React.PointerEvent) => {
+    if (e.pointerType === 'mouse') return;
+    const tgt = e.target as HTMLElement | null;
+    if (tgt && tgt.closest('[data-tymp-overlay="1"], [data-tymp-inline-lyric-bar="1"], .lyric-pill, .floating-pop')) {
+      return;
+    }
+    lastTouchTsRef.current = performance.now();
+    try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* ignore */ }
+    const rect = hostRef.current?.getBoundingClientRect();
+    touchCtrl.pointerDown(e.pointerId, e.clientX, e.clientY, rect?.left ?? 0, performance.now());
+  };
+
+  const onPointerMove = (e: React.PointerEvent) => {
+    if (e.pointerType === 'mouse') return;
+    lastTouchTsRef.current = performance.now();
+    const rect = hostRef.current?.getBoundingClientRect();
+    touchCtrl.pointerMove(e.pointerId, e.clientX, e.clientY, rect?.left ?? 0, performance.now());
+  };
+
+  const onPointerUp = (e: React.PointerEvent) => {
+    if (e.pointerType === 'mouse') return;
+    lastTouchTsRef.current = performance.now();
+    try { (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+    touchCtrl.pointerUp(e.pointerId, e.clientX, e.clientY, e.type === 'pointercancel', performance.now());
+  };
+
+  // Mouse handlers (virtual whitespace + Ctrl multi-select + Shift block select + single-click inline lyric edit!)
   const onMouseDown = (e: React.MouseEvent) => {
+    if (performance.now() - lastTouchTsRef.current < 500) return;
     setCtxMenu(null);
+    setGutterPop(null);
     if (e.button === 2) return;
-    imeInputRef.current?.focus();
     const hit = hitTest(e.clientX, e.clientY);
+    const hadInline = !!inlineLyricRef.current;
+    if (hadInline) {
+      void commitInlineLyric(false);
+    }
+
+    const ctrl = e.ctrlKey || e.metaKey;
+    const shift = e.shiftKey;
+
+    // Single-click directly on a lyric strip -> open native inline text editing at exact clicked character!
+    if (hit && hit.zone === 'lyric' && hit.voice && !hit.inGutter && !ctrl && !shift) {
+      e.preventDefault();
+      setCaret({ line: hit.voice.line, col: hit.col });
+      clearSelections();
+      setSelectionAnchor({ line: hit.voice.line, col: hit.col });
+      dragSelRef.current = null;
+      const targetVoice = hit.voice;
+      const cx = e.clientX;
+      const hcol = hit.col;
+      if (hadInline) {
+        window.setTimeout(() => openInlineLyricAt(targetVoice, cx, hcol), 0);
+      } else {
+        openInlineLyricAt(targetVoice, cx, hcol);
+      }
+      return;
+    }
+
+    // CRITICAL (R9): prevent Chromium/WebView2 default mousedown from blurring imeInputRef back to body!
+    e.preventDefault();
+    focusGrid();
     if (!hit) return;
     if (hit.zone === 'ruler') {
       seekPlay(hit.col);
       return;
     }
+    if (hit.zone === 'work_banner') {
+      return;
+    }
+    if (hit.zone === 'group_head' && hit.strip && (hit.inGutter || hit.strip.collapsed)) {
+      toggleGroupCollapsed(hit.strip.groupIdx);
+      return;
+    }
     setAcState(null);
     setSegPop(null);
-    setCaret({ line: hit.line, col: hit.col });
-    setSelection(null);
-    dragSelRef.current = { active: true, line: hit.line, anchorCol: hit.col };
+    setMeterPop(null);
+
+    const st = useStudioStore.getState();
+    const target = { line: hit.line, col: hit.col };
+
+    if (shift && ctrl) {
+      // Ctrl+Shift+click: append rectangular block to existing disjoint selections
+      const anchor = st.selectionAnchor ?? st.caret;
+      const block = buildBlockSelection(anchor, target, navLines, true);
+      const merged = normalizeSelections([...st.selections, ...block]);
+      setSelections(merged, anchor);
+      setCaret(target);
+      dragSelRef.current = {
+        active: true,
+        anchorLine: anchor.line,
+        anchorCol: anchor.col,
+        mode: 'add',
+        baseSelections: st.selections,
+        moved: true,
+      };
+    } else if (shift) {
+      // Shift+click: contiguous single-line or multi-line rectangular block selection from anchor
+      const anchor = st.selectionAnchor ?? st.caret;
+      const block = buildBlockSelection(anchor, target, navLines, true);
+      setSelections(block, anchor);
+      setCaret(target);
+      dragSelRef.current = {
+        active: true,
+        anchorLine: anchor.line,
+        anchorCol: anchor.col,
+        mode: 'replace',
+        baseSelections: [],
+        moved: true,
+      };
+    } else if (ctrl) {
+      // Ctrl/Cmd+click: disjoint add/toggle selection (seed previous caret cell when starting from none!)
+      let base = st.selections;
+      if (base.length === 0 && (st.caret.line !== hit.line || st.caret.col !== hit.col)) {
+        base = [{ line: st.caret.line, colStart: st.caret.col, colEnd: st.caret.col + 1 }];
+      }
+      const nextSels = toggleSelectionRange(base, { line: hit.line, colStart: hit.col, colEnd: hit.col + 1 });
+      setSelections(nextSels, target);
+      setCaret(target);
+      dragSelRef.current = {
+        active: true,
+        anchorLine: hit.line,
+        anchorCol: hit.col,
+        mode: 'add',
+        baseSelections: nextSels,
+        moved: false,
+      };
+    } else {
+      setCaret(target);
+      clearSelections();
+      setSelectionAnchor(target);
+      dragSelRef.current = {
+        active: true,
+        anchorLine: hit.line,
+        anchorCol: hit.col,
+        mode: 'replace',
+        baseSelections: [],
+        moved: false,
+      };
+    }
 
     if (hit.zone === 'voice' && hit.voice && typingAudition) {
       const n = hit.voice.notes.find((x) => !x.isRest && x.col === hit.col);
@@ -1579,10 +2501,22 @@ export const OctaveGridEditor: React.FC = () => {
 
   const onMouseMove = (e: React.MouseEvent) => {
     const hit = hitTest(e.clientX, e.clientY);
-    if (dragSelRef.current?.active && hit && hit.zone !== 'ruler') {
-      const a = dragSelRef.current.anchorCol;
-      if (hit.col !== a) {
-        setSelection({ line: dragSelRef.current.line, colStart: Math.min(a, hit.col), colEnd: Math.max(a, hit.col) + 1 });
+    const d = dragSelRef.current;
+    if (d?.active && hit && hit.zone !== 'ruler' && hit.zone !== 'work_banner') {
+      if (hit.col !== d.anchorCol || hit.line !== d.anchorLine || d.moved) {
+        d.moved = true;
+        const block = buildBlockSelection(
+          { line: d.anchorLine, col: d.anchorCol },
+          { line: hit.line, col: hit.col },
+          navLines,
+          true
+        );
+        if (d.mode === 'add') {
+          setSelections(normalizeSelections([...d.baseSelections, ...block]));
+        } else {
+          setSelections(block);
+        }
+        setCaret({ line: hit.line, col: hit.col });
       }
       return;
     }
@@ -1739,10 +2673,132 @@ export const OctaveGridEditor: React.FC = () => {
     ]
   );
 
+  // Shared fresh-state character commit helper (used by BOTH keydown AND IME onChange so rapid typing & Chinese IME never drop chars!)
+  const commitTypedText = useCallback(
+    async (rawText: string) => {
+      if (!rawText) return;
+      for (const rawCh of Array.from(rawText)) {
+        const st = useStudioStore.getState();
+        const curAst = st.ast;
+        if (!curAst) return;
+        const curCaret = st.caret;
+        const curLines = splitDocLines(st.content).lines;
+        const hw = curAst.headWidth > 0 ? curAst.headWidth : detectHeadWidth(curLines);
+        const activeV = curAst.voices.find((v) => v.line === curCaret.line);
+        const ch = normalizeFullWidth(rawCh);
+
+        // AUX-INS mode handling
+        if (st.editMode === 'aux-ins' && activeV) {
+          if (isAuxSym(ch)) {
+            if (st.selections.length > 0) {
+              const { tx, count } = buildBatchAuxInsertTx(st.content, st.selections, ch, curAst, curCaret);
+              if (tx) {
+                await commitTransaction(tx);
+                showToast(`已批量写入 '${ch}'（${count} 处）`, 'success');
+              }
+            } else {
+              await applyAuxSymbol(activeV, curCaret.col, ch);
+            }
+            continue;
+          }
+          if (ch === ' ') {
+            const nc = curCaret.col + 1;
+            setCaret({ line: curCaret.line, col: nc });
+            ensureCaretVisible(curCaret.line, nc);
+            continue;
+          }
+          if (ch === '"' || rawCh === '“' || rawCh === '”' || ch === 'l' || ch === 'L') {
+            const note =
+              activeV.notes.find((n) => n.lyricSlot >= 0 && n.col === curCaret.col) ??
+              activeV.notes.find((n) => n.lyricSlot >= 0 && n.col >= curCaret.col);
+            if (note) openLyricPillAt(activeV, note);
+            else showToast('该位置没有可填词的音符（休止/和弦续音不可填词）', 'warn');
+            return;
+          }
+          if (ch === '|' || ch === '\\' || ch === '@' || ch === '>') {
+            const pos = getCaretScreenPos(activeV.line, curCaret.col, false);
+            setSegPop({
+              voiceLine: activeV.line,
+              col: curCaret.col,
+              x: pos.x,
+              y: pos.y - 38,
+              text: ch === '@' ? '|@[' : ch === '>' ? '|>' : ch,
+            });
+            return;
+          }
+          if ((rawCh.codePointAt(0) ?? 0) >= 0x80) {
+            const note = activeV.notes.find((n) => n.lyricSlot >= 0 && n.col === curCaret.col);
+            if (note) openLyricPillAt(activeV, note, rawText);
+            else showToast('请先将光标移到可填词的音符上再输入中文歌词', 'warn');
+            return;
+          }
+          continue;
+        }
+
+        // EDIT mode handling
+        const code = ch.charCodeAt(0);
+        if (ch.length !== 1 || code < 32 || code >= 127) continue;
+
+        if (ch === ' ') {
+          // User-approved Notepad-style Space: INSERT ' ' pushing subsequent chars right by 1 column, advance 1 grid unit!
+          const tx: Transaction = {
+            label: '插入空格',
+            ops: [{ kind: 'splice_music', line: curCaret.line, start: curCaret.col, deleteCount: 0, insert: ' ', headWidth: hw }],
+            prevCaret: curCaret,
+            nextCaret: { line: curCaret.line, col: curCaret.col + 1 },
+          };
+          await commitTransaction(tx);
+          ensureCaretVisible(curCaret.line, curCaret.col + 1);
+          setAcState(null);
+          continue;
+        }
+
+        const tx: Transaction = {
+          label: `输入 '${ch}'`,
+          ops: [{ kind: 'set_music_char', line: curCaret.line, col: curCaret.col, char: ch, headWidth: hw }],
+          prevCaret: curCaret,
+          nextCaret: { line: curCaret.line, col: curCaret.col + 1 },
+        };
+        const nextAst = await commitTransaction(tx);
+        ensureCaretVisible(curCaret.line, curCaret.col + 1);
+        const latestContent = useStudioStore.getState().content;
+        refreshAutocomplete(curCaret.line, curCaret.col + 1, false, latestContent);
+
+        if (st.typingAudition && activeV && nextAst && ch >= '1' && ch <= '7') {
+          const av = nextAst.voices.find((v) => v.line === curCaret.line);
+          const n = av?.notes.find((x) => !x.isRest && x.col === curCaret.col);
+          if (n) {
+            audioEngine.auditionNote(n.midi, Math.max(0, activeV.program - 1), 0.28, 82, activeV.kind !== 0);
+          }
+        }
+      }
+    },
+    [applyAuxSymbol, commitTransaction, ensureCaretVisible, getCaretScreenPos, openLyricPillAt, refreshAutocomplete, setCaret, showToast]
+  );
+
   // Full Keyboard Handler on the hidden IME input / canvas host
   const handleKeyDown = async (e: React.KeyboardEvent) => {
-    if (e.nativeEvent.isComposing) return;
-    if (!ast) return;
+    if (composingRef.current || e.nativeEvent.isComposing || e.key === 'Process') return;
+    const st = useStudioStore.getState();
+    const curAst = st.ast;
+    if (!curAst) return;
+    const curCaret = st.caret;
+    const curContent = st.content;
+    const curSels = st.selections;
+    const curSel = st.selection;
+    const curLines = splitDocLines(curContent).lines;
+
+    // Play / Pause combo (Shift+Space / Ctrl+Alt+Space / F5) — stopPropagation so window listener doesn't double-toggle
+    if (
+      e.key === 'F5' ||
+      (e.code === 'Space' && e.shiftKey && !e.ctrlKey && !e.altKey) ||
+      (e.code === 'Space' && e.ctrlKey && e.altKey)
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      togglePlay();
+      return;
+    }
 
     // 1) Autocomplete navigation takes priority when open
     if (acState && acState.items.length > 0) {
@@ -1775,9 +2831,9 @@ export const OctaveGridEditor: React.FC = () => {
     }
 
     const ctrl = e.ctrlKey || e.metaKey;
-    const activeVoice = ast.voices.find((v) => v.line === caret.line);
+    const activeVoice = curAst.voices.find((v) => v.line === curCaret.line);
     const workIdx = activeVoice?.workIdx ?? 0;
-    const headWidth = ast.headWidth > 0 ? ast.headWidth : detectHeadWidth(docLines);
+    const headWidth = curAst.headWidth > 0 ? curAst.headWidth : detectHeadWidth(curLines);
 
     // 2) Global IDE shortcuts
     if (ctrl && e.key.toLowerCase() === 's') {
@@ -1815,59 +2871,174 @@ export const OctaveGridEditor: React.FC = () => {
       cycleAuxMode();
       return;
     }
-    if (ctrl && e.code === 'Space') {
+    if (ctrl && !e.altKey && e.code === 'Space') {
       e.preventDefault();
-      refreshAutocomplete(caret.line, caret.col, true);
+      refreshAutocomplete(curCaret.line, curCaret.col, true);
       return;
     }
     if (ctrl && e.key.toLowerCase() === 'l') {
       e.preventDefault();
       if (activeVoice) {
-        const note = activeVoice.notes.find((n) => n.lyricSlot >= 0 && n.col === caret.col)
-          ?? activeVoice.notes.find((n) => n.lyricSlot >= 0 && n.col >= caret.col);
+        const note = activeVoice.notes.find((n) => n.lyricSlot >= 0 && n.col === curCaret.col)
+          ?? activeVoice.notes.find((n) => n.lyricSlot >= 0 && n.col >= curCaret.col);
         if (note) openLyricPillAt(activeVoice, note);
         else showToast('当前位置没有可填词的音符', 'warn');
       }
       return;
     }
 
-    // Copy / Cut / Paste voice bundle (with aux rows!)
-    if (ctrl && (e.key.toLowerCase() === 'c' || e.key.toLowerCase() === 'x')) {
+    if (ctrl && e.key.toLowerCase() === 'a') {
       e.preventDefault();
-      const lo = selection ? Math.min(selection.colStart, selection.colEnd) : caret.col;
-      const hi = selection ? Math.max(selection.colStart, selection.colEnd) : caret.col + 1;
-      const bundle = copyVoiceBundle(content, caret.line, lo, hi, ast);
-      setClipboardBundle(bundle);
-      try {
-        await navigator.clipboard.writeText(bundle.numericSlice);
-      } catch { /* ignore */ }
-      if (e.key.toLowerCase() === 'x') {
-        await commitTransaction({
-          label: `剪切 ${bundle.width} 列`,
-          ops: [{ kind: 'splice_music', line: caret.line, start: lo, deleteCount: bundle.width, insert: ' '.repeat(bundle.width), headWidth }],
-          prevCaret: caret,
-          nextCaret: { line: caret.line, col: lo },
-        });
-      }
-      showToast(`${e.key.toLowerCase() === 'x' ? '已剪切' : '已复制'} ${bundle.width} 列（含 ${bundle.auxAboveSlices.length} 行机动符号）`, 'info');
-      return;
-    }
-    if (ctrl && e.key.toLowerCase() === 'v') {
-      e.preventDefault();
-      if (clipboardBundle) {
-        const includeAux = !e.shiftKey;
-        const tx = buildPasteVoiceBundleTx(content, caret.line, caret.col, clipboardBundle, includeAux, ast);
-        await commitTransaction(tx);
-        showToast(includeAux ? '已粘贴音符及联动机动行' : '已仅粘贴纯数字音符', 'success');
+      // Progressive 3-stage Select All: (1) current line -> (2) current group voices -> (3) current work voices
+      const lineLen = Math.max(1, musicOfLine(curLines, curCaret.line).trimEnd().length);
+      const stage1: SelectionRange[] = [{ line: curCaret.line, colStart: 0, colEnd: lineLen }];
+
+      const curRowMeta = curAst.rows.find((r) => r.line === curCaret.line);
+      const curGroupIdx = activeVoice?.groupIdx ?? curRowMeta?.groupIdx ?? curAst.groups[0]?.index ?? 0;
+      const grpVoices = curAst.voices.filter((v) => v.groupIdx === curGroupIdx);
+      const grpPicked = grpVoices.some((v) => !v.isEmpty) ? grpVoices.filter((v) => !v.isEmpty) : grpVoices;
+      const grpMax = Math.max(
+        1,
+        ...grpPicked.map((v) => musicOfLine(curLines, v.line).trimEnd().length)
+      );
+      const stage2 = normalizeSelections(grpPicked.map((v) => ({ line: v.line, colStart: 0, colEnd: grpMax })));
+
+      const collapsedSet = new Set(st.collapsedGroups);
+      const workVoices = curAst.voices.filter((v) => v.workIdx === workIdx && !collapsedSet.has(v.groupIdx));
+      const workPicked = workVoices.some((v) => !v.isEmpty) ? workVoices.filter((v) => !v.isEmpty) : workVoices;
+      const workMax = Math.max(
+        1,
+        ...workPicked.map((v) => musicOfLine(curLines, v.line).trimEnd().length)
+      );
+      const stage3 = normalizeSelections(workPicked.map((v) => ({ line: v.line, colStart: 0, colEnd: workMax })));
+
+      if (selectionEqual(curSels, stage1) && stage2.length > 0 && !selectionEqual(stage2, stage1)) {
+        setSelections(stage2, { line: stage2[0].line, col: 0 });
+        showToast(
+          `已全选当前组 ${stage2.length} 轨（${grpMax} 列）${!selectionEqual(stage3, stage2) ? ' · 再按 Ctrl+A 扩至全曲' : ''}`,
+          'info'
+        );
+      } else if (
+        (selectionEqual(curSels, stage2) || selectionEqual(curSels, stage1)) &&
+        stage3.length > 0 &&
+        !selectionEqual(stage3, curSels)
+      ) {
+        setSelections(stage3, { line: stage3[0].line, col: 0 });
+        showToast(`已全选当前作品 ${stage3.length} 轨（${workMax} 列）`, 'info');
+      } else {
+        setSelections(stage1, { line: curCaret.line, col: 0 });
+        showToast(
+          `已全选当前行（${lineLen} 列）${stage2.length > 0 && !selectionEqual(stage2, stage1) ? ' · 再按 Ctrl+A 扩至当前组' : ''}`,
+          'info'
+        );
       }
       return;
     }
 
-    // Quick octave shift Alt+Up / Alt+Down
-    if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown') && activeVoice) {
+    // Copy / Cut / Paste voice bundle (supports single-line & multi-line rectangular selections + aux rows!)
+    if (ctrl && (e.key.toLowerCase() === 'c' || e.key.toLowerCase() === 'x')) {
       e.preventDefault();
-      await applyAuxSymbol(activeVoice, caret.col, e.key === 'ArrowUp' ? "'" : '.');
+      const ranges: SelectionRange[] =
+        curSels.length > 0
+          ? curSels
+          : [{ line: curCaret.line, colStart: curCaret.col, colEnd: curCaret.col + 1 }];
+
+      const isCut = e.key.toLowerCase() === 'x';
+      if (ranges.length === 1) {
+        const r = ranges[0];
+        const bundle = copyVoiceBundle(curContent, r.line, r.colStart, r.colEnd, curAst);
+        lastCopiedPlainRef.current = bundle.numericSlice;
+        setClipboardBundle(bundle);
+        try {
+          await navigator.clipboard.writeText(bundle.numericSlice);
+        } catch { /* ignore */ }
+        if (isCut) {
+          await commitTransaction({
+            label: `剪切 ${bundle.width} 列`,
+            ops: [{ kind: 'splice_music', line: r.line, start: r.colStart, deleteCount: bundle.width, insert: ' '.repeat(bundle.width), headWidth }],
+            prevCaret: curCaret,
+            nextCaret: { line: r.line, col: r.colStart },
+          });
+          clearSelections();
+        }
+        showToast(`${isCut ? '已剪切' : '已复制'} ${bundle.width} 列（含 ${bundle.auxAboveSlices.length} 行机动符号）`, 'info');
+      } else {
+        const baseNavIdx = Math.min(
+          ...ranges.map((r) => {
+            const idx = navLines.indexOf(r.line);
+            return idx >= 0 ? idx : 0;
+          })
+        );
+        const baseCol = Math.min(...ranges.map((r) => r.colStart));
+        const multiRows = ranges.map((r) => {
+          const idx = navLines.indexOf(r.line);
+          return {
+            rowOffset: idx >= 0 ? idx - baseNavIdx : 0,
+            colOffset: r.colStart - baseCol,
+            bundle: copyVoiceBundle(curContent, r.line, r.colStart, r.colEnd, curAst),
+          };
+        });
+        const firstB = multiRows[0].bundle;
+        const maxWidth = Math.max(...multiRows.map((m) => m.colOffset + m.bundle.width));
+        const composite: VoiceClipboardBundle = {
+          kind: 'tymp-voice-bundle',
+          width: maxWidth,
+          numericSlice: firstB.numericSlice,
+          auxAboveSlices: firstB.auxAboveSlices,
+          multiRows,
+        };
+        const plainMulti = multiRows.map((m) => m.bundle.numericSlice).join('\n');
+        lastCopiedPlainRef.current = plainMulti;
+        setClipboardBundle(composite);
+        try {
+          await navigator.clipboard.writeText(plainMulti);
+        } catch { /* ignore */ }
+        if (isCut) {
+          const ops: DocOp[] = ranges.map((r) => ({
+            kind: 'splice_music',
+            line: r.line,
+            start: r.colStart,
+            deleteCount: r.colEnd - r.colStart,
+            insert: ' '.repeat(r.colEnd - r.colStart),
+            headWidth,
+          }));
+          await commitTransaction({
+            label: `批量剪切 ${ranges.length} 处`,
+            ops,
+            prevCaret: curCaret,
+            nextCaret: { line: ranges[0].line, col: ranges[0].colStart },
+          });
+          clearSelections();
+        }
+        const stats = selectionStats(ranges);
+        showToast(`${isCut ? '已批量剪切' : '已批量复制'} ${stats.lines} 行 · ${stats.spans} 处（${stats.cols} 列）`, 'info');
+      }
       return;
+    }
+    if (ctrl && e.key.toLowerCase() === 'v') {
+      // Do NOT preventDefault: let the browser dispatch native `paste` so system clipboard updates are always honored (#12).
+      pastePlainOnlyRef.current = e.shiftKey;
+      if (imeInputRef.current) imeInputRef.current.value = '';
+      return;
+    }
+
+    // Quick octave shift Alt+Up / Alt+Down (supports batch multi-selection!)
+    if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+      const sym: AuxSym = e.key === 'ArrowUp' ? "'" : '.';
+      if (curSels.length > 0) {
+        e.preventDefault();
+        const { tx, count } = buildBatchAuxInsertTx(curContent, curSels, sym, curAst, curCaret);
+        if (tx) {
+          await commitTransaction(tx);
+          showToast(`已批量${sym === "'" ? '升' : '降'}八度（${count} 个音符）`, 'success');
+        }
+        return;
+      }
+      if (activeVoice) {
+        e.preventDefault();
+        await applyAuxSymbol(activeVoice, curCaret.col, sym);
+        return;
+      }
     }
 
     // Toggle EDIT <-> AUX-INS mode with Insert key
@@ -1876,197 +3047,633 @@ export const OctaveGridEditor: React.FC = () => {
       toggleEditMode();
       return;
     }
-    if (e.key === 'Escape' && editMode === 'aux-ins') {
-      e.preventDefault();
-      toggleEditMode();
-      return;
+    if (e.key === 'Escape') {
+      if (curSels.length > 0) {
+        e.preventDefault();
+        clearSelections();
+        return;
+      }
+      if (st.editMode === 'aux-ins') {
+        e.preventDefault();
+        toggleEditMode();
+        return;
+      }
     }
 
-    // 3) Smart Beat Navigation: Tab / Shift+Tab / Alt+Arrows / Ctrl+Arrows
+    // 3) Smart Beat Navigation: Tab (1 beat) / Shift+Tab (default: beat-group 2 or 3 beats) / Alt+Arrows / Ctrl+Arrows
     if (e.key === 'Tab') {
       e.preventDefault();
-      let nextC = caret.col;
+      let nextC = curCaret.col;
       if (e.shiftKey) {
+        const preset = st.shiftTabPreset;
         nextC =
-          shiftTabPreset === 'half-beat'
-            ? nextHalfBeatCol(ast, workIdx, caret.col)
-            : prevBeatCol(ast, workIdx, caret.col);
+          preset === 'beat-group'
+            ? nextBeatGroupCol(curAst, workIdx, curCaret.col)
+            : preset === 'half-beat'
+            ? nextHalfBeatCol(curAst, workIdx, curCaret.col)
+            : prevBeatCol(curAst, workIdx, curCaret.col);
       } else {
-        nextC = nextBeatCol(ast, workIdx, caret.col);
+        nextC = nextBeatCol(curAst, workIdx, curCaret.col);
       }
-      setCaret({ line: caret.line, col: nextC });
-      setSelection(null);
-      ensureCaretVisible(caret.line, nextC);
+      setCaret({ line: curCaret.line, col: nextC });
+      clearSelections();
+      setSelectionAnchor({ line: curCaret.line, col: nextC });
+      ensureCaretVisible(curCaret.line, nextC);
       return;
     }
 
     if (e.key === 'ArrowLeft') {
       e.preventDefault();
       const nextC = ctrl
-        ? prevMeasureCol(ast, workIdx, caret.col)
+        ? prevMeasureCol(curAst, workIdx, curCaret.col)
         : e.altKey
-        ? prevBeatCol(ast, workIdx, caret.col)
-        : Math.max(0, caret.col - 1);
+        ? prevBeatCol(curAst, workIdx, curCaret.col)
+        : Math.max(0, curCaret.col - 1);
       if (e.shiftKey) {
-        const anchor = selection ? (caret.col === selection.colEnd ? selection.colStart : selection.colEnd) : caret.col;
-        setSelection({ line: caret.line, colStart: Math.min(anchor, nextC), colEnd: Math.max(anchor, nextC) });
+        const anchor = st.selectionAnchor ?? (curSel ? { line: curCaret.line, col: curCaret.col === curSel.colEnd ? curSel.colStart : curSel.colEnd } : curCaret);
+        const block = buildBlockSelection(anchor, { line: curCaret.line, col: nextC }, navLines, false);
+        setSelections(block, anchor);
       } else {
-        setSelection(null);
+        clearSelections();
+        setSelectionAnchor({ line: curCaret.line, col: nextC });
       }
-      setCaret({ line: caret.line, col: nextC });
-      ensureCaretVisible(caret.line, nextC);
+      setCaret({ line: curCaret.line, col: nextC });
+      ensureCaretVisible(curCaret.line, nextC);
       return;
     }
     if (e.key === 'ArrowRight') {
       e.preventDefault();
       const nextC = ctrl
-        ? nextMeasureCol(ast, workIdx, caret.col)
+        ? nextMeasureCol(curAst, workIdx, curCaret.col)
         : e.altKey
-        ? nextBeatCol(ast, workIdx, caret.col)
-        : caret.col + 1;
+        ? nextBeatCol(curAst, workIdx, curCaret.col)
+        : curCaret.col + 1;
       if (e.shiftKey) {
-        const anchor = selection ? (caret.col === selection.colStart ? selection.colEnd : selection.colStart) : caret.col;
-        setSelection({ line: caret.line, colStart: Math.min(anchor, nextC), colEnd: Math.max(anchor, nextC) });
+        const anchor = st.selectionAnchor ?? (curSel ? { line: curCaret.line, col: curCaret.col === curSel.colStart ? curSel.colEnd : curSel.colStart } : curCaret);
+        const block = buildBlockSelection(anchor, { line: curCaret.line, col: nextC }, navLines, false);
+        setSelections(block, anchor);
       } else {
-        setSelection(null);
+        clearSelections();
+        setSelectionAnchor({ line: curCaret.line, col: nextC });
       }
-      setCaret({ line: caret.line, col: nextC });
-      ensureCaretVisible(caret.line, nextC);
+      setCaret({ line: curCaret.line, col: nextC });
+      ensureCaretVisible(curCaret.line, nextC);
       return;
     }
     if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
       e.preventDefault();
-      const navLines: number[] = [];
-      for (const s of layout.strips) {
-        if (s.kind === 'voice') {
-          for (const al of s.visibleAuxAbove ?? []) navLines.push(al);
-          navLines.push(s.line);
-        } else {
-          navLines.push(s.line);
-        }
-      }
-      const idx = navLines.indexOf(caret.line);
+      const idx = navLines.indexOf(curCaret.line);
       const nextIdx =
         idx < 0
           ? 0
           : Math.max(0, Math.min(navLines.length - 1, idx + (e.key === 'ArrowUp' ? -1 : 1)));
-      const nl = navLines[nextIdx] ?? caret.line;
-      setCaret({ line: nl, col: caret.col });
-      setSelection(null);
-      ensureCaretVisible(nl, caret.col);
+      const nl = navLines[nextIdx] ?? curCaret.line;
+      if (e.shiftKey) {
+        const anchor = st.selectionAnchor ?? curCaret;
+        const block = buildBlockSelection(anchor, { line: nl, col: curCaret.col }, navLines, true);
+        setSelections(block, anchor);
+      } else {
+        clearSelections();
+        setSelectionAnchor({ line: nl, col: curCaret.col });
+      }
+      setCaret({ line: nl, col: curCaret.col });
+      ensureCaretVisible(nl, curCaret.col);
       return;
     }
-    if (e.key === 'Home') {
+    if (e.key === 'Home' || e.key === 'End') {
       e.preventDefault();
-      setCaret({ line: caret.line, col: 0 });
-      ensureCaretVisible(caret.line, 0);
+      const targetC = e.key === 'Home' ? 0 : musicOfLine(curLines, curCaret.line).trimEnd().length;
+      if (e.shiftKey) {
+        const anchor = st.selectionAnchor ?? curCaret;
+        setSelections(buildBlockSelection(anchor, { line: curCaret.line, col: targetC }, navLines, false), anchor);
+      } else {
+        clearSelections();
+        setSelectionAnchor({ line: curCaret.line, col: targetC });
+      }
+      setCaret({ line: curCaret.line, col: targetC });
+      ensureCaretVisible(curCaret.line, targetC);
       return;
     }
 
-    // 4) AUX-INS mode editing (aux symbols, pop, inline lyric pill, aux segment popover)
-    if (editMode === 'aux-ins' && activeVoice) {
-      if (isAuxSym(e.key)) {
-        e.preventDefault();
-        await applyAuxSymbol(activeVoice, caret.col, e.key);
+    // 4) AUX-INS Backspace / Delete pops topmost aux mark (supports batch multi-selection!)
+    if (st.editMode === 'aux-ins' && (e.key === 'Backspace' || e.key === 'Delete')) {
+      e.preventDefault();
+      if (curSels.length > 0) {
+        const { tx, count } = buildBatchAuxPopTx(curContent, curSels, curAst, curCaret);
+        if (tx) {
+          await commitTransaction(tx);
+          showToast(`已批量移除 ${count} 个机动符号`, 'info');
+        } else {
+          showToast('选区上方没有可移除的机动符号', 'info');
+        }
         return;
       }
-      if (e.key === 'Backspace' || e.key === 'Delete') {
-        e.preventDefault();
-        const tx = buildAuxPopTx(content, activeVoice.line, caret.col, ast, new Set(autoCreatedAuxLines));
+      if (activeVoice) {
+        const tx = buildAuxPopTx(curContent, activeVoice.line, curCaret.col, curAst, new Set(st.autoCreatedAuxLines));
         if (tx) await commitTransaction(tx);
         else showToast('当前列上方没有可移除的机动符号', 'info');
-        return;
-      }
-      if (e.key === '"' || e.key === 'l' || e.key === 'L') {
-        e.preventDefault();
-        const note = activeVoice.notes.find((n) => n.lyricSlot >= 0 && n.col === caret.col)
-          ?? activeVoice.notes.find((n) => n.lyricSlot >= 0 && n.col >= caret.col);
-        if (note) openLyricPillAt(activeVoice, note);
-        else showToast('该位置没有可填词的音符（休止/和弦续音不可填词）', 'warn');
-        return;
-      }
-      if (e.key === '|' || e.key === '\\' || e.key === '@' || e.key === '>') {
-        e.preventDefault();
-        const pos = getCaretScreenPos(activeVoice.line, caret.col, false);
-        setSegPop({
-          voiceLine: activeVoice.line,
-          col: caret.col,
-          x: pos.x,
-          y: pos.y - 38,
-          text: e.key === '@' ? '|@[' : e.key === '>' ? '|>' : e.key,
-        });
-        return;
-      }
-      if (e.key === ' ') {
-        e.preventDefault();
-        togglePlay(caret.col);
-        return;
       }
       return;
     }
 
-    // 5) EDIT mode typing (virtual whitespace padded atomically ONLY on real edit!)
+    // 5) EDIT mode Backspace / Delete (clears all multi-selections atomically when present!)
     if (e.key === 'Backspace') {
       e.preventDefault();
-      if (caret.col <= 0) return;
-      const music = musicOfLine(docLines, caret.line);
-      const target = smartBackspaceTarget(music, ast, workIdx, caret.col);
+      if (curSels.length > 0) {
+        const ops: DocOp[] = curSels.map((r) => ({
+          kind: 'splice_music',
+          line: r.line,
+          start: r.colStart,
+          deleteCount: r.colEnd - r.colStart,
+          insert: ' '.repeat(r.colEnd - r.colStart),
+          headWidth,
+        }));
+        const first = curSels[0];
+        await commitTransaction({
+          label: `清空选区 (${selectionStats(curSels).cols} 列)`,
+          ops,
+          prevCaret: curCaret,
+          nextCaret: { line: first.line, col: first.colStart },
+        });
+        clearSelections();
+        ensureCaretVisible(first.line, first.colStart);
+        return;
+      }
+      if (curCaret.col <= 0) return;
+      const music = musicOfLine(curLines, curCaret.line);
+      const target = smartBackspaceTarget(music, curAst, workIdx, curCaret.col);
       if (target < music.length) {
-        const delLen = caret.col - target;
+        const delLen = curCaret.col - target;
         await commitTransaction({
           label: '退格删除',
-          ops: [{ kind: 'splice_music', line: caret.line, start: target, deleteCount: delLen, insert: ' '.repeat(delLen), headWidth }],
-          prevCaret: caret,
-          nextCaret: { line: caret.line, col: target },
+          ops: [{ kind: 'splice_music', line: curCaret.line, start: target, deleteCount: delLen, insert: ' '.repeat(delLen), headWidth }],
+          prevCaret: curCaret,
+          nextCaret: { line: curCaret.line, col: target },
         });
       } else {
-        setCaret({ line: caret.line, col: target });
+        setCaret({ line: curCaret.line, col: target });
       }
-      ensureCaretVisible(caret.line, target);
+      ensureCaretVisible(curCaret.line, target);
       return;
     }
 
     if (e.key === 'Delete') {
       e.preventDefault();
-      const lo = selection ? Math.min(selection.colStart, selection.colEnd) : caret.col;
-      const w = selection ? Math.max(1, Math.abs(selection.colEnd - selection.colStart)) : 1;
+      if (curSels.length > 0) {
+        const ops: DocOp[] = curSels.map((r) => ({
+          kind: 'splice_music',
+          line: r.line,
+          start: r.colStart,
+          deleteCount: r.colEnd - r.colStart,
+          insert: ' '.repeat(r.colEnd - r.colStart),
+          headWidth,
+        }));
+        const first = curSels[0];
+        await commitTransaction({
+          label: `清空选区 (${selectionStats(curSels).cols} 列)`,
+          ops,
+          prevCaret: curCaret,
+          nextCaret: { line: first.line, col: first.colStart },
+        });
+        clearSelections();
+        return;
+      }
       await commitTransaction({
         label: '清空列',
-        ops: [{ kind: 'splice_music', line: caret.line, start: lo, deleteCount: w, insert: ' '.repeat(w), headWidth }],
-        prevCaret: caret,
-        nextCaret: { line: caret.line, col: lo },
+        ops: [{ kind: 'splice_music', line: curCaret.line, start: curCaret.col, deleteCount: 1, insert: ' ', headWidth }],
+        prevCaret: curCaret,
+        nextCaret: { line: curCaret.line, col: curCaret.col },
       });
-      setSelection(null);
       return;
     }
 
-    // Printable ASCII character in EDIT mode -> overwrite char at virtual column & advance caret!
+    // 6) Bare Space (both EDIT Notepad-insert and AUX-INS advance — NEVER hijacked by togglePlay!)
+    if (!ctrl && !e.altKey && !e.shiftKey && (e.key === ' ' || e.code === 'Space')) {
+      e.preventDefault();
+      keydownDedupRef.current = { ch: ' ', ts: performance.now() };
+      if (imeInputRef.current) imeInputRef.current.value = '';
+      await commitTypedText(' ');
+      return;
+    }
+
+    // 7) Printable ASCII or mapped full-width punctuation
     if (!ctrl && !e.altKey && e.key.length === 1) {
-      const code = e.key.charCodeAt(0);
+      const norm = normalizeFullWidth(e.key);
+      const code = norm.charCodeAt(0);
       if (code >= 32 && code < 127) {
         e.preventDefault();
-        const ch = e.key;
-        const tx: Transaction = {
-          label: `输入 '${ch}'`,
-          ops: [{ kind: 'set_music_char', line: caret.line, col: caret.col, char: ch, headWidth }],
-          prevCaret: caret,
-          nextCaret: { line: caret.line, col: caret.col + 1 },
-        };
-        const nextAst = await commitTransaction(tx);
-        ensureCaretVisible(caret.line, caret.col + 1);
-        const latestContent = useStudioStore.getState().content;
-        refreshAutocomplete(caret.line, caret.col + 1, false, latestContent);
-
-        if (typingAudition && activeVoice && nextAst && ch >= '1' && ch <= '7') {
-          const av = nextAst.voices.find((v) => v.line === caret.line);
-          const n = av?.notes.find((x) => !x.isRest && x.col === caret.col);
-          if (n) {
-            audioEngine.auditionNote(n.midi, Math.max(0, activeVoice.program - 1), 0.28, 82, activeVoice.kind !== 0);
-          }
-        }
+        keydownDedupRef.current = { ch: e.key, ts: performance.now() };
+        if (imeInputRef.current) imeInputRef.current.value = '';
+        await commitTypedText(e.key);
       }
     }
   };
+
+  const applyPasteBundle = useCallback(
+    async (cb: VoiceClipboardBundle, includeAux: boolean) => {
+      const st = useStudioStore.getState();
+      const curAst = st.ast;
+      if (!curAst) return;
+      const curCaret = st.caret;
+      const curContent = st.content;
+      const curLines = splitDocLines(curContent).lines;
+      const headWidth = curAst.headWidth > 0 ? curAst.headWidth : detectHeadWidth(curLines);
+      if (cb.multiRows && cb.multiRows.length > 1) {
+        const startNav = Math.max(0, navLines.indexOf(curCaret.line));
+        const ops: DocOp[] = [];
+        for (const mr of cb.multiRows) {
+          const targetLine = navLines[startNav + mr.rowOffset];
+          if (!targetLine) continue;
+          const tCol = curCaret.col + mr.colOffset;
+          ops.push({
+            kind: 'splice_music',
+            line: targetLine,
+            start: tCol,
+            deleteCount: mr.bundle.width,
+            insert: mr.bundle.numericSlice,
+            headWidth,
+          });
+          if (includeAux && mr.bundle.auxAboveSlices.length > 0) {
+            const tv = curAst.voices.find((v) => v.line === targetLine);
+            const above = tv?.auxAboveLines ?? [];
+            for (let ai = 0; ai < Math.min(above.length, mr.bundle.auxAboveSlices.length); ai++) {
+              ops.push({
+                kind: 'splice_music',
+                line: above[ai],
+                start: tCol,
+                deleteCount: mr.bundle.width,
+                insert: mr.bundle.auxAboveSlices[ai],
+                headWidth,
+              });
+            }
+          }
+        }
+        if (ops.length > 0) {
+          await commitTransaction({
+            label: `批量粘贴 ${cb.multiRows.length} 处`,
+            ops,
+            prevCaret: curCaret,
+            nextCaret: { line: curCaret.line, col: curCaret.col + cb.width },
+          });
+          clearSelections();
+          showToast(`已批量粘贴 ${cb.multiRows.length} 处${includeAux ? '（含既有机动行）' : '（纯数字）'}`, 'success');
+        }
+      } else {
+        const tx = buildPasteVoiceBundleTx(curContent, curCaret.line, curCaret.col, cb, includeAux, curAst);
+        await commitTransaction(tx);
+        clearSelections();
+        showToast(includeAux ? '已粘贴音符及联动机动行' : '已仅粘贴纯数字音符', 'success');
+      }
+    },
+    [clearSelections, commitTransaction, navLines, showToast]
+  );
+
+  const handleCopyEvent = useCallback((e: React.ClipboardEvent) => {
+    const st = useStudioStore.getState();
+    if (!st.clipboardBundle || !e.clipboardData) return;
+    e.preventDefault();
+    const cb = st.clipboardBundle;
+    const plain =
+      cb.multiRows && cb.multiRows.length > 1
+        ? cb.multiRows.map((m) => m.bundle.numericSlice).join('\n')
+        : cb.numericSlice;
+    lastCopiedPlainRef.current = plain;
+    e.clipboardData.setData('text/plain', plain);
+    try {
+      e.clipboardData.setData('application/x-tymp-bundle', JSON.stringify(cb));
+    } catch { /* ignore unsupported custom MIME */ }
+  }, []);
+
+  const handlePasteEvent = useCallback(
+    (e: React.ClipboardEvent) => {
+      // Only handle grid paste when focus is on the proxy input or canvas host (leave inline lyric / popovers alone)
+      const target = e.target as HTMLElement | null;
+      if (target && target !== imeInputRef.current && target !== hostRef.current) return;
+      e.preventDefault();
+      e.stopPropagation();
+      pasteHandledTsRef.current = performance.now();
+      if (imeInputRef.current) imeInputRef.current.value = '';
+
+      const st = useStudioStore.getState();
+      const curAst = st.ast;
+      if (!curAst) return;
+      const includeAux = !pastePlainOnlyRef.current;
+      pastePlainOnlyRef.current = false;
+
+      const rawCustom = e.clipboardData?.getData('application/x-tymp-bundle') ?? '';
+      if (rawCustom) {
+        try {
+          const parsed = JSON.parse(rawCustom) as Partial<VoiceClipboardBundle>;
+          if (
+            parsed &&
+            parsed.kind === 'tymp-voice-bundle' &&
+            typeof parsed.numericSlice === 'string' &&
+            typeof parsed.width === 'number' &&
+            Array.isArray(parsed.auxAboveSlices)
+          ) {
+            void applyPasteBundle(parsed as VoiceClipboardBundle, includeAux);
+            return;
+          }
+        } catch { /* fall through to plain text */ }
+      }
+
+      const rawPlain = e.clipboardData?.getData('text/plain') ?? '';
+      if (
+        st.clipboardBundle &&
+        lastCopiedPlainRef.current !== null &&
+        rawPlain === lastCopiedPlainRef.current
+      ) {
+        void applyPasteBundle(st.clipboardBundle, includeAux);
+        return;
+      }
+
+      if (!rawPlain) return;
+      const norm = rawPlain.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\t/g, '    ');
+      const pasteLines = norm.split('\n');
+      if (pasteLines.length > 1 && pasteLines[pasteLines.length - 1] === '') {
+        pasteLines.pop();
+      }
+      const curCaret = st.caret;
+      const curLines = splitDocLines(st.content).lines;
+      const headWidth = curAst.headWidth > 0 ? curAst.headWidth : detectHeadWidth(curLines);
+      const startNav = navLines.indexOf(curCaret.line);
+      const ops: DocOp[] = [];
+      for (let i = 0; i < pasteLines.length; i++) {
+        const lineText = pasteLines[i];
+        if (lineText.length === 0) continue;
+        const targetLine =
+          i === 0
+            ? curCaret.line
+            : startNav >= 0
+            ? navLines[startNav + i]
+            : undefined;
+        if (!targetLine) break;
+        ops.push({
+          kind: 'splice_music',
+          line: targetLine,
+          start: curCaret.col,
+          deleteCount: lineText.length,
+          insert: lineText,
+          headWidth,
+        });
+      }
+      if (ops.length === 0) return;
+      const adv = pasteLines[0]?.length ?? 0;
+      void commitTransaction({
+        label: ops.length > 1 ? `粘贴文本 (${ops.length} 行)` : `粘贴文本 (${adv} 列)`,
+        ops,
+        prevCaret: curCaret,
+        nextCaret: { line: curCaret.line, col: curCaret.col + adv },
+      }).then(() => {
+        clearSelections();
+        showToast(
+          ops.length > 1 ? `已从剪贴板粘贴 ${ops.length} 行纯文本` : `已从剪贴板粘贴 ${adv} 列纯文本`,
+          'success'
+        );
+      });
+    },
+    [applyPasteBundle, clearSelections, commitTransaction, navLines, showToast]
+  );
+
+  // Bind MobileNotationKeypad / touch floating action bar commands via gridActionBus
+  const handleKeyDownRef = useRef(handleKeyDown);
+  handleKeyDownRef.current = handleKeyDown;
+
+  useEffect(() => {
+    const synthKey = (key: string, opts?: { code?: string; shift?: boolean; ctrl?: boolean; alt?: boolean }) => {
+      const fake = {
+        key,
+        code: opts?.code ?? key,
+        shiftKey: Boolean(opts?.shift),
+        ctrlKey: Boolean(opts?.ctrl),
+        metaKey: false,
+        altKey: Boolean(opts?.alt),
+        nativeEvent: { isComposing: false },
+        preventDefault: () => {},
+        stopPropagation: () => {},
+      } as unknown as React.KeyboardEvent;
+      return handleKeyDownRef.current(fake);
+    };
+
+    const insertMeterToken = async (rawTok: string) => {
+      const st = useStudioStore.getState();
+      const curAst = st.ast;
+      if (!curAst) return;
+      const tok = rawTok.startsWith('|') ? rawTok.trim() : `|${rawTok.trim()}`;
+      const mMatch = /^\|([1-9]|[1-5]\d|6[0-4])\/(1|2|4|8|16|32)$/.exec(tok);
+      if (!mMatch) {
+        showToast('拍号格式应为 |分子/分母（如 |7/8）', 'warn');
+        return;
+      }
+      const mNum = Number(mMatch[1]);
+      const mDen = Number(mMatch[2]);
+      if ((16 * mNum) % mDen !== 0) {
+        showToast(`拍号 ${mNum}/${mDen} 无法对齐 1/16 整数列网格`, 'warn');
+        return;
+      }
+      const curCaret = st.caret;
+      const curLines = splitDocLines(st.content).lines;
+      const rowInfo = curAst.rows.find((r) => r.line === curCaret.line);
+      const voiceInfo = curAst.voices.find((v) => v.line === curCaret.line);
+      const gIdx = voiceInfo?.groupIdx ?? rowInfo?.groupIdx ?? curAst.groups[0]?.index ?? 0;
+      const grp = curAst.groups.find((g) => g.index === gIdx);
+      const headLine = grp?.headLine ?? curCaret.line;
+      const hw = curAst.headWidth > 0 ? curAst.headWidth : detectHeadWidth(curLines);
+      await commitTransaction({
+        label: `在 C${curCaret.col} 插入拍号 ${tok}`,
+        ops: [{ kind: 'splice_music', line: headLine, start: curCaret.col, deleteCount: tok.length, insert: tok, headWidth: hw }],
+        prevCaret: curCaret,
+        nextCaret: curCaret,
+      });
+      showToast(`已在组头 L${headLine}:C${curCaret.col} 写入 ${tok}`, 'success');
+    };
+
+    return registerGridActionHandler(async (action: GridAction) => {
+      const st = useStudioStore.getState();
+      const curAst = st.ast;
+      if (!curAst) return;
+      const curCaret = st.caret;
+      const curLines = splitDocLines(st.content).lines;
+      const hw = curAst.headWidth > 0 ? curAst.headWidth : detectHeadWidth(curLines);
+      const activeV = curAst.voices.find((v) => v.line === curCaret.line);
+
+      switch (action.kind) {
+        case 'type':
+          await commitTypedText(action.text);
+          break;
+        case 'note_with_oct': {
+          const colBefore = curCaret.col;
+          const lineBefore = curCaret.line;
+          await commitTypedText(action.digit);
+          if (action.octSym) {
+            const st2 = useStudioStore.getState();
+            const v2 = st2.ast?.voices.find((v) => v.line === lineBefore);
+            if (v2 && st2.ast) {
+              const tx = buildAuxInsertTx(st2.content, v2.line, colBefore, action.octSym, st2.ast);
+              const nextAst = await commitTransaction({
+                ...tx,
+                nextCaret: { line: tx.nextCaret?.line ?? lineBefore, col: colBefore + 1 },
+              });
+              if (st2.typingAudition && nextAst) {
+                const av = nextAst.voices.find((v) => v.line === (tx.nextCaret?.line ?? lineBefore) || v.index === v2.index);
+                const nt = av?.notes.find((x) => !x.isRest && x.col === colBefore);
+                if (nt) audioEngine.auditionNote(nt.midi, Math.max(0, v2.program - 1), 0.3, 84, v2.kind !== 0);
+              }
+            }
+          }
+          break;
+        }
+        case 'space':
+          await commitTypedText(' ');
+          break;
+        case 'tab':
+          await synthKey('Tab', { shift: action.shift });
+          break;
+        case 'arrow': {
+          const map = { left: 'ArrowLeft', right: 'ArrowRight', up: 'ArrowUp', down: 'ArrowDown' } as const;
+          await synthKey(map[action.dir], { shift: action.shift });
+          break;
+        }
+        case 'backspace':
+          await synthKey('Backspace');
+          break;
+        case 'delete':
+          await synthKey('Delete');
+          break;
+        case 'select_all':
+          await synthKey('a', { ctrl: true });
+          break;
+        case 'clear_selection':
+          clearSelections();
+          onChangeTouchSelectMode?.('normal');
+          break;
+        case 'octave_shift':
+          await synthKey(action.dir > 0 ? 'ArrowUp' : 'ArrowDown', { alt: true });
+          break;
+        case 'copy':
+          await synthKey('c', { ctrl: true });
+          break;
+        case 'cut':
+          await synthKey('x', { ctrl: true });
+          break;
+        case 'paste':
+          if (st.clipboardBundle) {
+            await applyPasteBundle(st.clipboardBundle, action.includeAux !== false);
+          } else {
+            showToast('剪贴板为空', 'info');
+          }
+          break;
+        case 'aux_sym':
+          if (st.selections.length > 0) {
+            const { tx, count } = buildBatchAuxInsertTx(st.content, st.selections, action.sym, curAst, curCaret);
+            if (tx) {
+              await commitTransaction(tx);
+              showToast(`已批量写入 '${action.sym}'（${count} 处）`, 'success');
+            }
+          } else if (activeV) {
+            await applyAuxSymbol(activeV, curCaret.col, action.sym);
+          }
+          break;
+        case 'aux_pop':
+          if (st.selections.length > 0) {
+            const { tx, count } = buildBatchAuxPopTx(st.content, st.selections, curAst, curCaret);
+            if (tx) {
+              await commitTransaction(tx);
+              showToast(`已批量弹出机动符号（${count} 处）`, 'info');
+            }
+          } else if (activeV) {
+            const tx = buildAuxPopTx(st.content, activeV.line, curCaret.col, curAst, new Set(st.autoCreatedAuxLines));
+            if (tx) await commitTransaction(tx);
+          }
+          break;
+        case 'open_inline_lyric': {
+          const targetV =
+            (activeV && !activeV.isAccomp ? activeV : null) ??
+            curAst.voices.find((v) => !v.isAccomp && (v.isMelody || v.isHarmony || v.lyricLines.length > 0));
+          if (!targetV) {
+            showToast('当前乐谱没有可填词的人声轨', 'warn');
+            return;
+          }
+          const pos = getCaretScreenPos(targetV.line, curCaret.col, true);
+          openInlineLyricAt(targetV, pos.x, curCaret.col);
+          break;
+        }
+        case 'open_lyric_pill': {
+          if (!activeV || activeV.isAccomp) {
+            showToast('请先将光标移至人声轨', 'warn');
+            return;
+          }
+          const note =
+            activeV.notes.find((n) => n.lyricSlot >= 0 && n.col === curCaret.col) ??
+            activeV.notes.find((n) => n.lyricSlot >= 0 && n.col >= curCaret.col);
+          if (note) openLyricPillAt(activeV, note);
+          else showToast('附近没有可填词的音符', 'warn');
+          break;
+        }
+        case 'insert_meter':
+          await insertMeterToken(action.token);
+          break;
+        case 'open_meter_pop': {
+          const rowInfo = curAst.rows.find((r) => r.line === curCaret.line);
+          const gIdx = activeV?.groupIdx ?? rowInfo?.groupIdx ?? curAst.groups[0]?.index ?? 0;
+          const grp = curAst.groups.find((g) => g.index === gIdx);
+          const headLine = grp?.headLine ?? curCaret.line;
+          const pos = getCaretScreenPos(curCaret.line, curCaret.col, false);
+          setMeterPop({ headLine, col: curCaret.col, x: pos.x, y: pos.y - 38, text: action.preset ?? '|7/8' });
+          break;
+        }
+        case 'open_seg_pop': {
+          if (!activeV) return;
+          const pos = getCaretScreenPos(activeV.line, curCaret.col, false);
+          setSegPop({ voiceLine: activeV.line, col: curCaret.col, x: pos.x, y: pos.y - 38, text: action.initial ?? '|@[' });
+          break;
+        }
+        case 'insert_chord':
+        case 'insert_directive': {
+          const tok = action.token + (action.kind === 'insert_chord' ? ' ' : ' ');
+          await commitTransaction({
+            label: `插入 ${action.token}`,
+            ops: [{ kind: 'splice_music', line: curCaret.line, start: curCaret.col, deleteCount: tok.length, insert: tok, headWidth: hw }],
+            prevCaret: curCaret,
+            nextCaret: { line: curCaret.line, col: curCaret.col + tok.length },
+          });
+          ensureCaretVisible(curCaret.line, curCaret.col + tok.length);
+          break;
+        }
+        case 'set_loop_selection': {
+          const bounds = selectionBoundingCols(st.selections);
+          const lo = bounds ? bounds[0] : curCaret.col;
+          const hi = bounds ? bounds[1] : curCaret.col + 16;
+          setLoopRange([lo, hi]);
+          if (!st.loopEnabled) useStudioStore.getState().toggleLoop();
+          showToast(`已设置循环区间 C${lo}–C${hi}`, 'info');
+          break;
+        }
+        case 'ai_quick_selection': {
+          const mb = colToMeasureBeat(curAst, activeV?.workIdx ?? 0, curCaret.col);
+          useStudioStore.getState().setRightTab('ai');
+          showToast(`已打开 AI 助手（M${mb.measure}.${mb.beat} 选区上下文已就绪）`, 'info');
+          break;
+        }
+      }
+    });
+  }, [
+    applyAuxSymbol,
+    applyPasteBundle,
+    clearSelections,
+    commitTransaction,
+    commitTypedText,
+    ensureCaretVisible,
+    getCaretScreenPos,
+    onChangeTouchSelectMode,
+    openInlineLyricAt,
+    openLyricPillAt,
+    setLoopRange,
+    showToast,
+  ]);
+
+  // Caret screen anchor for dynamic IME proxy positioning (so Chinese IME candidate box appears at the note!)
+  const imePos = getCaretScreenPos(caret.line, caret.col, editMode === 'aux-ins');
 
   // Scrollbar ratios
   const maxSX = Math.max(1, layout.totalCols * colWidth - (size.w - GUTTER_W) + 160);
@@ -2075,7 +3682,17 @@ export const OctaveGridEditor: React.FC = () => {
   return (
     <div
       ref={hostRef}
+      tabIndex={0}
       className={`canvas-host ${editMode === 'aux-ins' ? 'aux-mode' : ''}`}
+      onFocus={(e) => {
+        if (e.target === hostRef.current) focusGrid();
+      }}
+      onCopy={handleCopyEvent}
+      onPaste={handlePasteEvent}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+      onPointerCancel={onPointerUp}
       onMouseDown={onMouseDown}
       onMouseMove={onMouseMove}
       onMouseUp={onMouseUp}
@@ -2083,34 +3700,59 @@ export const OctaveGridEditor: React.FC = () => {
       onDoubleClick={onDoubleClick}
       onContextMenu={onContextMenu}
       onWheel={onWheel}
+      style={{ touchAction: 'none' }}
     >
-      <canvas ref={canvasRef} style={{ width: '100%', height: '100%', display: 'block', cursor: 'crosshair' }} />
+      <canvas ref={canvasRef} style={{ width: '100%', height: '100%', display: 'block', cursor: 'crosshair', touchAction: 'none' }} />
 
-      {/* Hidden DOM IME proxy so Chinese IME triggers LyricPill seamlessly in AUX-INS */}
+      {/* Caret-anchored transparent DOM IME proxy: supports rapid ASCII typing, Space insert, & Windows Chinese IME */}
       <input
         ref={imeInputRef}
+        data-tymp-grid="1"
         aria-label="Tymp Grid Input Proxy"
-        value=""
-        onChange={() => {}}
+        inputMode={isTouchUi ? 'none' : 'text'}
+        autoComplete="off"
+        autoCorrect="off"
+        autoCapitalize="off"
+        spellCheck={false}
+        onFocus={() => setGridFocused(true)}
+        onBlur={() => setGridFocused(false)}
         onKeyDown={handleKeyDown}
+        onCopy={handleCopyEvent}
+        onPaste={handlePasteEvent}
+        onCompositionStart={() => {
+          composingRef.current = true;
+        }}
         onCompositionEnd={(e) => {
-          const text = e.data;
-          if (!text || !ast) return;
-          if (editMode === 'aux-ins') {
-            const v = ast.voices.find((x) => x.line === caret.line);
-            if (v) {
-              const note = v.notes.find((n) => n.lyricSlot >= 0 && n.col === caret.col);
-              if (note) openLyricPillAt(v, note, text);
-            }
+          composingRef.current = false;
+          const text = e.data || e.currentTarget.value;
+          e.currentTarget.value = '';
+          if (text) void commitTypedText(text);
+        }}
+        onChange={(e) => {
+          if (composingRef.current) return;
+          const val = e.currentTarget.value;
+          e.currentTarget.value = '';
+          if (!val) return;
+          if (performance.now() - pasteHandledTsRef.current < 100) return;
+          // Guard against double-commit when browser/IME fires `input` despite keydown preventDefault()
+          const d = keydownDedupRef.current;
+          if (val === d.ch && performance.now() - d.ts < 80) {
+            keydownDedupRef.current = { ch: '', ts: 0 };
+            return;
           }
+          void commitTypedText(val);
         }}
         style={{
           position: 'fixed',
-          left: -9999,
-          top: 0,
+          left: Math.max(0, Math.min(window.innerWidth - 4, imePos.x)),
+          top: Math.max(0, Math.min(window.innerHeight - 20, imePos.y)),
           width: 2,
-          height: 2,
+          height: 18,
           opacity: 0,
+          border: 'none',
+          padding: 0,
+          margin: 0,
+          background: 'transparent',
           pointerEvents: 'none',
         }}
       />
@@ -2177,6 +3819,181 @@ export const OctaveGridEditor: React.FC = () => {
         </div>
       )}
 
+      {/* Direct Single-Click Inline Lyric Text Editor (native IME, char-by-char editing, *l|"..." safe) */}
+      {inlineLyric && (() => {
+        const strip = layout.strips.find((s) => s.kind === 'voice' && s.line === inlineLyric.voiceLine);
+        if (!strip || strip.lyricY === undefined) return null;
+        const rawTop = RULER_H + strip.lyricY - scrollY - 2;
+        const dockForMobileKb = isPhone && (viewport.keyboardInset > 0 || rawTop < RULER_H - 12 || rawTop > size.h - 44);
+        if (!dockForMobileKb && (rawTop < RULER_H - 12 || rawTop > size.h - 4)) return null;
+        const top = dockForMobileKb ? Math.max(RULER_H + 4, size.h - 42) : rawTop;
+        const barW = dockForMobileKb ? Math.max(180, size.w - 12) : Math.max(180, size.w - GUTTER_W - 11);
+        return (
+          <div
+            data-tymp-inline-lyric-bar="1"
+            onMouseDown={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+            style={{
+              position: 'absolute',
+              left: dockForMobileKb ? 6 : GUTTER_W,
+              top,
+              width: barW,
+              height: isPhone ? 38 : LYRIC_H + 4,
+              zIndex: 35,
+              display: 'flex',
+              alignItems: 'center',
+              gap: 6,
+              padding: '0 8px',
+              background: 'var(--bg-panel)',
+              borderTop: '1.5px solid var(--playhead)',
+              borderBottom: '1.5px solid var(--playhead)',
+              borderRadius: dockForMobileKb ? 8 : 0,
+              boxShadow: '0 4px 14px rgba(0,0,0,0.38)',
+            }}
+          >
+            {inlineLyric.mode === 'control' && (
+              <span
+                className="badge badge-accent"
+                style={{ fontSize: 10, padding: '1px 5px', flexShrink: 0 }}
+                title='受控歌词段 (*l|"...")：仅编辑引号内正文，行外 |mf / < < 记号 100% 原样保留'
+              >
+                *l 保护
+              </span>
+            )}
+            <input
+              ref={inlineLyricInputRef}
+              data-tymp-inline-lyric="1"
+              type="text"
+              value={inlineLyric.draft}
+              placeholder="直接输入歌词（中文/英文/‘-’延音，像正常文本一样逐字编辑）…"
+              onCompositionStart={() => { inlineLyricComposingRef.current = true; }}
+              onCompositionEnd={(e) => {
+                inlineLyricComposingRef.current = false;
+                const el = e.currentTarget;
+                const off = el.selectionStart ?? el.value.length;
+                setInlineLyric((prev) => (prev ? { ...prev, draft: el.value, caretOffset: off } : null));
+              }}
+              onChange={(e) => {
+                const el = e.currentTarget;
+                const val = el.value;
+                const off = el.selectionStart ?? val.length;
+                setInlineLyric((prev) => (prev ? { ...prev, draft: val, caretOffset: off } : null));
+              }}
+              onSelect={(e) => {
+                const off = e.currentTarget.selectionStart ?? 0;
+                setInlineLyric((prev) => (prev && prev.caretOffset !== off ? { ...prev, caretOffset: off } : prev));
+              }}
+              onKeyUp={(e) => {
+                const off = e.currentTarget.selectionStart ?? 0;
+                setInlineLyric((prev) => (prev && prev.caretOffset !== off ? { ...prev, caretOffset: off } : prev));
+              }}
+              onClick={(e) => {
+                const off = e.currentTarget.selectionStart ?? 0;
+                setInlineLyric((prev) => (prev && prev.caretOffset !== off ? { ...prev, caretOffset: off } : prev));
+              }}
+              onKeyDown={(e) => {
+                e.stopPropagation();
+                if (inlineLyricComposingRef.current || e.nativeEvent.isComposing || e.key === 'Process') return;
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void commitInlineLyric(true);
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  inlineLyricRef.current = null;
+                  setInlineLyric(null);
+                  window.requestAnimationFrame(() => focusGrid());
+                } else if (e.key === '"' && inlineLyric.mode === 'control') {
+                  e.preventDefault();
+                  showToast('受控段 *l|"..." 内禁止裸双引号，请使用中文引号 ”', 'warn');
+                }
+              }}
+              onBlur={() => {
+                if (inlineLyricRef.current && !inlineLyricCommittingRef.current) {
+                  void commitInlineLyric(false);
+                }
+              }}
+              style={{
+                flex: 1,
+                minWidth: 80,
+                height: '100%',
+                border: 'none',
+                outline: 'none',
+                background: 'transparent',
+                color: 'var(--text-primary)',
+                fontSize: 13,
+                fontFamily: 'var(--font-sans)',
+                letterSpacing: '0.04em',
+              }}
+            />
+            {inlineLyric.missingLeadingSlots > 0 && (
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost-border"
+                style={{ height: 20, fontSize: 10, padding: '0 6px', flexShrink: 0, color: 'var(--mode-aux)' }}
+                title={`当前点击位置前方有 ${inlineLyric.missingLeadingSlots} 个未填词音符，点击补入 '-' 延音占位`}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }}
+                onClick={() => {
+                  const n = inlineLyric.missingLeadingSlots;
+                  const el = inlineLyricInputRef.current;
+                  const pos = el?.selectionStart ?? inlineLyric.draft.length;
+                  const before = inlineLyric.draft.slice(0, pos);
+                  const after = inlineLyric.draft.slice(pos);
+                  const needSp = before.length > 0 && !/\s$/.test(before);
+                  const pad = (needSp ? ' ' : '') + Array(n).fill('-').join(' ') + ' ';
+                  const nextDraft = before + pad + after;
+                  const nextPos = before.length + pad.length;
+                  setInlineLyric((prev) =>
+                    prev ? { ...prev, draft: nextDraft, caretOffset: nextPos, missingLeadingSlots: 0 } : null
+                  );
+                  window.requestAnimationFrame(() => {
+                    const inp = inlineLyricInputRef.current;
+                    if (inp) {
+                      inp.focus();
+                      try { inp.setSelectionRange(nextPos, nextPos); } catch { /* ignore */ }
+                    }
+                  });
+                }}
+              >
+                +{inlineLyric.missingLeadingSlots} &quot;-&quot;
+              </button>
+            )}
+            {isPhone ? (
+              <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  style={{ height: 28, minWidth: 36, padding: '0 8px' }}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => void commitInlineLyric(true)}
+                >
+                  ✓
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost-border"
+                  style={{ height: 28, minWidth: 32, padding: '0 6px' }}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    inlineLyricRef.current = null;
+                    setInlineLyric(null);
+                  }}
+                >
+                  ✕
+                </button>
+              </div>
+            ) : (
+              <span style={{ fontSize: 10, color: 'var(--text-muted)', flexShrink: 0, whiteSpace: 'nowrap' }}>
+                Enter 确认 · Esc 取消
+              </span>
+            )}
+          </div>
+        );
+      })()}
+
       {/* Inline Single-Note Lyric Pill (Phase A zero-core-change) */}
       {lyricPill && (
         <LyricPill
@@ -2205,11 +4022,16 @@ export const OctaveGridEditor: React.FC = () => {
       )}
 
       {/* AUX-INS Mini Segment Popover (|@[...] / |>...| / |__...) */}
-      {segPop && ast && (
+      {segPop && ast && (() => {
+        const vv = getVisualViewportBounds();
+        const left = isPhone ? 8 : Math.max(12, Math.min(vv.width - 260, segPop.x));
+        const top = isPhone ? Math.max(vv.offsetTop + 52, vv.offsetTop + vv.height - 64) : Math.max(vv.offsetTop + 54, Math.min(vv.offsetTop + vv.height - 64, segPop.y));
+        return (
         <div
           className="lyric-pill"
-          style={{ left: Math.max(12, Math.min(window.innerWidth - 260, segPop.x)), top: Math.max(54, segPop.y) }}
+          style={{ left, top, ...(isPhone ? { right: 8 } : {}) }}
           onMouseDown={(e) => e.stopPropagation()}
+          onPointerDown={(e) => e.stopPropagation()}
         >
           <span className="lyric-pill-tag">机动段</span>
           <input
@@ -2230,20 +4052,192 @@ export const OctaveGridEditor: React.FC = () => {
             }}
           />
         </div>
+        );
+      })()}
+
+      {/* Mid-Score Meter Change Mini Popover (|7/8, |3/4, |4/4, etc.) */}
+      {meterPop && ast && (() => {
+        const vv = getVisualViewportBounds();
+        const left = isPhone ? 8 : Math.max(12, Math.min(vv.width - 260, meterPop.x));
+        const top = isPhone ? Math.max(vv.offsetTop + 52, vv.offsetTop + vv.height - 64) : Math.max(vv.offsetTop + 54, Math.min(vv.offsetTop + vv.height - 64, meterPop.y));
+        return (
+        <div
+          className="lyric-pill"
+          style={{ left, top, ...(isPhone ? { right: 8 } : {}) }}
+          onMouseDown={(e) => e.stopPropagation()}
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <span className="lyric-pill-tag">改拍号</span>
+          <input
+            autoFocus
+            value={meterPop.text}
+            placeholder="|7/8"
+            onChange={(e) => setMeterPop({ ...meterPop, text: e.target.value })}
+            onKeyDown={async (e) => {
+              e.stopPropagation();
+              if (e.key === 'Escape') {
+                setMeterPop(null);
+                focusGrid();
+              } else if (e.key === 'Enter') {
+                const raw = meterPop.text.trim();
+                const norm = raw.startsWith('|') ? raw : `|${raw}`;
+                const mMatch = /^\|([1-9]|[1-5]\d|6[0-4])\/(1|2|4|8|16|32)$/.exec(norm);
+                if (!mMatch) {
+                  showToast('拍号格式应为 |分子/分母（分母支持 1/2/4/8/16/32，如 |7/8）', 'warn');
+                  return;
+                }
+                const mNum = Number(mMatch[1]);
+                const mDen = Number(mMatch[2]);
+                if ((16 * mNum) % mDen !== 0) {
+                  showToast(`拍号 ${mNum}/${mDen} 每小节为 ${(16 * mNum) / mDen} 列，无法对齐 1/16 整数列网格（如 |6/32 合法，|5/32 非法）`, 'warn');
+                  return;
+                }
+                const hw = ast.headWidth > 0 ? ast.headWidth : detectHeadWidth(docLines);
+                const tok = norm;
+                setMeterPop(null);
+                await commitTransaction({
+                  label: `在 C${meterPop.col} 插入拍号 ${tok}`,
+                  ops: [{ kind: 'splice_music', line: meterPop.headLine, start: meterPop.col, deleteCount: tok.length, insert: tok, headWidth: hw }],
+                  prevCaret: caret,
+                  nextCaret: caret,
+                });
+                showToast(`已在组头 L${meterPop.headLine}:C${meterPop.col} 写入 ${tok}`, 'success');
+                focusGrid();
+              }
+            }}
+          />
+        </div>
+        );
+      })()}
+
+      {/* Phone Gutter Quick Track Info / Mute / Solo Popover */}
+      {gutterPop && (() => {
+        const v = gutterPop.voice;
+        const ch = meta.mixer?.[String(v.index)] ?? { volume: 0.85, pan: 0, mute: false, solo: false };
+        const fullLabel = v.isMelody
+          ? '主唱 Melody'
+          : v.isHarmony
+          ? `和声 ${v.id || 'H'}`
+          : [v.nameZh, v.nameEn, v.id].filter(Boolean).join(' · ') || `Voice ${v.index + 1}`;
+        return (
+          <div
+            data-tymp-overlay="1"
+            className="floating-pop"
+            style={{
+              left: 8,
+              top: Math.max(56, Math.min(window.innerHeight - 130, gutterPop.y - 20)),
+              padding: '10px 12px',
+              minWidth: 210,
+              maxWidth: 'calc(100vw - 16px)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+            }}
+            onMouseDown={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <div style={{ fontWeight: 700, fontSize: 12.5 }}>{fullLabel}</div>
+            <div style={{ fontSize: 10.5, color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>
+              L{v.line} · 基准 &gt;{v.octaveBase} · GM {v.program || 1}
+            </div>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                className={`btn btn-sm ${ch.mute ? 'btn-danger' : 'btn-ghost-border'}`}
+                onClick={() => updateMixerChannel(v.index, { mute: !ch.mute })}
+              >
+                {ch.mute ? '已静音 M' : '静音 M'}
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${ch.solo ? 'btn-active' : 'btn-ghost-border'}`}
+                onClick={() => updateMixerChannel(v.index, { solo: !ch.solo })}
+              >
+                {ch.solo ? '独奏中 S' : '独奏 S'}
+              </button>
+              <button type="button" className="btn btn-sm" onClick={() => setGutterPop(null)}>
+                关闭
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Floating Touch Selection Action Bar */}
+      {isTouchUi && selections.length > 0 && !inlineLyric && (
+        <div
+          data-tymp-overlay="1"
+          className="touch-sel-bar"
+          onMouseDown={(e) => e.stopPropagation()}
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <span className="badge badge-accent">{selectionStats(selections).cols}列</span>
+          <button type="button" className="touch-sel-btn" onClick={() => void handleKeyDownRef.current({ key: 'ArrowUp', code: 'ArrowUp', altKey: true, ctrlKey: false, metaKey: false, shiftKey: false, nativeEvent: { isComposing: false }, preventDefault() {}, stopPropagation() {} } as unknown as React.KeyboardEvent)}>升八</button>
+          <button type="button" className="touch-sel-btn" onClick={() => void handleKeyDownRef.current({ key: 'ArrowDown', code: 'ArrowDown', altKey: true, ctrlKey: false, metaKey: false, shiftKey: false, nativeEvent: { isComposing: false }, preventDefault() {}, stopPropagation() {} } as unknown as React.KeyboardEvent)}>降八</button>
+          <button type="button" className="touch-sel-btn" onClick={() => void handleKeyDownRef.current({ key: 'c', code: 'KeyC', altKey: false, ctrlKey: true, metaKey: false, shiftKey: false, nativeEvent: { isComposing: false }, preventDefault() {}, stopPropagation() {} } as unknown as React.KeyboardEvent)}>复制</button>
+          <button type="button" className="touch-sel-btn" onClick={() => void handleKeyDownRef.current({ key: 'x', code: 'KeyX', altKey: false, ctrlKey: true, metaKey: false, shiftKey: false, nativeEvent: { isComposing: false }, preventDefault() {}, stopPropagation() {} } as unknown as React.KeyboardEvent)}>剪切</button>
+          <button type="button" className="touch-sel-btn" onClick={() => void handleKeyDownRef.current({ key: 'Delete', code: 'Delete', altKey: false, ctrlKey: false, metaKey: false, shiftKey: false, nativeEvent: { isComposing: false }, preventDefault() {}, stopPropagation() {} } as unknown as React.KeyboardEvent)}>清空</button>
+          <button
+            type="button"
+            className="touch-sel-btn"
+            onClick={() => {
+              const bounds = selectionBoundingCols(selections);
+              if (!bounds) return;
+              setLoopRange([bounds[0], bounds[1]]);
+              if (!loopEnabled) useStudioStore.getState().toggleLoop();
+              showToast(`已设循环 C${bounds[0]}–C${bounds[1]}`, 'info');
+            }}
+          >
+            循环
+          </button>
+          <button
+            type="button"
+            className="touch-sel-btn"
+            onClick={() => useStudioStore.getState().setRightTab('ai')}
+          >
+            AI
+          </button>
+          <button
+            type="button"
+            className="touch-sel-btn"
+            onClick={() => {
+              clearSelections();
+              onChangeTouchSelectMode?.('normal');
+            }}
+          >
+            ✕
+          </button>
+        </div>
       )}
 
-      {/* Right-click Context Menu w/ AI Quick Arranging */}
+      {/* Right-click / Long-Press Context Menu (Bottom Sheet on Phone!) w/ AI Quick Arranging */}
       {ctxMenu && (
+        <>
+        {isPhone && (
+          <div
+            data-tymp-overlay="1"
+            className="mobile-sheet-backdrop"
+            onClick={() => setCtxMenu(null)}
+            onPointerDown={(e) => e.stopPropagation()}
+          />
+        )}
         <div
-          className="floating-pop"
-          style={{
-            left: Math.min(window.innerWidth - 210, ctxMenu.x),
-            top: Math.min(window.innerHeight - 240, ctxMenu.y),
-            width: 204,
-            padding: '4px 0',
-          }}
+          data-tymp-overlay="1"
+          className={`floating-pop ${isPhone ? 'mobile-ctx-sheet' : ''}`}
+          style={
+            isPhone
+              ? undefined
+              : {
+                  left: Math.min(window.innerWidth - 210, ctxMenu.x),
+                  top: Math.min(window.innerHeight - 240, ctxMenu.y),
+                  width: 204,
+                  padding: '4px 0',
+                }
+          }
           onMouseDown={(e) => e.stopPropagation()}
+          onPointerDown={(e) => e.stopPropagation()}
         >
+          {isPhone && <div className="sheet-grabber" />}
           {ctxMenu.voice && !ctxMenu.voice.isAccomp && (
             <div
               className="ac-item"
@@ -2272,8 +4266,26 @@ export const OctaveGridEditor: React.FC = () => {
           <div
             className="ac-item"
             onClick={() => {
-              const lo = selection ? Math.min(selection.colStart, selection.colEnd) : ctxMenu.col;
-              const hi = selection ? Math.max(selection.colStart, selection.colEnd) : ctxMenu.col + 16;
+              const rowInfo = ast?.rows.find((r) => r.line === ctxMenu.line);
+              const gIdx = ctxMenu.voice?.groupIdx ?? rowInfo?.groupIdx ?? ast?.groups[0]?.index ?? 0;
+              const grp = ast?.groups.find((g) => g.index === gIdx);
+              const headLine = grp?.headLine ?? ctxMenu.line;
+              const x = ctxMenu.x;
+              const y = ctxMenu.y;
+              const col = ctxMenu.col;
+              setCtxMenu(null);
+              setMeterPop({ headLine, col, x, y, text: '|7/8' });
+            }}
+          >
+            <span>在此列插入中途改拍号</span>
+            <span className="ac-detail">|7/8</span>
+          </div>
+          <div
+            className="ac-item"
+            onClick={() => {
+              const bounds = selectionBoundingCols(selections);
+              const lo = bounds ? bounds[0] : ctxMenu.col;
+              const hi = bounds ? bounds[1] : ctxMenu.col + 16;
               setLoopRange([lo, hi]);
               if (!loopEnabled) useStudioStore.getState().toggleLoop();
               setCtxMenu(null);
@@ -2326,7 +4338,13 @@ export const OctaveGridEditor: React.FC = () => {
             <span>✦ AI 乐谱审校</span>
             <span className="badge badge-accent">AI</span>
           </div>
+          {isPhone && (
+            <div className="ac-item" style={{ justifyContent: 'center', color: 'var(--text-muted)' }} onClick={() => setCtxMenu(null)}>
+              取消
+            </div>
+          )}
         </div>
+        </>
       )}
     </div>
   );

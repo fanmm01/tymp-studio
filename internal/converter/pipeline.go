@@ -6,14 +6,18 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 	"tymp-studio/internal/engine"
 	"tymp-studio/internal/jianpu"
 	"tymp-studio/internal/sv2"
@@ -95,108 +99,105 @@ func (p *Pipeline) runMS4(ctx context.Context, src, dst string) error {
 }
 
 type ExportRequest struct {
-	Format          string            `json:"format"` // tymp | expanded | musicxml | mid | mscz | pdf | jianpu-pdf | jianpu-svg | wav | mp3 | svp
-	NoLyrics        bool              `json:"noLyrics"`
-	MirrorDynamics  bool              `json:"mirrorDynamics"` // for .mscz (sv2-musescore-production rule)
-	SvpOpts         sv2.ExportOptions `json:"svpOpts"`
-	JianpuOpts      jianpu.Options    `json:"jianpuOpts"`
-	OutName         string            `json:"outName,omitempty"`
+	Format         string            `json:"format"` // tymp | expanded | musicxml | mid | mscz | pdf | jianpu-pdf | jianpu-svg | wav | mp3 | svp
+	NoLyrics       bool              `json:"noLyrics"`
+	MirrorDynamics bool              `json:"mirrorDynamics"` // for .mscz (sv2-musescore-production rule)
+	WorkIdx        *int              `json:"workIdx,omitempty"`
+	AllWorks       bool              `json:"allWorks,omitempty"`
+	SvpOpts        sv2.ExportOptions `json:"svpOpts"`
+	JianpuOpts     jianpu.Options    `json:"jianpuOpts"`
+	OutName        string            `json:"outName,omitempty"`
 }
 
-// ExportToFile converts in-memory .tymp text to the requested format at dstPath.
-func (p *Pipeline) ExportToFile(ctx context.Context, tympText string, req ExportRequest, dstPath string) (string, error) {
-	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
-		return "", err
+// ExportOutcome describes the actual produced file (including when multi-work exports are zipped).
+type ExportOutcome struct {
+	ActualPath string
+	IsZip      bool
+	WorkCount  int
+	Log        string
+}
+
+func listGeneratedWorkXMLs(tmpDir string) []string {
+	var out []string
+	first := filepath.Join(tmpDir, "score.musicxml")
+	if _, err := os.Stat(first); err == nil {
+		out = append(out, first)
 	}
-	format := strings.ToLower(strings.TrimSpace(req.Format))
-	switch format {
-	case "tymp":
-		return "saved .tymp", os.WriteFile(dstPath, []byte(tympText), 0o644)
-
-	case "svp":
-		tmpDir, err := os.MkdirTemp("", "tymp-svp-*")
-		if err != nil {
-			return "", err
+	for idx := 2; idx <= 128; idx++ {
+		cand := filepath.Join(tmpDir, fmt.Sprintf("score-%d.musicxml", idx))
+		if _, err := os.Stat(cand); err == nil {
+			out = append(out, cand)
+		} else {
+			break
 		}
-		defer os.RemoveAll(tmpDir)
-		inT := filepath.Join(tmpDir, "score.tymp")
-		if err := os.WriteFile(inT, []byte(tympText), 0o644); err != nil {
-			return "", err
-		}
-		// Pure C99 core/tymp2svp.exe generates SV2 version:196 .svp directly
-		return p.svpExp.ExportFile(ctx, inT, dstPath, req.SvpOpts)
-
-	case "jianpu-pdf":
-		astRaw, err := p.eng.ParseAST(ctx, tympText, req.NoLyrics)
-		if err != nil {
-			return "", err
-		}
-		return "exported jianpu PDF", jianpu.ExportPDF(ctx, astRaw, req.JianpuOpts, dstPath)
-
-	case "jianpu-svg":
-		astRaw, err := p.eng.ParseAST(ctx, tympText, req.NoLyrics)
-		if err != nil {
-			return "", err
-		}
-		res, err := jianpu.RenderSVG(astRaw, req.JianpuOpts)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("exported %d HTML/SVG page(s)", len(res.Pages)), os.WriteFile(dstPath, []byte(res.HTML), 0o644)
 	}
+	return out
+}
 
-	tmpDir, err := os.MkdirTemp("", "tymp-conv-*")
+func writeZipEntries(dstZip string, items []struct{ name, src string }) error {
+	f, err := os.Create(dstZip)
 	if err != nil {
-		return "", err
+		return err
 	}
-	defer os.RemoveAll(tmpDir)
-	inT := filepath.Join(tmpDir, "score.tymp")
-	xmlP := filepath.Join(tmpDir, "score.musicxml")
-	if err := os.WriteFile(inT, []byte(tympText), 0o644); err != nil {
-		return "", err
+	zw := zip.NewWriter(f)
+	for _, it := range items {
+		data, err := os.ReadFile(it.src)
+		if err != nil {
+			_ = zw.Close()
+			_ = f.Close()
+			_ = os.Remove(dstZip)
+			return err
+		}
+		fw, err := zw.Create(it.name)
+		if err != nil {
+			_ = zw.Close()
+			_ = f.Close()
+			_ = os.Remove(dstZip)
+			return err
+		}
+		if _, err := fw.Write(data); err != nil {
+			_ = zw.Close()
+			_ = f.Close()
+			_ = os.Remove(dstZip)
+			return err
+		}
 	}
-	dumpExp := (format == "expanded")
-	logStr, err := p.eng.ExportMusicXML(ctx, inT, xmlP, req.NoLyrics, dumpExp, false)
-	if err != nil {
-		return logStr, err
+	if err := zw.Close(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(dstZip)
+		return err
 	}
+	return f.Close()
+}
 
+func (p *Pipeline) exportSingleWorkFromXML(ctx context.Context, tympText, format, xmlPath, tmpDir, dstPath string, workIdx int, req ExportRequest) (string, error) {
 	switch format {
 	case "musicxml":
-		b, err := os.ReadFile(xmlP)
+		b, err := os.ReadFile(xmlPath)
 		if err != nil {
-			return logStr, err
+			return "", err
 		}
-		return logStr, os.WriteFile(dstPath, b, 0o644)
-
-	case "expanded":
-		expP := filepath.Join(tmpDir, "opt", "score.expanded.tymp")
-		b, err := os.ReadFile(expP)
-		if err != nil {
-			return logStr, err
-		}
-		return logStr, os.WriteFile(dstPath, b, 0o644)
+		return "exported .musicxml", os.WriteFile(dstPath, b, 0o644)
 
 	case "mid", "midi":
 		if p.ms4Exe != "" {
-			if err := p.runMS4(ctx, xmlP, dstPath); err == nil {
+			if err := p.runMS4(ctx, xmlPath, dstPath); err == nil {
 				return "exported via MuseScore 4", nil
 			}
 		}
-		// Pure Go SMF Type 1 fallback when MuseScore 4 is absent
 		astRaw, err := p.eng.ParseAST(ctx, tympText, true)
 		if err != nil {
 			return "", err
 		}
-		midBytes, err := BuildSMFFromAST(astRaw)
+		midBytes, err := BuildSMFFromASTForWork(astRaw, workIdx)
 		if err != nil {
 			return "", err
 		}
 		return "exported via built-in SMF Type 1 writer", os.WriteFile(dstPath, midBytes, 0o644)
 
 	case "mscz":
-		if err := p.runMS4(ctx, xmlP, dstPath); err != nil {
-			return logStr, err
+		if err := p.runMS4(ctx, xmlPath, dstPath); err != nil {
+			return "", err
 		}
 		if req.MirrorDynamics {
 			_ = mirrorMsczDynamics(dstPath)
@@ -204,10 +205,10 @@ func (p *Pipeline) ExportToFile(ctx context.Context, tympText string, req Export
 		return "exported .mscz", nil
 
 	case "pdf", "wav", "mp3":
-		srcForMS4 := xmlP
+		srcForMS4 := xmlPath
 		if req.MirrorDynamics && (format == "wav" || format == "mp3") {
-			tmpMscz := filepath.Join(tmpDir, "score.mscz")
-			if err := p.runMS4(ctx, xmlP, tmpMscz); err == nil {
+			tmpMscz := filepath.Join(tmpDir, fmt.Sprintf("score_w%d.mscz", workIdx))
+			if err := p.runMS4(ctx, xmlPath, tmpMscz); err == nil {
 				_ = mirrorMsczDynamics(tmpMscz)
 				srcForMS4 = tmpMscz
 			}
@@ -219,12 +220,310 @@ func (p *Pipeline) ExportToFile(ctx context.Context, tympText string, req Export
 	}
 }
 
+// ExportToFile converts in-memory .tymp text to the requested format at dstPath.
+func (p *Pipeline) ExportToFile(ctx context.Context, tympText string, req ExportRequest, dstPath string) (string, error) {
+	out, err := p.ExportToFileEx(ctx, tympText, req, dstPath)
+	return out.Log, err
+}
+
+func countASTWorks(astRaw json.RawMessage) int {
+	var parsed struct {
+		Works []json.RawMessage `json:"works"`
+	}
+	if err := json.Unmarshal(astRaw, &parsed); err != nil || len(parsed.Works) == 0 {
+		return 1
+	}
+	return len(parsed.Works)
+}
+
+func makeZipTarget(dstPath, defaultExt string) (zipDst, baseStem, entryExt string) {
+	entryExt = filepath.Ext(dstPath)
+	if entryExt == "" || strings.EqualFold(entryExt, ".zip") {
+		entryExt = defaultExt
+	}
+	baseStem = strings.TrimSuffix(filepath.Base(dstPath), filepath.Ext(dstPath))
+	if baseStem == "" {
+		baseStem = "score"
+	}
+	zipDst = dstPath
+	if !strings.EqualFold(filepath.Ext(zipDst), ".zip") {
+		zipDst = strings.TrimSuffix(dstPath, filepath.Ext(dstPath)) + ".zip"
+	}
+	return zipDst, baseStem, entryExt
+}
+
+// ExportToFileEx converts in-memory .tymp text, supporting explicit single-work selection (`req.WorkIdx`)
+// and automatic multi-work ZIP packaging when `req.AllWorks` is true or a multi-work score omits `req.WorkIdx`.
+func (p *Pipeline) ExportToFileEx(ctx context.Context, tympText string, req ExportRequest, dstPath string) (ExportOutcome, error) {
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+		return ExportOutcome{}, err
+	}
+	format := strings.ToLower(strings.TrimSpace(req.Format))
+	switch format {
+	case "tymp":
+		return ExportOutcome{ActualPath: dstPath, WorkCount: 1, Log: "saved .tymp"}, os.WriteFile(dstPath, []byte(tympText), 0o644)
+
+	case "svp":
+		tmpDir, err := os.MkdirTemp("", "tymp-svp-*")
+		if err != nil {
+			return ExportOutcome{}, err
+		}
+		defer os.RemoveAll(tmpDir)
+		inT := filepath.Join(tmpDir, "score.tymp")
+		if err := os.WriteFile(inT, []byte(tympText), 0o644); err != nil {
+			return ExportOutcome{}, err
+		}
+		nWorks := 1
+		if astRaw, aerr := p.eng.ParseAST(ctx, tympText, true); aerr == nil {
+			nWorks = countASTWorks(astRaw)
+		}
+		bundleAll := nWorks > 1 && (req.AllWorks || (req.WorkIdx == nil && req.SvpOpts.WorkIdx == 0))
+		if bundleAll {
+			zipDst, baseStem, ext := makeZipTarget(dstPath, ".svp")
+			var zipItems []struct{ name, src string }
+			for wi := 0; wi < nWorks; wi++ {
+				opts := req.SvpOpts
+				opts.WorkIdx = wi
+				entryName := fmt.Sprintf("%s%s", baseStem, ext)
+				if wi > 0 {
+					entryName = fmt.Sprintf("%s-%d%s", baseStem, wi+1, ext)
+				}
+				tmpOut := filepath.Join(tmpDir, fmt.Sprintf("out_%d%s", wi+1, ext))
+				if _, err := p.svpExp.ExportFile(ctx, inT, tmpOut, opts); err != nil {
+					return ExportOutcome{}, fmt.Errorf("导出第 %d 首作品 .svp 失败: %w", wi+1, err)
+				}
+				zipItems = append(zipItems, struct{ name, src string }{name: entryName, src: tmpOut})
+			}
+			if err := writeZipEntries(zipDst, zipItems); err != nil {
+				return ExportOutcome{}, err
+			}
+			return ExportOutcome{
+				ActualPath: zipDst,
+				IsZip:      true,
+				WorkCount:  nWorks,
+				Log:        fmt.Sprintf("已将全部 %d 首作品 .svp 打包导出为 ZIP (%s)", nWorks, filepath.Base(zipDst)),
+			}, nil
+		}
+		svpOpts := req.SvpOpts
+		if req.WorkIdx != nil {
+			if *req.WorkIdx < 0 || *req.WorkIdx >= nWorks {
+				return ExportOutcome{}, fmt.Errorf("作品索引 workIdx=%d 超出范围（共 %d 首作品，有效范围 0..%d）", *req.WorkIdx, nWorks, nWorks-1)
+			}
+			svpOpts.WorkIdx = *req.WorkIdx
+		}
+		logStr, err := p.svpExp.ExportFile(ctx, inT, dstPath, svpOpts)
+		return ExportOutcome{ActualPath: dstPath, WorkCount: nWorks, Log: logStr}, err
+
+	case "jianpu-pdf":
+		astRaw, err := p.eng.ParseAST(ctx, tympText, req.NoLyrics)
+		if err != nil {
+			return ExportOutcome{}, err
+		}
+		nWorks := countASTWorks(astRaw)
+		bundleAll := nWorks > 1 && (req.AllWorks || (req.WorkIdx == nil && req.JianpuOpts.WorkIdx == 0))
+		if bundleAll {
+			tmpDir, err := os.MkdirTemp("", "tymp-jppdf-*")
+			if err != nil {
+				return ExportOutcome{}, err
+			}
+			defer os.RemoveAll(tmpDir)
+			zipDst, baseStem, ext := makeZipTarget(dstPath, ".pdf")
+			var zipItems []struct{ name, src string }
+			for wi := 0; wi < nWorks; wi++ {
+				opts := req.JianpuOpts
+				opts.WorkIdx = wi
+				entryName := fmt.Sprintf("%s%s", baseStem, ext)
+				if wi > 0 {
+					entryName = fmt.Sprintf("%s-%d%s", baseStem, wi+1, ext)
+				}
+				tmpOut := filepath.Join(tmpDir, fmt.Sprintf("out_%d%s", wi+1, ext))
+				if err := jianpu.ExportPDF(ctx, astRaw, opts, tmpOut); err != nil {
+					return ExportOutcome{}, fmt.Errorf("导出第 %d 首作品简谱 PDF 失败: %w", wi+1, err)
+				}
+				zipItems = append(zipItems, struct{ name, src string }{name: entryName, src: tmpOut})
+			}
+			if err := writeZipEntries(zipDst, zipItems); err != nil {
+				return ExportOutcome{}, err
+			}
+			return ExportOutcome{
+				ActualPath: zipDst,
+				IsZip:      true,
+				WorkCount:  nWorks,
+				Log:        fmt.Sprintf("已将全部 %d 首作品简谱 PDF 打包导出为 ZIP (%s)", nWorks, filepath.Base(zipDst)),
+			}, nil
+		}
+		jpOpts := req.JianpuOpts
+		if req.WorkIdx != nil {
+			if *req.WorkIdx < 0 || *req.WorkIdx >= nWorks {
+				return ExportOutcome{}, fmt.Errorf("作品索引 workIdx=%d 超出范围（共 %d 首作品，有效范围 0..%d）", *req.WorkIdx, nWorks, nWorks-1)
+			}
+			jpOpts.WorkIdx = *req.WorkIdx
+		}
+		err = jianpu.ExportPDF(ctx, astRaw, jpOpts, dstPath)
+		return ExportOutcome{ActualPath: dstPath, WorkCount: nWorks, Log: "exported jianpu PDF"}, err
+
+	case "jianpu-svg":
+		astRaw, err := p.eng.ParseAST(ctx, tympText, req.NoLyrics)
+		if err != nil {
+			return ExportOutcome{}, err
+		}
+		nWorks := countASTWorks(astRaw)
+		bundleAll := nWorks > 1 && (req.AllWorks || (req.WorkIdx == nil && req.JianpuOpts.WorkIdx == 0))
+		if bundleAll {
+			tmpDir, err := os.MkdirTemp("", "tymp-jpsvg-*")
+			if err != nil {
+				return ExportOutcome{}, err
+			}
+			defer os.RemoveAll(tmpDir)
+			zipDst, baseStem, ext := makeZipTarget(dstPath, ".html")
+			var zipItems []struct{ name, src string }
+			for wi := 0; wi < nWorks; wi++ {
+				opts := req.JianpuOpts
+				opts.WorkIdx = wi
+				entryName := fmt.Sprintf("%s%s", baseStem, ext)
+				if wi > 0 {
+					entryName = fmt.Sprintf("%s-%d%s", baseStem, wi+1, ext)
+				}
+				res, err := jianpu.RenderSVG(astRaw, opts)
+				if err != nil {
+					return ExportOutcome{}, fmt.Errorf("导出第 %d 首作品简谱 HTML/SVG 失败: %w", wi+1, err)
+				}
+				tmpOut := filepath.Join(tmpDir, fmt.Sprintf("out_%d%s", wi+1, ext))
+				if err := os.WriteFile(tmpOut, []byte(res.HTML), 0o644); err != nil {
+					return ExportOutcome{}, err
+				}
+				zipItems = append(zipItems, struct{ name, src string }{name: entryName, src: tmpOut})
+			}
+			if err := writeZipEntries(zipDst, zipItems); err != nil {
+				return ExportOutcome{}, err
+			}
+			return ExportOutcome{
+				ActualPath: zipDst,
+				IsZip:      true,
+				WorkCount:  nWorks,
+				Log:        fmt.Sprintf("已将全部 %d 首作品简谱 HTML/SVG 打包导出为 ZIP (%s)", nWorks, filepath.Base(zipDst)),
+			}, nil
+		}
+		jpOpts := req.JianpuOpts
+		if req.WorkIdx != nil {
+			if *req.WorkIdx < 0 || *req.WorkIdx >= nWorks {
+				return ExportOutcome{}, fmt.Errorf("作品索引 workIdx=%d 超出范围（共 %d 首作品，有效范围 0..%d）", *req.WorkIdx, nWorks, nWorks-1)
+			}
+			jpOpts.WorkIdx = *req.WorkIdx
+		}
+		res, err := jianpu.RenderSVG(astRaw, jpOpts)
+		if err != nil {
+			return ExportOutcome{}, err
+		}
+		return ExportOutcome{
+			ActualPath: dstPath,
+			WorkCount:  nWorks,
+			Log:        fmt.Sprintf("exported %d HTML/SVG page(s)", len(res.Pages)),
+		}, os.WriteFile(dstPath, []byte(res.HTML), 0o644)
+	}
+
+	tmpDir, err := os.MkdirTemp("", "tymp-conv-*")
+	if err != nil {
+		return ExportOutcome{}, err
+	}
+	defer os.RemoveAll(tmpDir)
+	inT := filepath.Join(tmpDir, "score.tymp")
+	xmlP := filepath.Join(tmpDir, "score.musicxml")
+	if err := os.WriteFile(inT, []byte(tympText), 0o644); err != nil {
+		return ExportOutcome{}, err
+	}
+	dumpExp := (format == "expanded")
+	logStr, err := p.eng.ExportMusicXML(ctx, inT, xmlP, req.NoLyrics, dumpExp, false)
+	if err != nil {
+		return ExportOutcome{Log: logStr}, err
+	}
+	if format == "expanded" {
+		expP := filepath.Join(tmpDir, "opt", "score.expanded.tymp")
+		b, err := os.ReadFile(expP)
+		if err != nil {
+			return ExportOutcome{Log: logStr}, err
+		}
+		return ExportOutcome{ActualPath: dstPath, WorkCount: 1, Log: logStr}, os.WriteFile(dstPath, b, 0o644)
+	}
+
+	xmls := listGeneratedWorkXMLs(tmpDir)
+	if len(xmls) == 0 {
+		return ExportOutcome{Log: logStr}, fmt.Errorf("C 转换器未生成任何 MusicXML 文件")
+	}
+
+	// Explicit single-work selection
+	if req.WorkIdx != nil && !req.AllWorks {
+		wi := *req.WorkIdx
+		if wi < 0 || wi >= len(xmls) {
+			return ExportOutcome{Log: logStr}, fmt.Errorf("作品索引 workIdx=%d 超出范围（共 %d 首作品，有效范围 0..%d）", wi, len(xmls), len(xmls)-1)
+		}
+		sLog, err := p.exportSingleWorkFromXML(ctx, tympText, format, xmls[wi], tmpDir, dstPath, wi, req)
+		return ExportOutcome{ActualPath: dstPath, WorkCount: len(xmls), Log: strings.TrimSpace(logStr + " " + sLog)}, err
+	}
+
+	// Single work present: export directly without wrapping in ZIP
+	if len(xmls) == 1 {
+		sLog, err := p.exportSingleWorkFromXML(ctx, tympText, format, xmls[0], tmpDir, dstPath, 0, req)
+		return ExportOutcome{ActualPath: dstPath, WorkCount: 1, Log: strings.TrimSpace(logStr + " " + sLog)}, err
+	}
+
+	// Multiple works present AND (AllWorks || WorkIdx == nil): package ALL works into a .zip archive
+	// so subsequent works are never silently dropped!
+	ext := filepath.Ext(dstPath)
+	if ext == "" || strings.EqualFold(ext, ".zip") {
+		if format == "midi" {
+			ext = ".mid"
+		} else {
+			ext = "." + format
+		}
+	}
+	baseStem := strings.TrimSuffix(filepath.Base(dstPath), filepath.Ext(dstPath))
+	if baseStem == "" {
+		baseStem = "score"
+	}
+	zipDst := dstPath
+	if !strings.EqualFold(filepath.Ext(zipDst), ".zip") {
+		zipDst = strings.TrimSuffix(dstPath, filepath.Ext(dstPath)) + ".zip"
+	}
+	var zipItems []struct{ name, src string }
+	for wi, xPath := range xmls {
+		entryName := fmt.Sprintf("%s%s", baseStem, ext)
+		if wi > 0 {
+			entryName = fmt.Sprintf("%s-%d%s", baseStem, wi+1, ext)
+		}
+		tmpOut := filepath.Join(tmpDir, fmt.Sprintf("out_%d%s", wi+1, ext))
+		if _, err := p.exportSingleWorkFromXML(ctx, tympText, format, xPath, tmpDir, tmpOut, wi, req); err != nil {
+			return ExportOutcome{Log: logStr}, fmt.Errorf("导出第 %d 首作品失败: %w", wi+1, err)
+		}
+		zipItems = append(zipItems, struct{ name, src string }{name: entryName, src: tmpOut})
+	}
+	if err := writeZipEntries(zipDst, zipItems); err != nil {
+		return ExportOutcome{Log: logStr}, err
+	}
+	return ExportOutcome{
+		ActualPath: zipDst,
+		IsZip:      true,
+		WorkCount:  len(xmls),
+		Log:        fmt.Sprintf("已将全部 %d 首作品打包导出为 ZIP (%s)", len(xmls), filepath.Base(zipDst)),
+	}, nil
+}
+
 // ImportToTymp converts .musicxml / .mxl / .mid / .mscz / .mscx into .tymp text.
 func (p *Pipeline) ImportToTymp(ctx context.Context, srcPath string, parts string) (string, string, error) {
 	ext := strings.ToLower(filepath.Ext(srcPath))
 	if ext == ".tymp" || ext == ".txt" {
 		b, err := os.ReadFile(srcPath)
-		return string(b), "imported raw text", err
+		if err != nil {
+			return "", "", err
+		}
+		if len(b) == 0 {
+			return "", "", fmt.Errorf("导入的文件为空（0 字节），已拒绝导入")
+		}
+		txt, encNote, err := decodeTextBytes(b)
+		if err != nil {
+			return "", "", err
+		}
+		return txt, encNote, nil
 	}
 	tmpDir, err := os.MkdirTemp("", "tymp-imp-*")
 	if err != nil {
@@ -260,29 +559,167 @@ func (p *Pipeline) ImportToTymp(ctx context.Context, srcPath string, parts strin
 	return string(b), logStr, nil
 }
 
+func decodeTextBytes(b []byte) (string, string, error) {
+	// UTF-8 BOM
+	if len(b) >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF {
+		b = b[3:]
+	}
+	// UTF-16 LE BOM
+	if len(b) >= 2 && b[0] == 0xFF && b[1] == 0xFE {
+		u16 := make([]uint16, 0, (len(b)-2)/2)
+		for i := 2; i+1 < len(b); i += 2 {
+			u16 = append(u16, binary.LittleEndian.Uint16(b[i:i+2]))
+		}
+		return string(utf16.Decode(u16)), "imported UTF-16 LE (converted to UTF-8)", nil
+	}
+	// UTF-16 BE BOM
+	if len(b) >= 2 && b[0] == 0xFE && b[1] == 0xFF {
+		u16 := make([]uint16, 0, (len(b)-2)/2)
+		for i := 2; i+1 < len(b); i += 2 {
+			u16 = append(u16, binary.BigEndian.Uint16(b[i:i+2]))
+		}
+		return string(utf16.Decode(u16)), "imported UTF-16 BE (converted to UTF-8)", nil
+	}
+	if !utf8.Valid(b) {
+		return strings.ToValidUTF8(string(b), "\uFFFD"), "imported text (replaced invalid non-UTF-8 bytes; consider re-saving as UTF-8)", nil
+	}
+	return string(b), "imported raw UTF-8 text", nil
+}
+
+const maxMXLEntryBytes = 128 << 20
+
+func normalizeZipEntryPath(name string) (string, bool) {
+	p := path.Clean(strings.ReplaceAll(strings.TrimSpace(name), "\\", "/"))
+	p = strings.TrimPrefix(p, "/")
+	p = strings.TrimPrefix(p, "./")
+	if p == "" || p == "." || p == ".." || strings.HasPrefix(p, "../") {
+		return "", false
+	}
+	return p, true
+}
+
+func readZipEntryLimited(f *zip.File, limit int64) ([]byte, error) {
+	rc, err := f.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	data, err := io.ReadAll(io.LimitReader(rc, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("MXL 归档成员 %s 解压后超过 %d MiB 上限", f.Name, limit>>20)
+	}
+	return data, nil
+}
+
+// extractMXL resolves the root MusicXML score declared in META-INF/container.xml per the
+// MusicXML MXL specification, falling back cleanly only when container.xml is absent or empty.
 func extractMXL(mxlPath, outXML string) error {
 	zr, err := zip.OpenReader(mxlPath)
 	if err != nil {
 		return err
 	}
 	defer zr.Close()
+
+	exactMap := make(map[string]*zip.File, len(zr.File))
+	lowerMap := make(map[string]*zip.File, len(zr.File))
+	var containerFile *zip.File
 	for _, f := range zr.File {
-		low := strings.ToLower(f.Name)
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		norm, ok := normalizeZipEntryPath(f.Name)
+		if !ok {
+			continue
+		}
+		exactMap[norm] = f
+		low := strings.ToLower(norm)
+		if _, exists := lowerMap[low]; !exists {
+			lowerMap[low] = f
+		}
+		if low == "meta-inf/container.xml" {
+			containerFile = f
+		}
+	}
+
+	if containerFile != nil {
+		if cData, err := readZipEntryLimited(containerFile, 1<<20); err == nil {
+			type rootFile struct {
+				FullPath  string `xml:"full-path,attr"`
+				MediaType string `xml:"media-type,attr"`
+			}
+			var ctr struct {
+				RootFiles []rootFile `xml:"rootfiles>rootfile"`
+			}
+			if xml.Unmarshal(cData, &ctr) == nil && len(ctr.RootFiles) > 0 {
+				pick := func(match func(rootFile) bool) *zip.File {
+					for _, rf := range ctr.RootFiles {
+						if !match(rf) {
+							continue
+						}
+						norm, ok := normalizeZipEntryPath(rf.FullPath)
+						if !ok {
+							continue
+						}
+						if f, found := exactMap[norm]; found {
+							return f
+						}
+						if f, found := lowerMap[strings.ToLower(norm)]; found {
+							return f
+						}
+					}
+					return nil
+				}
+				chosen := pick(func(rf rootFile) bool {
+					mt := strings.ToLower(strings.TrimSpace(rf.MediaType))
+					return mt == "" || strings.Contains(mt, "musicxml")
+				})
+				if chosen == nil {
+					chosen = pick(func(_ rootFile) bool { return true })
+				}
+				if chosen != nil {
+					data, err := readZipEntryLimited(chosen, maxMXLEntryBytes)
+					if err != nil {
+						return err
+					}
+					return os.WriteFile(outXML, data, 0o644)
+				}
+			}
+		}
+	}
+
+	// Fallback when META-INF/container.xml is absent/unresolvable: prefer .musicxml over .xml, deterministic order.
+	type cand struct {
+		norm string
+		file *zip.File
+		pref int
+	}
+	var cands []cand
+	for norm, f := range exactMap {
+		low := strings.ToLower(norm)
 		if strings.HasPrefix(low, "meta-inf/") {
 			continue
 		}
-		if strings.HasSuffix(low, ".musicxml") || strings.HasSuffix(low, ".xml") {
-			rc, err := f.Open()
-			if err != nil {
-				return err
-			}
-			defer rc.Close()
-			data, err := io.ReadAll(rc)
-			if err != nil {
-				return err
-			}
-			return os.WriteFile(outXML, data, 0o644)
+		if strings.HasSuffix(low, ".musicxml") {
+			cands = append(cands, cand{norm: norm, file: f, pref: 0})
+		} else if strings.HasSuffix(low, ".xml") {
+			cands = append(cands, cand{norm: norm, file: f, pref: 1})
 		}
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].pref != cands[j].pref {
+			return cands[i].pref < cands[j].pref
+		}
+		return cands[i].norm < cands[j].norm
+	})
+	if len(cands) > 0 {
+		data, err := readZipEntryLimited(cands[0].file, maxMXLEntryBytes)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(outXML, data, 0o644)
 	}
 	return fmt.Errorf("no MusicXML entry found inside %s", mxlPath)
 }
@@ -358,9 +795,29 @@ func mirrorMsczDynamics(msczPath string) error {
 	return os.WriteFile(msczPath, buf.Bytes(), 0o644)
 }
 
-// BuildSMFFromAST emits a clean Standard MIDI File (Type 1, 480 PPQN) directly from C core AST
-// so MIDI export still works even on headless servers without MuseScore 4 installed.
+// BuildSMFFromAST emits a clean Standard MIDI File (Type 1, 480 PPQN) for work 0 directly
+// from C core AST so MIDI export works even on headless servers without MuseScore 4.
 func BuildSMFFromAST(astRaw json.RawMessage) ([]byte, error) {
+	return BuildSMFFromASTForWork(astRaw, 0)
+}
+
+// BuildSMFFromASTForWork emits an SMF Type 1 file (480 PPQN; 1 col16 = 120 ticks, 1 tick60 = 8 ticks)
+// for `workIdx`, preserving sequential tuplet group offsets (`grpId`/`grpOrd`), chord sharing,
+// tie merging, meter changes (0xFF 0x58), AND mid-segment tempo directions (0xFF 0x51).
+func BuildSMFFromASTForWork(astRaw json.RawMessage, workIdx int) ([]byte, error) {
+	type astNote struct {
+		Col      int  `json:"col"`
+		Dur      int  `json:"dur"`
+		DurNum   int  `json:"durNum"`
+		DurDen   int  `json:"durDen"`
+		GrpID    int  `json:"grpId"`
+		GrpOrd   int  `json:"grpOrd"`
+		Midi     int  `json:"midi"`
+		IsRest   bool `json:"isRest"`
+		IsChord  bool `json:"isChord"`
+		TieStart bool `json:"tieStart"`
+		TieStop  bool `json:"tieStop"`
+	}
 	var ast struct {
 		TimeSegs []struct {
 			Work     int     `json:"work"`
@@ -369,19 +826,19 @@ func BuildSMFFromAST(astRaw json.RawMessage) ([]byte, error) {
 			BeatType int     `json:"beatType"`
 			Tempo    float64 `json:"tempo"`
 		} `json:"timeSegs"`
+		Directions []struct {
+			Work  int     `json:"work"`
+			Col   int     `json:"col"`
+			Kind  string  `json:"kind"`
+			Tempo float64 `json:"tempo"`
+		} `json:"directions"`
 		Voices []struct {
-			NameEn  string `json:"nameEn"`
-			WorkIdx int    `json:"workIdx"`
-			Program int    `json:"program"`
-			Kind    int    `json:"kind"`
-			Notes   []struct {
-				Col    int  `json:"col"`
-				Dur    int  `json:"dur"`
-				DurNum int  `json:"durNum"`
-				DurDen int  `json:"durDen"`
-				Midi   int  `json:"midi"`
-				IsRest bool `json:"isRest"`
-			} `json:"notes"`
+			NameEn  string    `json:"nameEn"`
+			WorkIdx int       `json:"workIdx"`
+			IsEmpty bool      `json:"isEmpty"`
+			Program int       `json:"program"`
+			Kind    int       `json:"kind"`
+			Notes   []astNote `json:"notes"`
 		} `json:"voices"`
 	}
 	if err := json.Unmarshal(astRaw, &ast); err != nil {
@@ -402,11 +859,17 @@ func BuildSMFFromAST(astRaw json.RawMessage) ([]byte, error) {
 		}
 	}
 	type ev struct {
-		tick int64
-		data []byte
+		tick  int64
+		order int // lower emits first on identical tick (meta/program=0, noteOff=1, noteOn=2)
+		data  []byte
 	}
 	encodeTrack := func(evs []ev) []byte {
-		sort.SliceStable(evs, func(i, j int) bool { return evs[i].tick < evs[j].tick })
+		sort.SliceStable(evs, func(i, j int) bool {
+			if evs[i].tick != evs[j].tick {
+				return evs[i].tick < evs[j].tick
+			}
+			return evs[i].order < evs[j].order
+		})
 		var body bytes.Buffer
 		var prev int64
 		for _, e := range evs {
@@ -428,29 +891,116 @@ func BuildSMFFromAST(astRaw json.RawMessage) ([]byte, error) {
 	}
 
 	var tracks [][]byte
-	// Track 0: tempo & meter map (480 PPQN => 1 col16 = 120 ticks)
+	// Track 0: tempo & meter map (480 PPQN => 1 col16 = 120 ticks, 1 tick60 = 8 ticks)
 	var metaEvs []ev
-	bpm := 120.0
+	type tempoChange struct {
+		tick int64
+		prio int // 0=timeSeg, 1=direction (overrides segment base on identical tick)
+		bpm  float64
+	}
+	var tempoChanges []tempoChange
+	hasMeter := false
+	lastB, lastBT := -1, -1
+
+	segs := make([]struct {
+		StartCol int
+		Beats    int
+		BeatType int
+		Tempo    float64
+	}, 0, len(ast.TimeSegs))
 	for _, ts := range ast.TimeSegs {
-		if ts.Work != 0 {
+		if ts.Work != workIdx {
 			continue
 		}
-		if ts.Tempo > 0 {
-			bpm = ts.Tempo
-		}
-		uspq := uint32(60000000.0 / bpm)
-		tk := int64(ts.StartCol) * 120
-		metaEvs = append(metaEvs, ev{tick: tk, data: []byte{0xFF, 0x51, 0x03, byte(uspq >> 16), byte(uspq >> 8), byte(uspq)}})
+		segs = append(segs, struct {
+			StartCol int
+			Beats    int
+			BeatType int
+			Tempo    float64
+		}{ts.StartCol, ts.Beats, ts.BeatType, ts.Tempo})
 	}
-	if len(metaEvs) == 0 {
-		uspq := uint32(500000)
-		metaEvs = append(metaEvs, ev{tick: 0, data: []byte{0xFF, 0x51, 0x03, byte(uspq >> 16), byte(uspq >> 8), byte(uspq)}})
+	sort.SliceStable(segs, func(i, j int) bool { return segs[i].StartCol < segs[j].StartCol })
+	for _, ts := range segs {
+		tk := int64(ts.StartCol) * 120
+		if ts.Beats > 0 && ts.BeatType > 0 && (ts.Beats != lastB || ts.BeatType != lastBT) {
+			dd := byte(2)
+			switch ts.BeatType {
+			case 1:
+				dd = 0
+			case 2:
+				dd = 1
+			case 4:
+				dd = 2
+			case 8:
+				dd = 3
+			case 16:
+				dd = 4
+			case 32:
+				dd = 5
+			}
+			metaEvs = append(metaEvs, ev{tick: tk, order: 0, data: []byte{0xFF, 0x58, 0x04, byte(ts.Beats), dd, 24, 8}})
+			lastB, lastBT = ts.Beats, ts.BeatType
+			hasMeter = true
+		}
+		if ts.Tempo > 0 {
+			tempoChanges = append(tempoChanges, tempoChange{tick: tk, prio: 0, bpm: ts.Tempo})
+		}
+	}
+	for _, d := range ast.Directions {
+		if d.Work == workIdx && d.Kind == "tempo" && d.Tempo > 0 {
+			tk := int64(d.Col) * 120
+			if tk < 0 {
+				tk = 0
+			}
+			tempoChanges = append(tempoChanges, tempoChange{tick: tk, prio: 1, bpm: d.Tempo})
+		}
+	}
+	if !hasMeter {
+		metaEvs = append(metaEvs, ev{tick: 0, order: 0, data: []byte{0xFF, 0x58, 0x04, 4, 2, 24, 8}})
+	}
+	if len(tempoChanges) == 0 {
+		tempoChanges = append(tempoChanges, tempoChange{tick: 0, prio: 0, bpm: 120.0})
+	}
+	sort.SliceStable(tempoChanges, func(i, j int) bool {
+		if tempoChanges[i].tick != tempoChanges[j].tick {
+			return tempoChanges[i].tick < tempoChanges[j].tick
+		}
+		return tempoChanges[i].prio < tempoChanges[j].prio
+	})
+	// Collapse identical-tick tempo changes (last/highest-prio wins), then dedupe unchanged BPM
+	collapsed := make([]tempoChange, 0, len(tempoChanges))
+	for _, tc := range tempoChanges {
+		if len(collapsed) > 0 && collapsed[len(collapsed)-1].tick == tc.tick {
+			collapsed[len(collapsed)-1] = tc
+		} else {
+			collapsed = append(collapsed, tc)
+		}
+	}
+	lastUspq := uint32(0)
+	for _, tc := range collapsed {
+		bpm := tc.bpm
+		if bpm < 1 {
+			bpm = 120
+		}
+		uspq := uint32(60000000.0/bpm + 0.5)
+		if uspq != lastUspq {
+			metaEvs = append(metaEvs, ev{tick: tc.tick, order: 0, data: []byte{0xFF, 0x51, 0x03, byte(uspq >> 16), byte(uspq >> 8), byte(uspq)}})
+			lastUspq = uspq
+		}
 	}
 	tracks = append(tracks, encodeTrack(metaEvs))
 
+	type spanNote struct {
+		on       int64
+		off      int64
+		midi     int
+		tieStart bool
+		tieStop  bool
+	}
+
 	chanIdx := 0
 	for _, v := range ast.Voices {
-		if v.WorkIdx != 0 {
+		if v.WorkIdx != workIdx || v.IsEmpty {
 			continue
 		}
 		ch := byte(9) // GM channel 10 (0-based 9) for percussion/drumkit
@@ -473,22 +1023,118 @@ func BuildSMFFromAST(astRaw json.RawMessage) ([]byte, error) {
 			if prog > 127 {
 				prog = 127
 			}
-			evs = append(evs, ev{tick: 0, data: []byte{0xC0 | ch, byte(prog)}})
+			evs = append(evs, ev{tick: 0, order: 0, data: []byte{0xC0 | ch, byte(prog)}})
 		}
-		for _, n := range v.Notes {
+
+		// Stable ordering preserving C core sequential tuplet groups & trailing chord attachments
+		type indexedNote struct {
+			idx int
+			n   astNote
+		}
+		ordered := make([]indexedNote, len(v.Notes))
+		for i, n := range v.Notes {
+			ordered[i] = indexedNote{idx: i, n: n}
+		}
+		sort.SliceStable(ordered, func(i, j int) bool {
+			a, b := ordered[i].n, ordered[j].n
+			if a.Col != b.Col {
+				return a.Col < b.Col
+			}
+			if a.GrpID != b.GrpID && a.GrpID > 0 && b.GrpID > 0 {
+				return a.GrpID < b.GrpID
+			}
+			if a.GrpID == b.GrpID && a.GrpID > 0 && a.GrpOrd != b.GrpOrd {
+				return a.GrpOrd < b.GrpOrd
+			}
+			return ordered[i].idx < ordered[j].idx
+		})
+
+		// Compute exact cumulative ticks per tuplet group (mirroring core/tymp2svp.c Stage 2)
+		var spans []spanNote
+		curGID := 0
+		var grpBase, grpAccNum, grpDen, grpPrevEnd int64
+		var anchorOn, anchorDur int64
+		hasAnchor := false
+
+		for _, item := range ordered {
+			n := item.n
+			var on, dur int64
+			if n.IsChord && hasAnchor {
+				on = anchorOn
+				dur = anchorDur
+			} else {
+				dnum := int64(n.DurNum)
+				dden := int64(n.DurDen)
+				if dnum <= 0 {
+					dc := int64(n.Dur)
+					if dc <= 0 {
+						dc = 1
+					}
+					dnum = dc * 15
+					dden = 1
+				}
+				if dden <= 0 {
+					dden = 1
+				}
+				if n.GrpID > 0 {
+					if n.GrpID != curGID {
+						curGID = n.GrpID
+						grpBase = int64(n.Col) * 120
+						grpAccNum = 0
+						grpDen = dden
+						grpPrevEnd = grpBase
+					}
+					if dden == grpDen {
+						grpAccNum += dnum
+						newEnd := grpBase + (grpAccNum*8)/grpDen
+						on = grpPrevEnd
+						dur = newEnd - grpPrevEnd
+						grpPrevEnd = newEnd
+					} else {
+						on = grpPrevEnd
+						dur = (dnum * 8) / dden
+						grpPrevEnd = on + dur
+					}
+				} else {
+					curGID = 0
+					on = int64(n.Col) * 120
+					dur = (dnum * 8) / dden
+				}
+				if dur < 1 {
+					dur = 1
+				}
+				anchorOn = on
+				anchorDur = dur
+				hasAnchor = true
+			}
+
 			if n.IsRest || n.Midi < 0 || n.Midi > 127 {
 				continue
 			}
-			on := int64(n.Col) * 120
-			dur := int64(n.Dur) * 120
-			if n.DurNum > 0 && n.DurDen > 0 {
-				dur = int64(n.DurNum) * 8 / int64(n.DurDen) // 480 / 60 = 8
+			sn := spanNote{on: on, off: on + dur, midi: n.Midi, tieStart: n.TieStart, tieStop: n.TieStop}
+			// Merge adjacent tied continuations of identical pitch
+			merged := false
+			if sn.tieStop {
+				for k := len(spans) - 1; k >= 0; k-- {
+					if spans[k].midi == sn.midi && spans[k].tieStart && sn.on >= spans[k].off-2 && sn.on <= spans[k].off+2 {
+						spans[k].off = sn.off
+						spans[k].tieStart = sn.tieStart
+						merged = true
+						break
+					}
+				}
 			}
-			if dur < 1 {
-				dur = 1
+			if !merged {
+				spans = append(spans, sn)
 			}
-			evs = append(evs, ev{tick: on, data: []byte{0x90 | ch, byte(n.Midi), 92}})
-			evs = append(evs, ev{tick: on + dur, data: []byte{0x80 | ch, byte(n.Midi), 0}})
+		}
+
+		for _, sn := range spans {
+			if sn.off <= sn.on {
+				sn.off = sn.on + 1
+			}
+			evs = append(evs, ev{tick: sn.on, order: 2, data: []byte{0x90 | ch, byte(sn.midi), 92}})
+			evs = append(evs, ev{tick: sn.off, order: 1, data: []byte{0x80 | ch, byte(sn.midi), 0}})
 		}
 		tracks = append(tracks, encodeTrack(evs))
 	}

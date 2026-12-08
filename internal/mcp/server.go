@@ -250,9 +250,12 @@ func handleToolCall(opts ServerOptions, store *workspace.Store, eng *engine.Engi
 		rel := str("path")
 		proposed := str("proposedText")
 		expl := str("explanation")
-		orig, _, err := store.ReadFile(rel)
+		orig, origSHA, err := store.ReadFile(rel)
+		baseMissing := false
 		if err != nil {
 			orig = ""
+			origSHA = ""
+			baseMissing = true
 		}
 		// Pre-validate with C core before staging!
 		if _, err := eng.ParseAST(ctx, proposed, false); err != nil {
@@ -260,11 +263,14 @@ func handleToolCall(opts ServerOptions, store *workspace.Store, eng *engine.Engi
 		}
 		if opts.StagingURL != "" {
 			body, _ := json.Marshal(map[string]any{
-				"turnId":       opts.TurnID,
-				"filePath":     rel,
-				"explanation":  expl,
-				"originalText": orig,
-				"proposedText": proposed,
+				"turnId":        opts.TurnID,
+				"workspaceRoot": store.Root(),
+				"filePath":      rel,
+				"baseSha256":    origSHA,
+				"baseMissing":   baseMissing,
+				"explanation":   expl,
+				"originalText":  orig,
+				"proposedText":  proposed,
 			})
 			req, _ := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(opts.StagingURL, "/")+"/internal/ai/proposals", bytes.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")

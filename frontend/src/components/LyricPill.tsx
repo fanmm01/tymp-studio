@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { getVisualViewportBounds } from '../hooks/useViewportMode';
 
 export interface LyricPillState {
   voiceLine: number;
@@ -39,14 +40,23 @@ export const LyricPill: React.FC<Props> = ({
     return () => cancelAnimationFrame(id);
   }, [pill.voiceLine, pill.targetSlot, pill.initialText]);
 
-  const left = Math.max(12, Math.min(window.innerWidth - 310, pill.x - 24));
-  const top = Math.max(54, Math.min(window.innerHeight - 72, pill.y + 6));
+  const vv = getVisualViewportBounds();
+  const isPhone = vv.width < 768;
+  const left = isPhone ? 8 : Math.max(12, Math.min(vv.width - 310, pill.x - 24));
+  const top = isPhone
+    ? Math.max(vv.offsetTop + 52, vv.offsetTop + vv.height - 62)
+    : Math.max(vv.offsetTop + 54, Math.min(vv.offsetTop + vv.height - 72, pill.y + 6));
 
   return (
     <div
       className="lyric-pill"
-      style={{ left, top }}
+      style={{
+        left,
+        top,
+        ...(isPhone ? { right: 8, maxWidth: 'calc(100vw - 16px)' } : {}),
+      }}
       onMouseDown={(e) => e.stopPropagation()}
+      onPointerDown={(e) => e.stopPropagation()}
       title="Enter 确认 | Space/Tab 跳下一音 | Shift+Tab 上一音 | Shift+Enter 顺延插入 | Del 清空 | Esc 取消"
     >
       <span className="lyric-pill-tag">词 #{pill.targetSlot + 1}{pill.isDraft ? '·草稿' : ''}</span>

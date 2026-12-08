@@ -3,9 +3,11 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +28,7 @@ type Options struct {
 	SoundFontPath     string
 	Sv2BridgeDir      string
 	AgyPath           string
+	DisableAI         bool
 	AllowAIFullAccess bool
 	IsDesktop         bool
 	AuthConfig        auth.Config
@@ -36,9 +39,24 @@ type Event struct {
 	Data  any    `json:"data"`
 }
 
+var ErrWorkspaceMismatch = errors.New("workspace root mismatch")
+
+func sameWorkspaceRoot(a, b string) bool {
+	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
+		return false
+	}
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
 type Service struct {
 	Opts      Options
 	Auth      *auth.Manager
+	storeMu   sync.RWMutex
 	Store     *workspace.Store
 	Engine    *engine.Engine
 	SvpExp    *sv2.Exporter
@@ -50,6 +68,13 @@ type Service struct {
 	subMu sync.RWMutex
 	subs  map[int]func(Event)
 	subID int
+}
+
+func (s *Service) currentStore() *workspace.Store {
+	s.storeMu.RLock()
+	st := s.Store
+	s.storeMu.RUnlock()
+	return st
 }
 
 type SystemInfo struct {
@@ -65,11 +90,17 @@ type SystemInfo struct {
 }
 
 type FileReadResult struct {
-	Path    string                 `json:"path"`
-	Content string                 `json:"content"`
-	SHA256  string                 `json:"sha256"`
-	Meta    *workspace.ProjectMeta `json:"meta"`
-	AST     json.RawMessage        `json:"ast"`
+	Path       string                 `json:"path"`
+	Content    string                 `json:"content"`
+	SHA256     string                 `json:"sha256"`
+	Meta       *workspace.ProjectMeta `json:"meta"`
+	AST        json.RawMessage        `json:"ast"`
+	ParseError string                 `json:"parseError,omitempty"`
+}
+
+type ImportResult struct {
+	File *FileReadResult `json:"file"`
+	Log  string          `json:"log"`
 }
 
 type ToolResult struct {
@@ -84,6 +115,10 @@ func NewService(opts Options) (*Service, error) {
 		opts.AuthConfig.BindAddr = "127.0.0.1:0"
 		opts.AllowAIFullAccess = true // local desktop user owns the machine
 		opts.AuthConfig.AllowAIFullAccess = true
+	}
+	if opts.DisableAI {
+		opts.AllowAIFullAccess = false
+		opts.AuthConfig.AllowAIFullAccess = false
 	}
 	authMgr, err := auth.NewManager(opts.AuthConfig)
 	if err != nil {
@@ -112,6 +147,7 @@ func NewService(opts Options) (*Service, error) {
 	}
 	s.AI = ai.NewOrchestrator(ai.Config{
 		AgyPath:           opts.AgyPath,
+		DisableAI:         opts.DisableAI,
 		AllowAIFullAccess: opts.AllowAIFullAccess,
 	}, store, eng, func(ev ai.StreamEvent) {
 		s.Broadcast(Event{Topic: "ai", Data: ev})
@@ -175,6 +211,24 @@ func (s *Service) ListFiles(dir string) ([]workspace.Entry, error) {
 	return s.Store.ListFiles(dir)
 }
 
+// OpenScoreRaw reads a score and its sidecar metadata without invoking the C99 AST daemon.
+// Used by lightweight mobile sync (?raw=1) and zero-core cloud relay deployments.
+func (s *Service) OpenScoreRaw(rel string) (*FileReadResult, error) {
+	st := s.currentStore()
+	content, sha, err := st.ReadFile(rel)
+	if err != nil {
+		return nil, err
+	}
+	meta, _ := st.LoadMeta(rel)
+	return &FileReadResult{
+		Path:    rel,
+		Content: content,
+		SHA256:  sha,
+		Meta:    meta,
+		AST:     json.RawMessage(`{"version":1,"parseMs":0,"headWidth":64,"works":[],"voices":[],"rows":[],"groups":[],"timeSegs":[],"chords":[],"marks":[],"directions":[],"diagnostics":[]}`),
+	}, nil
+}
+
 func (s *Service) OpenScore(ctx context.Context, rel string) (*FileReadResult, error) {
 	content, sha, err := s.Store.ReadFile(rel)
 	if err != nil {
@@ -182,33 +236,121 @@ func (s *Service) OpenScore(ctx context.Context, rel string) (*FileReadResult, e
 	}
 	meta, _ := s.Store.LoadMeta(rel)
 	ast, err := s.Engine.ParseAST(ctx, content, false)
+	parseErr := ""
 	if err != nil {
-		ast = json.RawMessage(`{"version":1,"voices":[],"rows":[],"groups":[],"timeSegs":[],"chords":[],"marks":[],"directions":[],"diagnostics":[]}`)
+		parseErr = err.Error()
+		ast = json.RawMessage(`{"version":1,"parseMs":0,"headWidth":64,"works":[],"voices":[],"rows":[],"groups":[],"timeSegs":[],"chords":[],"marks":[],"directions":[],"diagnostics":[]}`)
 	}
 	return &FileReadResult{
-		Path:    rel,
-		Content: content,
-		SHA256:  sha,
-		Meta:    meta,
-		AST:     ast,
+		Path:       rel,
+		Content:    content,
+		SHA256:     sha,
+		Meta:       meta,
+		AST:        ast,
+		ParseError: parseErr,
 	}, nil
 }
 
-func (s *Service) SaveScore(rel, content string, reason string) (string, error) {
-	sha, err := s.Store.AtomicWrite(rel, content, true, reason)
+// ImportLocalFile imports a score directly from a local file path into the workspace (zero HTTP multipart overhead).
+func (s *Service) ImportLocalFile(ctx context.Context, absPath, targetRel, parts string) (*ImportResult, error) {
+	info, err := os.Stat(absPath)
+	if err != nil {
+		return nil, fmt.Errorf("无法读取文件: %w", err)
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("不能导入文件夹，请改用「打开文件夹」切换工作区")
+	}
+	if info.Size() == 0 {
+		return nil, fmt.Errorf("源文件为空（0 字节），已拒绝导入")
+	}
+	tympText, logStr, err := s.Converter.ImportToTymp(ctx, absPath, parts)
+	if err != nil {
+		return nil, err
+	}
+	if len(tympText) == 0 {
+		return nil, fmt.Errorf("转换结果为空（0 字节），已拒绝覆盖工作区")
+	}
+	if strings.TrimSpace(targetRel) == "" {
+		base := filepath.Base(absPath)
+		targetRel = strings.TrimSuffix(base, filepath.Ext(base)) + ".tymp"
+	}
+	if _, err := s.SaveScore(targetRel, tympText, "import"); err != nil {
+		return nil, err
+	}
+	res, err := s.OpenScore(ctx, targetRel)
+	if err != nil {
+		return nil, err
+	}
+	return &ImportResult{File: res, Log: logStr}, nil
+}
+
+// SwitchWorkspace switches the active workspace root directory (desktop mode only).
+func (s *Service) SwitchWorkspace(absDir string) (string, error) {
+	if !s.Opts.IsDesktop {
+		return "", fmt.Errorf("Web 服务端模式禁止在运行期切换工作区根目录")
+	}
+	st, err := workspace.NewStore(absDir)
 	if err != nil {
 		return "", err
 	}
-	s.Broadcast(Event{Topic: "file_changed", Data: map[string]string{"path": rel, "source": "save", "sha256": sha}})
+	s.storeMu.Lock()
+	s.Store = st
+	s.Opts.WorkspaceDir = st.Root()
+	s.storeMu.Unlock()
+	if s.AI != nil {
+		s.AI.SetStore(st)
+	}
+	s.Broadcast(Event{Topic: "workspace_changed", Data: map[string]string{"root": st.Root()}})
+	return st.Root(), nil
+}
+
+func (s *Service) SaveScore(rel, content string, reason string) (string, error) {
+	return s.SaveScoreChecked(rel, content, "", "", reason)
+}
+
+// SaveScoreChecked verifies optional workspaceRoot & expectedSHA atomically before writing.
+func (s *Service) SaveScoreChecked(rel, content, expectedSHA, workspaceRoot, reason string) (string, error) {
+	st := s.currentStore()
+	if strings.TrimSpace(workspaceRoot) != "" && !sameWorkspaceRoot(workspaceRoot, st.Root()) {
+		return "", fmt.Errorf("%w: 请求工作区 %q 与当前活动工作区 %q 不一致，已拒绝写入", ErrWorkspaceMismatch, workspaceRoot, st.Root())
+	}
+	sha, err := st.AtomicWriteIfMatch(rel, content, expectedSHA, true, reason)
+	if err != nil {
+		return "", err
+	}
+	s.Broadcast(Event{Topic: "file_changed", Data: map[string]string{
+		"path":          rel,
+		"source":        "save",
+		"sha256":        sha,
+		"workspaceRoot": st.Root(),
+	}})
 	return sha, nil
 }
 
 func (s *Service) CreateScore(ctx context.Context, rel string, spec engine.NewScoreSpec) (*FileReadResult, error) {
+	if strings.TrimSpace(rel) == "" {
+		return nil, fmt.Errorf("文件名不能为空")
+	}
 	if !strings.HasSuffix(strings.ToLower(rel), ".tymp") && !strings.HasSuffix(strings.ToLower(rel), ".txt") {
 		rel += ".tymp"
 	}
+	b := spec.Beats
+	bt := spec.BeatType
+	if b == 0 {
+		b = 4
+	}
+	if bt == 0 {
+		bt = 4
+	}
+	if err := engine.ValidateMeter(b, bt); err != nil {
+		return nil, err
+	}
 	txt := engine.GenerateNewScore(spec)
-	if _, err := s.Store.AtomicWrite(rel, txt, false, "new"); err != nil {
+	st := s.currentStore()
+	if _, err := st.CreateExclusive(rel, txt); err != nil {
+		if errors.Is(err, workspace.ErrAlreadyExists) {
+			return nil, fmt.Errorf("%w: 文件 %q 已存在，为防止覆盖原稿已拒绝新建", workspace.ErrAlreadyExists, rel)
+		}
 		return nil, err
 	}
 	return s.OpenScore(ctx, rel)
@@ -268,22 +410,22 @@ func (s *Service) ExportToWorkspace(ctx context.Context, srcRel, content string,
 	if strings.TrimSpace(outName) == "" {
 		outName = filepath.ToSlash(filepath.Join("opt", base+ext))
 	}
-	dstAbs, err := s.Store.SafePath(outName)
+	st := s.currentStore()
+	dstAbs, err := st.SafePath(outName)
 	if err != nil {
 		return "", "", err
 	}
-	logStr, err := s.Converter.ExportToFile(ctx, content, req, dstAbs)
+	outcome, err := s.Converter.ExportToFileEx(ctx, content, req, dstAbs)
 	if err != nil {
-		return "", logStr, err
+		return "", outcome.Log, err
 	}
-	return outName, logStr, nil
+	if outcome.IsZip && !strings.EqualFold(filepath.Ext(outName), ".zip") {
+		outName = strings.TrimSuffix(outName, filepath.Ext(outName)) + ".zip"
+	}
+	return outName, outcome.Log, nil
 }
 
 func (s *Service) ExportTempBytes(ctx context.Context, content string, req converter.ExportRequest) ([]byte, string, string, error) {
-	if strings.EqualFold(req.Format, "svp") {
-		b, logStr, err := s.SvpExp.ExportBytes(ctx, content, req.SvpOpts)
-		return b, "application/json; charset=utf-8", logStr, err
-	}
 	tmpDir, err := os.MkdirTemp("", "tymp-dl-*")
 	if err != nil {
 		return nil, "", "", err
@@ -297,17 +439,26 @@ func (s *Service) ExportTempBytes(ctx context.Context, content string, req conve
 	} else if req.Format == "jianpu-svg" {
 		ext = ".html"
 	}
-	dst := filepath.Join(tmpDir, "export"+ext)
-	logStr, err := s.Converter.ExportToFile(ctx, content, req, dst)
+	dst := filepath.Join(tmpDir, "score"+ext)
+	outcome, err := s.Converter.ExportToFileEx(ctx, content, req, dst)
 	if err != nil {
-		return nil, "", logStr, err
+		return nil, "", outcome.Log, err
 	}
-	b, err := os.ReadFile(dst)
+	readPath := outcome.ActualPath
+	if readPath == "" {
+		readPath = dst
+	}
+	b, err := os.ReadFile(readPath)
 	if err != nil {
-		return nil, "", logStr, err
+		return nil, "", outcome.Log, err
+	}
+	if outcome.IsZip {
+		return b, "application/zip", outcome.Log, nil
 	}
 	ctype := "application/octet-stream"
 	switch strings.ToLower(req.Format) {
+	case "svp":
+		ctype = "application/json; charset=utf-8"
 	case "tymp", "expanded":
 		ctype = "text/plain; charset=utf-8"
 	case "musicxml":
@@ -323,7 +474,15 @@ func (s *Service) ExportTempBytes(ctx context.Context, content string, req conve
 	case "mp3":
 		ctype = "audio/mpeg"
 	}
-	return b, ctype, logStr, nil
+	return b, ctype, outcome.Log, nil
+}
+
+func (s *Service) SaveMetaChecked(rel string, meta *workspace.ProjectMeta, workspaceRoot string) error {
+	st := s.currentStore()
+	if strings.TrimSpace(workspaceRoot) != "" && !sameWorkspaceRoot(workspaceRoot, st.Root()) {
+		return fmt.Errorf("%w: 元数据保存工作区不匹配", ErrWorkspaceMismatch)
+	}
+	return st.SaveMeta(rel, meta)
 }
 
 func (s *Service) LoadMeta(rel string) (*workspace.ProjectMeta, error) {

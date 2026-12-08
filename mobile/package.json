@@ -1,0 +1,31 @@
+{
+  "name": "tymp-studio-mobile",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Capacitor 7 native shell (Android API 26-36 & iOS 15+) for Tymp Studio",
+  "scripts": {
+    "sync:android": "cap sync android",
+    "sync:ios": "cap sync ios",
+    "sync": "cap sync",
+    "open:android": "cap open android",
+    "open:ios": "cap open ios"
+  },
+  "dependencies": {
+    "@capacitor-community/keep-awake": "^7.0.0",
+    "@capacitor/android": "^7.2.0",
+    "@capacitor/app": "^7.0.1",
+    "@capacitor/core": "^7.2.0",
+    "@capacitor/filesystem": "^7.1.2",
+    "@capacitor/haptics": "^7.0.1",
+    "@capacitor/ios": "^7.2.0",
+    "@capacitor/keyboard": "^7.0.1",
+    "@capacitor/network": "^7.0.1",
+    "@capacitor/preferences": "^7.0.1",
+    "@capacitor/share": "^7.0.1",
+    "@capacitor/status-bar": "^7.0.1"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.2.0",
+    "typescript": "^7.0.2"
+  }
+}

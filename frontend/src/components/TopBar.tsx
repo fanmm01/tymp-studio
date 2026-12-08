@@ -1,12 +1,18 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Cloud,
+  CloudOff,
   Command,
   Download,
   FilePlus2,
+  Globe,
   HelpCircle,
   LogOut,
+  Menu,
   Mic2,
   Moon,
+  MoreHorizontal,
+  PanelLeft,
   Pause,
   Play,
   Redo2,
@@ -14,6 +20,7 @@ import {
   Save,
   SkipBack,
   Sliders,
+  Smartphone,
   Sparkles,
   Square,
   Sun,
@@ -21,11 +28,13 @@ import {
   Undo2,
   Upload,
   Volume2,
-  PanelLeft,
+  X,
 } from 'lucide-react';
 import { api } from '../api/client';
-import { audioEngine } from '../audio/AudioEngine';
+import { audioEngine, isCellularConnection } from '../audio/AudioEngine';
 import { colToMeasureBeat } from '../editor/beatNavigation';
+import { useViewportMode } from '../hooks/useViewportMode';
+import { lockLandscape } from '../platform/mobileBridge';
 import { useStudioStore } from '../store/studioStore';
 
 function formatSec(sec: number): string {
@@ -36,7 +45,22 @@ function formatSec(sec: number): string {
   return `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}.${tenths}`;
 }
 
-export const TopBar: React.FC<{ onPickImport: () => void }> = ({ onPickImport }) => {
+export interface TopBarProps {
+  onPickImport: () => void;
+  engineMode?: 'hybrid' | 'remote' | 'offline';
+  pendingSyncCount?: number;
+  onOpenServerPair?: () => void;
+}
+
+export const TopBar: React.FC<TopBarProps> = ({
+  onPickImport,
+  engineMode,
+  pendingSyncCount = 0,
+  onOpenServerPair,
+}) => {
+  const viewport = useViewportMode();
+  const isPhone = viewport.layoutTier === 'phone';
+
   const filePath = useStudioStore((s) => s.filePath);
   const dirty = useStudioStore((s) => s.dirty);
   const ast = useStudioStore((s) => s.ast);
@@ -72,10 +96,290 @@ export const TopBar: React.FC<{ onPickImport: () => void }> = ({ onPickImport })
   const showToast = useStudioStore((s) => s.showToast);
 
   const [sfState, setSfState] = useState(() => audioEngine.getStatus());
+  const [overflowOpen, setOverflowOpen] = useState(false);
+  const [landscapeLocked, setLandscapeLocked] = useState(false);
+
   useEffect(() => audioEngine.onStatus(() => setSfState(audioEngine.getStatus())), []);
 
   const mb = colToMeasureBeat(ast, 0, Math.floor(playCol));
   const title = ast?.works?.[0]?.title;
+
+  const handleLoadSf = () => {
+    if (sfState.backend === 'spessasynth') {
+      showToast('MS Basic.sf3 高品质音色库已就绪（再次切换可在移动端菜单退回合成器）', 'success');
+      return;
+    }
+    if (isPhone && isCellularConnection()) {
+      const ok = window.confirm('当前处于蜂窝/省流量网络，MS Basic.sf3 约 51 MB，是否继续下载？');
+      if (!ok) return;
+    }
+    showToast('正在后台流式加载 MS Basic.sf3（加载期间内置合成器可用）', 'info');
+    void api.soundFontRequest().then(({ url, headers }) => audioEngine.loadSoundFont(url, headers, 'full'));
+  };
+
+  const handleToggleLandscape = async () => {
+    const next = !landscapeLocked;
+    const ok = await lockLandscape(next);
+    setLandscapeLocked(ok ? next : false);
+    if (ok) showToast(next ? '已锁定横屏模式' : '已恢复自动旋转', 'info');
+    else showToast('当前浏览器不支持直接锁屏旋转，请使用系统旋转开关', 'info');
+  };
+
+  const modeLabel =
+    engineMode === 'hybrid'
+      ? '在线同步'
+      : engineMode === 'remote'
+      ? '远端直连'
+      : engineMode === 'offline'
+      ? '离线单机'
+      : null;
+
+  if (isPhone) {
+    return (
+      <>
+        <header className="topbar" data-testid="mobile-topbar">
+          <button
+            className="btn btn-icon"
+            onClick={toggleLeft}
+            aria-label="打开文件与大纲抽屉"
+            data-testid="mobile-menu-left"
+          >
+            <Menu size={20} />
+          </button>
+
+          <button
+            type="button"
+            className="topbar-file-compact"
+            onClick={() => (onOpenServerPair ? onOpenServerPair() : toggleLeft())}
+            title={filePath || '未打开文件'}
+          >
+            {dirty && <span className="dirty-dot" title="有未保存改动" />}
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              {filePath ? filePath.split('/').pop() : 'Tymp Studio'}
+            </span>
+            {engineMode && (
+              <span
+                className={`badge ${
+                  engineMode === 'hybrid'
+                    ? 'badge-success'
+                    : engineMode === 'remote'
+                    ? 'badge-info'
+                    : 'badge-warn'
+                }`}
+                style={{ marginLeft: 'auto', flexShrink: 0 }}
+              >
+                {engineMode === 'hybrid' ? '同步' : engineMode === 'remote' ? '直连' : '离线'}
+                {pendingSyncCount > 0 ? `·${pendingSyncCount}` : ''}
+              </span>
+            )}
+          </button>
+
+          <button
+            className={`btn btn-icon ${playing ? 'btn-play-active' : ''}`}
+            onClick={() => {
+              audioEngine.unlockFromGesture();
+              togglePlay();
+            }}
+            disabled={!ast}
+            aria-label={playing ? '暂停试听' : '播放试听'}
+            data-testid="mobile-play-btn"
+          >
+            {playing ? <Pause size={19} /> : <Play size={19} />}
+          </button>
+
+          <button
+            className="btn btn-icon"
+            onClick={undo}
+            disabled={undoLen === 0}
+            aria-label="撤销"
+          >
+            <Undo2 size={18} />
+          </button>
+
+          <button
+            className="btn btn-icon"
+            onClick={redo}
+            disabled={redoLen === 0}
+            aria-label="重做"
+          >
+            <Redo2 size={18} />
+          </button>
+
+          <button
+            className="btn btn-icon"
+            onClick={() => setOverflowOpen(true)}
+            aria-label="更多操作"
+            data-testid="mobile-overflow-btn"
+          >
+            <MoreHorizontal size={20} />
+          </button>
+        </header>
+
+        {overflowOpen && (
+          <>
+            <div className="mobile-sheet-backdrop" onClick={() => setOverflowOpen(false)} />
+            <div className="floating-pop mobile-ctx-sheet" data-testid="mobile-overflow-sheet">
+              <div className="sheet-grabber" />
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '2px 8px 8px' }}>
+                <span style={{ fontWeight: 700, fontSize: 13.5 }}>
+                  {title || filePath?.split('/').pop() || 'Tymp Studio'}
+                </span>
+                <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--playhead)' }}>
+                  M{String(mb.measure).padStart(2, '0')}.{mb.beat} / {formatSec(playSec)}
+                </span>
+                <button className="btn btn-icon" onClick={() => setOverflowOpen(false)} aria-label="关闭菜单">
+                  <X size={18} />
+                </button>
+              </div>
+
+              <div className="mobile-menu-grid">
+                <button
+                  className={`mobile-menu-tile ${dirty ? 'active' : ''}`}
+                  disabled={!filePath}
+                  onClick={() => { setOverflowOpen(false); void saveCurrentFile('manual'); }}
+                >
+                  <Save size={18} /> 保存
+                </button>
+                <button
+                  className="mobile-menu-tile"
+                  onClick={() => { setOverflowOpen(false); setModal('new-score'); }}
+                >
+                  <FilePlus2 size={18} /> 新建乐谱
+                </button>
+                <button
+                  className="mobile-menu-tile"
+                  onClick={() => { setOverflowOpen(false); onPickImport(); }}
+                >
+                  <Upload size={18} /> 导入
+                </button>
+                <button
+                  className="mobile-menu-tile"
+                  disabled={!filePath}
+                  onClick={() => { setOverflowOpen(false); setModal('export'); }}
+                >
+                  <Download size={18} /> 导出/分享
+                </button>
+                <button
+                  className="mobile-menu-tile"
+                  disabled={!filePath}
+                  onClick={() => { setOverflowOpen(false); setModal('sv2-push'); }}
+                >
+                  <Mic2 size={18} /> SV2 推轨
+                </button>
+                <button
+                  className={`mobile-menu-tile ${rightTab === 'ai' ? 'active' : ''}`}
+                  onClick={() => { setOverflowOpen(false); setRightTab('ai'); }}
+                >
+                  <Sparkles size={18} /> AI 编曲
+                </button>
+                <button
+                  className={`mobile-menu-tile ${bottomTab === 'mixer' ? 'active' : ''}`}
+                  onClick={() => { setOverflowOpen(false); setBottomTab('mixer'); }}
+                >
+                  <Sliders size={18} /> 混音/简谱
+                </button>
+                {onOpenServerPair && (
+                  <button
+                    className={`mobile-menu-tile ${engineMode === 'hybrid' || engineMode === 'remote' ? 'active' : ''}`}
+                    onClick={() => { setOverflowOpen(false); onOpenServerPair(); }}
+                  >
+                    {engineMode === 'offline' ? <CloudOff size={18} /> : engineMode === 'remote' ? <Globe size={18} /> : <Cloud size={18} />}
+                    {modeLabel || '联网配对'}
+                  </button>
+                )}
+                <button
+                  className={`mobile-menu-tile ${landscapeLocked ? 'active' : ''}`}
+                  onClick={() => { void handleToggleLandscape(); }}
+                >
+                  <Smartphone size={18} /> {landscapeLocked ? '解锁旋转' : '锁定横屏'}
+                </button>
+                <button
+                  className="mobile-menu-tile"
+                  onClick={() => { setOverflowOpen(false); toggleTheme(); }}
+                >
+                  {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
+                  {theme === 'dark' ? '浅色主题' : '暗色主题'}
+                </button>
+                <button
+                  className="mobile-menu-tile"
+                  onClick={() => { setOverflowOpen(false); setModal('palette'); }}
+                >
+                  <Command size={18} /> 命令面板
+                </button>
+                <button
+                  className="mobile-menu-tile"
+                  onClick={() => { setOverflowOpen(false); setModal('keymap'); }}
+                >
+                  <HelpCircle size={18} /> 快捷键
+                </button>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '6px 4px', borderTop: '1px solid var(--border-subtle)', flexWrap: 'wrap' }}>
+                <button className="btn btn-ghost-border" style={{ minHeight: 40 }} onClick={() => seekPlay(0)}>
+                  <SkipBack size={14} /> 开头
+                </button>
+                <button className="btn btn-ghost-border" style={{ minHeight: 40 }} onClick={stopPlay} disabled={!playing && playCol === 0}>
+                  <Square size={13} /> 停止
+                </button>
+                <button className={`btn ${loopEnabled ? 'btn-active' : 'btn-ghost-border'}`} style={{ minHeight: 40 }} onClick={toggleLoop}>
+                  <Repeat size={14} /> 循环
+                </button>
+                <button className={`btn ${metronome ? 'btn-active' : 'btn-ghost-border'}`} style={{ minHeight: 40 }} onClick={toggleMetronome}>
+                  <Timer size={14} /> 节拍器
+                </button>
+                <select
+                  className="sel-compact"
+                  style={{ height: 40, fontFamily: 'var(--font-mono)' }}
+                  value={tempoScale}
+                  onChange={(e) => setTempoScale(parseFloat(e.target.value))}
+                >
+                  {[0.5, 0.75, 0.9, 1.0, 1.15, 1.25, 1.5].map((v) => (
+                    <option key={v} value={v}>
+                      {v.toFixed(2).replace(/\.00$/, '')}×
+                    </option>
+                  ))}
+                </select>
+                {system?.soundFont.found && (
+                  <button
+                    className={`btn ${sfState.backend === 'spessasynth' ? 'btn-success' : 'btn-ghost-border'}`}
+                    style={{ minHeight: 40 }}
+                    onClick={() => {
+                      if (sfState.backend === 'spessasynth') {
+                        audioEngine.switchToWebAudio();
+                        showToast('已切回零内存内置 WebAudio 合成器', 'info');
+                      } else {
+                        handleLoadSf();
+                      }
+                    }}
+                  >
+                    <Volume2 size={14} />
+                    {sfState.backend === 'spessasynth'
+                      ? 'SF3 (切回合成器)'
+                      : sfState.backend === 'loading-sf3'
+                      ? `加载 ${sfState.progress}%`
+                      : '下载 Full SF3 (51MB)'}
+                  </button>
+                )}
+                {auth?.authEnabled && auth.authenticated && (
+                  <button
+                    className="btn btn-danger"
+                    style={{ minHeight: 40, marginLeft: 'auto' }}
+                    onClick={async () => {
+                      setOverflowOpen(false);
+                      await api.logout();
+                      await refreshAuth();
+                    }}
+                  >
+                    <LogOut size={14} /> 退出
+                  </button>
+                )}
+              </div>
+            </div>
+          </>
+        )}
+      </>
+    );
+  }
 
   return (
     <header className="topbar">
@@ -123,9 +427,9 @@ export const TopBar: React.FC<{ onPickImport: () => void }> = ({ onPickImport })
         </button>
         <button
           className={`btn btn-icon btn-sm ${playing ? 'btn-play-active' : ''}`}
-          onClick={() => togglePlay()}
+          onClick={(e) => { (e.currentTarget as HTMLButtonElement).blur(); audioEngine.unlockFromGesture(); togglePlay(); useStudioStore.getState().requestGridFocus(); }}
           disabled={!ast}
-          title={playing ? '暂停试听' : '实时试听'}
+          title={playing ? '暂停试听 (Shift+Space / F5)' : '实时试听 (Shift+Space / F5)'}
         >
           {playing ? <Pause size={14} /> : <Play size={14} />}
         </button>
@@ -166,18 +470,11 @@ export const TopBar: React.FC<{ onPickImport: () => void }> = ({ onPickImport })
           <button
             className={`btn btn-sm ${sfState.backend === 'spessasynth' ? 'btn-success' : ''}`}
             style={{ height: 22, fontSize: 10.5, padding: '0 6px' }}
-            onClick={() => {
-              if (sfState.backend === 'spessasynth') {
-                showToast('MS Basic.sf3 高品质音色库已就绪', 'success');
-              } else {
-                showToast('正在后台流式加载 MS Basic.sf3（加载期间内置合成器可用）', 'info');
-                void audioEngine.loadSoundFont('/api/v1/audio/soundfont');
-              }
-            }}
+            onClick={handleLoadSf}
             title={
               sfState.backend === 'spessasynth'
                 ? '正在使用 SpessaSynth + MS Basic.sf3'
-                : sfState.error || '点击加载 MS Basic.sf3（51 MB，自动浏览器缓存）'
+                : sfState.error || '点击加载 MS Basic.sf3（51 MB，自动浏览器持久化缓存）'
             }
           >
             <Volume2 size={11} />
@@ -190,8 +487,21 @@ export const TopBar: React.FC<{ onPickImport: () => void }> = ({ onPickImport })
         )}
       </div>
 
-      {/* Right: Export, SV2, Mixer, AI, Theme, Palette */}
+      {/* Right: Mode capsule (optional), Export, SV2, Mixer, AI, Theme, Palette */}
       <div className="topbar-group">
+        {engineMode && onOpenServerPair && (
+          <button
+            type="button"
+            className={`mode-capsule ${engineMode}`}
+            onClick={onOpenServerPair}
+            title="切换运行模式（Hybrid 在线同步 / Remote 远端直连 / Offline 纯离线）与管理服务器节点"
+            data-testid="mode-capsule-btn"
+          >
+            {engineMode === 'hybrid' ? '🟢' : engineMode === 'remote' ? '🌐' : '✈️'}
+            <span>{modeLabel}</span>
+            {pendingSyncCount > 0 && <span className="mode-capsule-badge">{pendingSyncCount}</span>}
+          </button>
+        )}
         <button
           className="btn btn-ghost-border"
           onClick={() => setModal('export')}

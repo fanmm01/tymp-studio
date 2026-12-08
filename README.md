@@ -1,84 +1,413 @@
 # Tymp Studio
 
-> **Modern Cross-Platform IDE & Self-Hosted Web Workstation for `.tymp` Text Music Notation**
+> **面向 `.tymp` 纯文本记谱法的现代化跨平台 IDE、移动端离线/联网双模应用与轻量级稳定服务端**
 
-Tymp Studio brings a modern DAW / IDE authoring experience to the `.tymp` text notation specification (`docs_rule.md`), while preserving a **100% lossless text-first invariant** (every saved file remains pure standard `.tymp` compatible with `tymp2musicxml.exe`).
+Tymp Studio 将类 TXT 文本记谱规范（详见 [`docs_rule.md`](docs_rule.md)）全面工作站化，在提供 **绝对八度垂直可视化网格、实时多轨试听、智能自动补全、11 种格式一站式转换、纯 C99 SV2 工程导出与 Antigravity AI 辅助编曲** 的同时，严格恪守 **100% 无损文本优先原则**——输入习惯与落盘文件完全符合原有 `.tymp` 文字规范，未修改的文件保存后逐字节一致。
 
-## Key Capabilities
+---
 
-- **Absolute-Octave Vertical Grid (Canvas 2D)** — One-click toggle (`Ctrl+Shift+O`) between:
-  - **Octave-Band Ladder** (default): every note in octave `O` (e.g. `O5 c²` or `O8 c⁵`) renders strictly one horizontal band above `O-1`, with `120 ms` spring vertical animation (0% idle CPU) and optional global octave lock.
-  - **Diatonic Pitch-Contour Roll** & **Chromatic Pitch-Contour Roll** (with mini piano-key strip).
-- **Click-Anywhere Virtual Whitespace & Smart Beat Navigation**:
-  - Click any empty column (including past EOL) without dirtying the file; spaces are padded only on typing.
-  - `Tab` jumps to next whole beat; `Shift+Tab` jumps to next half-beat (switchable to `Back-Tab` preset); `Alt+←/→` by beat; `Ctrl+←/→` by measure; smart `Backspace` un-indents blank beat gaps.
-- **`Insert` (`AUX-INS`) Aux-Row & Single-Note Lyric Mode (Phase A Zero-Core-Change)**:
-  - Press `Insert` to enter `AUX-INS`. Typing `. ' * + - ~` writes directly into the nearest empty above-aux row (avoiding `|...|` pipe spans), auto-inserting a new `||`-aligned blank row and atomically renumbering all `@lN` / `@lN^±M` references when full.
-  - `Backspace`/`Delete` pops the topmost aux mark (LIFO) with optional auto-collapse.
-  - Press `"` / `L` / start Chinese IME (or `Ctrl+L` in `EDIT` mode) to open the inline `LyricPill` right beneath any attachable note, preserving `*l|"..."` external `|mf` directives byte-for-byte. Leading sparse gap lyrics are stored in `.tympproj.json` `lyricDrafts` and auto-flushed once preceding slots are filled.
-- **Smart Multi-Aux Display (`Alt+A`)**: `auto` (collapse all-empty rows), `expanded` (all physical rows), `compact` (inline corner badges).
-- **Modern IDE Autocomplete (`Ctrl+Space`)**:
-  - Diatonic-ranked chords with `Alt+P` instant audition & inversions (`_6`, `_46`, `_56`, `_34`, `_2`).
-  - Mark definition snippet templates (`&r"..."`, `P(V)&r"..."`, `x~{...}`, `&g"..."`).
-  - Inline **SVG 6-string guitar fretboard diagrams** for `{D/xx0232}` voicings.
-  - Instrument-scoped mark shadowing, `|` directives, `instruments.h` fuzzy prototypes, and `@lN^±M` parallel harmony.
-- **11-Format Conversion Pipeline + Pure ISO C99 SV2 `.svp` Core (Decision D5)**:
-  - `core/tymp2svp.c` (`core/tymp2svp.exe`): **zero-dependency pure ISO C99** generator producing Synthesizer V Studio 2 Pro `version: 196` `.svp` JSON (exact integer blicks `11,760,000 × tick60` for 3/5/6/7-tuplets, cross-measure `<Tie>` merge, punctuation stripping, orphan `-` → `啊`, `rit./rall./accel.` + `--ref-mid` SMF tempo sync, optional `--auto-expr` 9-lane cubic automation with `breathiness ≥ 0`).
-  - Live `sv2-realtime-bridge` v2.0 push with **mandatory pre-write confirmation token**, Lua filename guard (`WRONG_SV2_INSTANCE`), voicebank preservation, and Chinese polyphone hints.
-  - MusicXML 4.0, MIDI (MuseScore 4 + built-in pure-Go SMF Type 1 fallback), `.mscz` (with per-staff `<Dynamic>` mirroring), five-line staff PDF, built-in **A4 vector SVG/PDF Jianpu engraver**, WAV, MP3, `.tymp`, `.expanded.tymp`.
-- **Dual-Engine Real-Time Audio Playback & Mixer**:
-  - Streams and caches `MS Basic.sf3` into `spessasynth_lib` v4 `WorkletSynthesizer`, with an instant low-latency polyphonic WebAudio GM-timbre fallback synth, per-voice Volume/Pan/Mute/Solo, Loop, `0.5×–1.5×` speed, metronome, and **A/B diff audition**.
-- **Antigravity AI Arranger — 4-Tier Permission System**:
-  1. `plan` (`READ-ONLY`): `--mode plan --sandbox`
-  2. `patch-review` (`REVIEW`, default): `--mode accept-edits --sandbox` (staging buffer + Canvas Music Diff + A/B audition + Accept/Reject)
-  3. `workspace-auto` (`AUTO-WS`): `--mode auto --sandbox` (Pre-Turn snapshot + direct write + Undo hot-reload)
-  4. `host-unrestricted` (`FULL-ACCESS`): `--mode auto --dangerously-skip-permissions` (requires `--allow-ai-full-access` server flag + secondary password elevation with TTL; forbidden with `--unsafe-no-auth` on non-loopback). Includes Pre-Turn snapshot & one-click rollback, `.tymp-audit.jsonl` audit log, process-tree Kill Switch, and independent `sv2AutoPush` toggle.
+## 核心特性
 
-## Quick Start
+### 1. 绝对八度垂直网格编辑器（Canvas 2D）
+- **三视图一键切换（`Ctrl+Shift+O`）**：
+  - **八度阶梯视图（`octave-band`，默认）**：按真实八度绝对分层显示（例如小字五组 `O8 c⁵` 恒在小字四组 `O7 c⁴` 上方一格、`O5 c²` 恒在 `O4 c¹` 上方一格），内置 `C4` 中央 C 参考线与斑马纹分层，支持**全局统一八度锁**。
+  - **七声音阶轮廓（`diatonic-roll`）**：按音级展开旋律起伏，音符头直接显示简谱数字与升降号。
+  - **十二半音轮廓（`chromatic-roll`）**：按 MIDI 半音精确定位，左侧固定槽附带迷你黑白钢琴键刻度。
+- **丝滑物理动效与高性能**：音符升降八度时触发 **`120 ms` 弹簧垂直过渡动画**（空闲时自动停止 `rAF`，0% CPU 占用）；行列虚拟滚动，万音符级总谱保持流畅（原生 C 核心 `-daemon` 增量解析约 7–9 ms）。
+- **无损源码分屏对照（`Ctrl+\`）**：可随时展开右侧等宽 `.tymp` 原始文本编辑框，与画布光标双向联动。
+- **双主题设计**：内置 **Dark Studio（深色录音室）** 与 **Light Engraving（暖纸制谱）** 主题。
 
-### 1. Build C Core Binaries
+### 2. 虚拟空白直达与智能节拍导航
+- **任意空白格点击即达**：即使行尾之后全为空格，也可直接点按落光标，**不产生脏状态**；仅在真正键入字符时按需补齐 ASCII 空格。
+- **智能拍号缩进**：
+  - `Tab`：自动依据当前段拍号（4/4、3/4、6/8、2/2 等）与 `accu` 跳至**下一整拍**。
+  - `Shift+Tab`：跳至**下半拍**（可在编辑器工具栏切换为 `Back-Tab` 退回上一整拍）。
+  - `Alt + ← / →` 逐拍移动；`Ctrl + ← / →` 逐小节移动。
+  - `Backspace`：在 `EDIT` 模式下，若光标与上一拍边界之间全为空格，一键反缩进退回上一整拍。
+
+### 3. `Insert`（`AUX-INS`）机动行与单音歌词插入
+- **不覆盖原音符的机动行直写**：按 `Insert` 切换至 `AUX-INS` 模式（画布亮起琥珀色呼吸边框）。在音符列上直接键入 `.` `'` `*` `+` `-` `~`，自动写入最近一条空闲上方机动行（自动避开 `|...|` 跨列指令区间），立刻重算音高并以垂直动画呈现、弹出真实音高变化提示（如 `A4 → A3 (-8va)` 或 `§11 表值不变，已写入 '.'`）及即时发声试听。
+- **满行自动插行与 `@lN` 原子重编号**：当上方所有机动行在该列均被占用时，自动在上方插入一行 `||` 对齐空行，并在同一 Undo 事务内将全谱所有受影响的 `@lN` / `@lN^±M` 行号引用同步 `+1`。
+- **智能多附加行显示（`Alt+A`）**：支持 `自动折叠 (auto)`、`全部展开 (expanded)`、`紧凑角标 (compact)` 三种模式。
+- **联动弹出与块复制**：`AUX-INS` 模式下按 `Backspace` / `Delete` 后进先出弹出最上方机动符号（若为自动新建且已清空的行则自动折叠并恢复 `@lN`）；`Ctrl+C / V` 连同联动机动行一起复制粘贴（`Ctrl+Shift+V` 仅粘贴纯数字）。
+- **单音歌词气泡（零核心改动 · Phase A）**：
+  - 在 `AUX-INS` 模式下按 `"`、`L` 或直接启中文输入法（在 `EDIT` 模式下按 `Ctrl+L`），或在歌词轨双击音符，即可在音符正下方弹出 `LyricPill` 浮层。
+  - 支持 `Enter` 确认、`Space`/`Tab` 跳下一可填词音符（自动跳过休止、和弦续音与括号音）、`Shift+Tab` 上一音、`Shift+Enter` 顺延插入、`Delete` 清空。
+  - 精确替换 `[startOffset, endOffset)` 切片，**逐字节保留 `*l|"..."` 外部的 `|mf` 等表情指令**；无歌词行时自动插入 `/*lyrics*/||` 并重编号 `@lN`。
+  - **稀疏草稿暂存**：当前方音符尚无歌词而直接跳到后面填词时，默认以虚线胶囊暂存于 `.tympproj.json` 的 `lyricDrafts`（悬停显示与对应音符的贝塞尔配对弧线），补齐前音后自动合并落盘；也可一键切换为 `补 '-' 延音`。
+
+### 4. 现代化 IDE 自动补全（`Ctrl+Space`）
+- **和弦补全**：结合当前调号将**顺阶和弦**置顶标注，显示构成音，支持转位后缀（`_6` / `_46` / `_56` / `_34` / `_2`）与 `Alt+P` 即时和弦试听。
+- **标记模板补全**：组头一键补全 `&r"..."`、`P(V)&r"..."`、`x~{...}`、`&g"..."`、`@[...]` 等 6 类标记模板。
+- **内联吉他指板图**：输入 `{D/xx0232}` 把位时实时渲染 **SVG 六弦指板图**。
+- **作用域与指令补全**：支持乐器局部标记遮蔽、`|` 拍号/调号/速度/力度指令、`instruments.h` 中英文模糊检索、以及符合 `7n+{3,4,5,6,8}` 规则的 `@lN^±M` 平行和声补全。
+
+### 5. 双引擎实时试听与混音台
+- 支持点击顶栏 **`加载SF3`**，流式加载并由浏览器 `CacheStorage` 自动缓存本机 `MS Basic.sf3`（`spessasynth_lib` v4 `WorkletSynthesizer`）。
+- 同时内置**零等待 WebAudio 多复音 GM 音色合成器**（钢琴/弦乐/铜管/木管/吉他包络 + 通道 10 打击乐），开箱即响。
+- 走带控制支持播放/暂停/停止、区间循环（右键网格设置）、`0.5×–1.5×` 倍速、节拍器、键入即时发声、分轨 `Volume / Pan / Mute / Solo` 混音台，以及 **AI 补丁 A/B 对比试听**。
+
+### 6. 11 种格式转换 + 纯 C99 SV2 `.svp` 导出核心
+- **纯 ISO C99 `.svp` 核心（[`core/tymp2svp.c`](core/tymp2svp.c)）**：零外部依赖，直接生成 **Synthesizer V Studio 2 Pro（`version: 196`）** 工程文件（纯 UTF-8 JSON，无尾部 NUL 字节）：
+  - 精确整数 blicks 换算（`705,600,000 / 60 = 11,760,000`，3/5/6/7 连音零浮点误差）。
+  - 跨小节 `<Tie>` 自动合并、单音零重叠保护、中英文标点剥离、休止后孤立 `-` 自动替换为 `啊`（可自定义）。
+  - `rit. / rall. / accel.` 逐拍插值变速与 `--ref-mid` 标准 MIDI 速度轨对齐。
+  - 可选 `--auto-expr` 自动生成全套 **9 维 `cubic` 表现力曲线**（`pitchDelta` / `vibratoEnv` / `loudness` / `tension` / `breathiness` / `voicing` / `gender` / `toneShift` / `mouthOpening`，严格保证 `breathiness >= 0.0`）。
+- **SV2 实时桥接推送**：接入 `sv2-realtime-bridge` v2.0，强制**写前二次确认令牌** + Lua 文件名守卫（防写错多开窗口）+ **保留目标轨原声库配置** + 推送后中文多音字提示。
+- **全格式导出**：`.svp`、`MusicXML 4.0`、`.mid`（优先 MuseScore 4，缺省自动启用内置纯 Go SMF Type 1 写入器）、`.mscz`（支持分谱 `<Dynamic>` 自动镜像）、五线谱 `.pdf`、**内置 A4 分页矢量简谱 SVG/HTML 与 PDF**、`.wav`、`.mp3`、`.tymp`、`.expanded.tymp`。
+- **多格式导入**：`.tymp` / `.txt` / `.musicxml` / `.xml` / `.mxl` / `.mid` / `.mscz` / `.mscx`。
+
+### 7. Antigravity AI 辅助编曲（4 级权限体系 · 真实模型展示）
+通过服务端调用宿主机 `agy` CLI（`stream-json` 流式输出）并自动挂载内置 `--mcp` 工具（音域检查、摘要读取、乐器查询、维护工具与补丁提交）。
+- **真实可用模型与运行时回显**：通过 `GET /api/v1/ai/models` 动态调用宿主机 `agy models`（5 分钟缓存，支持手动刷新 `↻`）列出真实模型 ID 与显示名；默认留空（省略 `--model` 交由 `agy` CLI 真实默认决定），并在下拉下方实时展示 **`当前实际模型:`** 以及每条 AI 回复气泡 / 自动写入 Turn 卡片的真实 `model` 角标（支持 `low / medium / high / xhigh / max` 五档思考深度）。
+- 支持 **审批确认** 与 **全权限直写** 4 档随时切换：
+
+| 级别 | 标识 | 底层 `agy` 参数 | 行为说明 |
+|---|---|---|---|
+| ① 只读分析 | `plan` (`READ-ONLY`) | `--mode plan --sandbox` | 仅做乐理分析与编曲建议，禁止任何写操作 |
+| ② 审批确认（默认） | `patch-review` (`REVIEW`) | `--mode accept-edits --sandbox` | AI 修改写入暂存区，画布绿/琥珀/红虚线 Diff 高亮 + 原版 A / AI 版 B 试听，人工点击接受或拒绝 |
+| ③ 工作区自动 | `workspace-auto` (`AUTO-WS`) | `--mode auto --sandbox` | 轮前自动快照 → AI 直写工作区 → 前端热重载并压入 Undo 栈 |
+| ④ 全权限无限制 | `host-unrestricted` (`FULL-ACCESS`) | `--mode auto --dangerously-skip-permissions` | 无沙箱直通宿主机；**必须**服务端显式开启 `--allow-ai-full-access` 且在 Web 端完成密码二次提权（带 TTL 过期） |
+
+全权限安全护栏：
+- **非环回安全守卫**：绑定非本机地址（如 `0.0.0.0:8080`）时，禁止同时开启 `--unsafe-no-auth` 与 `--allow-ai-full-access`（启动即拒绝）。
+- **Pre-Turn 自动快照与一键回滚**：每轮 AI 改动前自动留存快照，卡片内一键回滚本轮。
+- **进程树急停（Kill Switch）**：随时点击红色「终止 AI」强杀整棵子进程树。
+- **全量审计日志**：所有操作与工具调用记录于工作区 `.tymp-audit.jsonl`。
+- **独立 `SV2直推` 开关**：默认关闭，防止未经允许自动推送至 SV2。
+
+### 8. 移动端支持（Android APK / iOS 模板 / PWA）与三模式引擎
+- **共享前端 + 纯 C99 WASM 离线核（`tymp-core.wasm`，`262 KB`）**：在手机 Web Worker 中完整离线运行 AST 解析、`MusicXML 4.0` 导入导出（含 `fflate` 解压 `.mxl`）、`tympTools` 与**字节一致的纯 C99 SV2 `v196` `.svp` 导出**，搭配纯 TS 简谱 SVG 与 SMF MIDI 写入器。
+- **三模式自由切换**：
+  - **🟢 在线同步（`Hybrid`，推荐联网使用）**：本地 WASM 0 ms 即时解析 + `Documents/TympStudio` / OPFS / IndexedDB 持久化 + SHA-256 双向同步 + 离线 `syncOutbox` 断网补传 + `If-Match` `409 Conflict` 三路冲突解决（保留本地 / 采纳远端 / 另存副本）+ 远端代理 AI / MS4 / SV2。
+  - **🌐 远端直连（`Remote Direct`）**：直接读写远程服务器大曲库，支持勾选**本地 WASM 加速解析**（弱网省流量）。
+  - **✈️ 离线单机（`Offline`，原生 APK 首次启动默认）**：完全脱机创作，内置 `tiantang_78_demo.tymp`（含中途 `|7/8` 拍号切换示例）。
+- **触控专有体验**：48 px 手机单行顶栏、`>=44 px` 触控目标、`MobileNotationKeypad` 专有简谱键盘（`1..7` 上滑 `'` / 下滑 `.`、`AUX-INS` 批量附加行盘、自然音阶和弦盘、`|7/8` 改拍号托盘、物理蓝牙键盘接入自动折叠）、双指锚点缩放、单指惯性平移、AndroidKeyStore AES-256-GCM 令牌加密存储与 SAF 原生文件导出。
+
+---
+
+## 轻量命令行服务端（`tymp-server`）与手机连接指南
+
+`tymp-server`（[`cmd/tymp-server`](cmd/tymp-server/main.go)）是专为**承载手机端三种模式远程内容**及未来远程工作区打造的**纯命令行无头（headless）服务端**。它与客户端解耦：
+
+| 产物 | 体积（约） | 内嵌前端 | 适用场景 | 更新节奏 |
+|---|---:|---|---|---|
+| **`dist/tymp-server(.exe)`** | **~9 MB** | 否（可选 `--web-dir`） | **手机三模式远程后端**、家庭常驻主机、云 VPS / NAS / 树莓派 | **低（长期稳定）** |
+| `dist/tymp-studio-server.exe` | ~15 MB | 是 | 单文件开箱即用浏览器 Web 工作站 | 中 |
+| `dist/tymp-studio.exe` | ~15.8 MB | 是 | Windows 原生 Wails v2 桌面 IDE | 高（随 UI 迭代） |
+| `dist/tymp-studio-android-release.apk` | ~5 MB | 是（含 WASM） | Android 正式签名离线/联网双模 App | 高（随 UI 迭代） |
+
+### API v1 长期稳定性承诺
+- 服务端全部接口统一挂载在 `/api/v1/*`，每个响应附带 **`X-Tymp-API-Version: 1`** 响应头，`/api/v1/ping` 返回 `apiVersion`、`minClientApiVersion`、`headless` 与实时能力矩阵 `capabilities`。
+- **后续更新中，`tymp-server` 保持相对手机端与桌面端的高稳定性**：`v1` 协议仅做**向后兼容的增量扩展**，不破坏既有路径、鉴权、同步清单与 `If-Match` 409 冲突语义；桌面端与手机端可独立高频迭代，无需每次同步重启或重编服务器。
+- 若宿主机装有 `agy` CLI，可用模型列表通过 `agy models` 动态获取，AI 模型更新同样无需重编服务端；如需托管新版 PWA，可通过 `--web-dir ./frontend/dist` 外部目录热替换。
+
+### 两种部署形态（按宿主机环境自动降级）
+1. **极简纯同步云端模式（零外部依赖，仅需单个 `tymp-server` 二进制）**：
+   - 适用于轻量 Linux VPS / NAS（可显式传 `--core none --disable-ai`）。
+   - 完整支持：**多设备乐谱读写、SHA-256 `sync/manifest` 双向同步、`If-Match` 409 乐观锁、`.tympproj.json` 侧车与历史快照、WebSocket 实时通知、SoundFont `.sf3` Range 流式托管**（AST 解析与 `.svp`/MusicXML/MIDI/简谱导出全部由手机本地 WASM 完成）。
+2. **完整宿主机增强模式（推荐运行在家里/工作室电脑）**：
+   - 自动探测同机可选工具并按需启用：
+     - `core/` C99 核心：服务端 AST / `tympTools` / `.svp` / MusicXML 转换
+     - `agy` CLI：手机端 AI 编曲代理（默认自动启用；若不想对外开放 AI，传入 **`--disable-ai`** 即可彻底关闭）
+     - `MuseScore 4` + `MS Basic.sf3`：`.mscz` / `.pdf` / `.wav` / `.mp3` 导出与音色流式分发
+     - `sv2-realtime-bridge v2.0`：Synthesizer V Studio 2 Pro 实时推轨
+
+### 快速运行 `tymp-server`
+
+**1. 生成安全凭证（推荐，避免明文密码留存命令历史）：**
 ```powershell
-.\scripts\build_core.ps1
+# 方式 A：生成 Argon2id 密码哈希（手机配对时输入密码，自动换取 24h 会话 Bearer Token）
+.\dist\tymp-server.exe --hash-password "你的强密码"
+
+# 方式 B：生成 256-bit 随机静态 Bearer Token（适合直接写入配对串一键导入）
+.\dist\tymp-server.exe --gen-token
 ```
-Produces 5 zero-warning C99 binaries in `core/`: `tymp2musicxml.exe`, `tymp2svp.exe`, `musicxml2tymp.exe`, `newfileMaker_full0_1.exe`, `tympTools.exe`.
 
-### 2. Build Frontend
+**2. 启动并一键打印手机配对串（`--print-pair`）：**
 ```powershell
+# 家庭/工作室主机（密码鉴权，默认自动允许 Android/iOS 原生 Origin）
+.\dist\tymp-server.exe --listen 0.0.0.0:8765 --workspace D:\Scores `
+  --password-hash "argon2id$v=19$..." `
+  --public-url https://music.example.com --name "工作室主机" --print-pair
+
+# 静态 Token 一键配对（--print-pair 会自动附带 &token=...）
+.\dist\tymp-server.exe --listen 0.0.0.0:8765 --workspace D:\Scores `
+  --token "tymp_你的随机令牌" `
+  --public-url https://music.example.com --name "工作室主机" --print-pair
+
+# 纯云端零依赖同步节点（禁用 C 核心探测与 AI 代理）
+./tymp-server-linux-amd64 --listen 127.0.0.1:8765 --workspace /srv/tymp-scores \
+  --core none --disable-ai --password-hash "$TYMP_PASSWORD_HASH" \
+  --public-url https://sync.example.com --print-pair
+```
+
+**3. 使用 JSON 配置文件启动（推荐常驻部署）：**
+复制 [`tymp-server.example.json`](tymp-server.example.json) 为 `tymp-server.local.json`（已被 `.gitignore` 忽略），填入 `workspace`、`publicUrl` 与 `passwordHash`（或 `token`）：
+```powershell
+.\dist\tymp-server.exe --config .\tymp-server.local.json
+```
+> 优先级：**命令行参数 > JSON 配置文件 > 环境变量**（`TYMP_LISTEN`、`TYMP_WORKSPACE`、`TYMP_PASSWORD_HASH`、`TYMP_API_TOKEN`、`TYMP_ALLOWED_ORIGINS`、`TYMP_PUBLIC_URL`、`TYMP_NODE_NAME`、`TYMP_CORE_DIR`、`TYMP_WEB_DIR`）。
+
+**4. HTTPS 配置（正式签名 Android APK 必需）：**
+- **Release 签名 APK** 在 WebView 层与 `network_security_config.xml` 双重强制公网/局域网使用 **HTTPS**（仅 `localhost` / `127.0.0.1` / `10.0.2.2` 在 Debug 开发包中允许明文 HTTP）。
+- **方案 ①（推荐）前置 Caddy / Nginx 反向代理**：参考 [`Caddyfile.example`](Caddyfile.example)，将 `127.0.0.1:8080` 改为 `127.0.0.1:8765`，启动 `tymp-server` 时加 `--secure-cookie`。
+- **方案 ② 直接启用内置 TLS**（配合 `tailscale cert` / `mkcert` / Let's Encrypt 证书，无需反向代理）：
+  ```bash
+  ./tymp-server-linux-amd64 --listen 0.0.0.0:8765 --workspace /srv/tymp-scores \
+    --tls-cert /etc/tymp/fullchain.pem --tls-key /etc/tymp/privkey.pem \
+    --password-hash "$TYMP_PASSWORD_HASH" --print-pair
+  ```
+  > 启用 `--tls-cert` 时会自动开启 `--secure-cookie`，并在内部额外起一个 `127.0.0.1` 随机端口回环仅供本机 `agy --mcp` 回调。
+- **方案 ③ 额外托管 PWA 网页**：追加 `--web-dir ./frontend/dist` 即可同时在浏览器打开 PWA，无需重编 `tymp-server`。
+
+### 手机端连接与配对步骤
+1. 打开 Android App（或 PWA），点击顶栏的**文件名 / 模式胶囊**（如 `离线`、`直连` 或 `在线同步`），进入 **「运行模式与多节点联网配对」** 弹窗。
+2. **添加服务器节点**（二选一）：
+   - **一键粘贴配对串**：复制服务端 `--print-pair` 输出的 `tymp://pair?url=https%3A%2F%2F...&name=...`（支持 `tymp://pair?...`、JSON 或裸 URL），点 **「解析」**；若服务端使用密码鉴权，再补填密码即可（密码不会写入配对串）。
+   - **手动填写**：填入节点备注名、HTTPS 服务器地址，选择鉴权方式（密码换取 Bearer Token / 静态 Token）。
+3. 点击 **「测试并保存节点」**，界面会显示实测往返延迟（ms）及宿主机能力徽标（`MS4` / `SF3` / `AI` / `SV2` / `SVP-C99`）。Token 在 Android/iOS 原生端由 **AndroidKeyStore AES-256-GCM** 加密保存，WebSocket 连接自动通过 `POST /api/v1/auth/ws-ticket` 换取 **30 秒一次性票据**（绝不在 URL 中暴露永久 Token）。
+4. 在弹窗顶部切换运行模式：
+   - 推荐日常选 **🟢 在线同步（`Hybrid`）**，弱网/地铁离线可照常编辑，恢复网络自动补传 Outbox；若双端同时改了同一首谱，会弹出 **409 三路冲突解决**。
+   - 可保存**多个节点**（例如「24h 云端纯同步 VPS」+「家里带 AI/SV2 的台式机」），随时一键切换。
+
+### Linux `systemd` 常驻示例
+```ini
+[Unit]
+Description=Tymp Studio Lightweight Headless Server (API v1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tymp
+WorkingDirectory=/opt/tymp-server
+ExecStart=/opt/tymp-server/tymp-server-linux-amd64 --config /opt/tymp-server/tymp-server.local.json
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+```
+
+### 验证服务在线
+```bash
+curl -i https://music.example.com/
+# -> {"apiVersion":1,"headless":true,"ping":"/api/v1/ping","service":"tymp-server","version":"1.0.0"}
+
+curl -s https://music.example.com/api/v1/ping
+# -> {"apiVersion":1,"authEnabled":true,"authenticated":false,"headless":true,"minClientApiVersion":1,"ok":true,...}
+```
+
+---
+
+## 目录结构
+
+```text
+tymp-studio/
+├── cmd/
+│   └── tymp-server/       # 轻量级高稳定命令行无头服务端 (纯 Go, 无前端内嵌, API v1)
+├── core/                  # C99 原生解析/转换/SV2/WASM 核心源码与可执行文件
+│   ├── tymp2musicXML.c    # MusicXML 4.0 / -json-ast / -daemon 解析核心
+│   ├── tymp2svp.h / .c    # 纯 ISO C99 SV2 v196 .svp 生成核心
+│   ├── tymp_wasm_api.c    # Emscripten WASM 导出桥接层
+│   ├── musicxml2tymp.c    # MusicXML -> .tymp 反向转换
+│   ├── tympTools.c        # add-group / remeter / add-accomp / add-harmony
+│   └── instruments.h      # 87 个 GM 乐器原型表
+├── internal/              # Go 1.27 单体后端
+│   ├── ai/                # 4 级权限 Antigravity CLI 编排、快照、急停与审计
+│   ├── app/               # Wails 与 HTTP 共用的业务门面
+│   ├── audio/             # SoundFont Range/ETag 流式托管
+│   ├── auth/              # Argon2id / Bearer Token / 限速 / 二次提权
+│   ├── converter/         # 11 格式转换流水线与纯 Go SMF Type 1 写入器
+│   ├── engine/            # C 核心 -daemon 守护进程管理
+│   ├── jianpu/            # 内置 A4 分页矢量 SVG/PDF 简谱排版引擎
+│   ├── mcp/               # 内置 stdio JSON-RPC 2.0 MCP 服务
+│   ├── server/            # REST / WebSocket / SPA embed.FS 路由
+│   ├── sv2/               # tymp2svp.exe 薄封装 & sv2-realtime-bridge v2.0 客户端
+│   └── workspace/         # 路径沙箱、原子写入、.tympproj.json 与历史快照
+├── frontend/              # React 18 + TypeScript + Zustand + Canvas 2D + PWA 前端
+│   ├── public/wasm/       # 预编译纯 C99 tymp-core.wasm (262 KB) 与加载器
+│   ├── src/api/           # 三模式 Backend 路由 (localWasm / hybridSync / remoteDirect)
+│   ├── src/canvas/        # OctaveGridEditor.tsx 与触控手势状态机
+│   ├── src/editor/        # 无损文本模型、节拍导航、机动行与歌词事务（59 项 Vitest 单测）
+│   ├── src/export/        # 纯 TS 离线简谱 SVG 与 SMF MIDI 写入器
+│   ├── src/storage/       # Capacitor Documents / OPFS / IndexedDB 持久化与同步队列
+│   └── src/components/    # TopBar / MobileNotationKeypad / ServerPairModal / AiDrawer 等
+├── mobile/                # Capacitor 7 原生壳 (Android + iOS 模板 + 安全/SAF 插件)
+├── scripts/               # build_core / build_wasm / build_server_lite / build_android / build_ios_ci / sync_core
+├── sample_workspace/      # 示例 .tymp 乐谱
+├── dist/                  # 已编译成品（tymp-studio / tymp-studio-server / tymp-server / APK）
+├── tymp-server.example.json # 轻量无头服务端配置模板
+├── Caddyfile.example      # HTTPS 反向代理示例
+└── docs_rule.md           # .tymp 记谱法完整规则参考
+```
+
+---
+
+## 快速开始
+
+### 环境依赖（源码编译时）
+- **Go** 1.27+（可选 **Wails v2** CLI 用于桌面端打包）
+- **Node.js** 20+ 与 **npm**
+- **GCC**（支持 `-std=c99`，Windows 下已验证 MinGW-W64 8.1.0）
+- **可选运行时增强**：
+  - **MuseScore 4**：用于导出 `.mscz`、五线谱 `.pdf`、`.wav`、`.mp3` 与自动加载 `MS Basic.sf3`
+  - **Edge / Chrome**：用于无头打印矢量简谱 PDF（无浏览器时仍可导出矢量 SVG/HTML）
+  - **Antigravity CLI（`agy`）**：用于 AI 辅助编曲面板
+  - **sv2-realtime-bridge v2.0**：用于向在线 Synthesizer V Studio 2 Pro 实时推轨
+
+### 方式一：直接运行已打包成品
+
+**1. 启动原生桌面端（Wails v2）：**
+```powershell
+.\dist\tymp-studio.exe --workspace .\sample_workspace
+```
+
+**2. 启动自托管 Web 工作站（服务器储存）：**
+```powershell
+.\dist\tymp-studio-server.exe --serve 127.0.0.1:8080 --workspace .\sample_workspace --password 你的密码
+```
+如需开放远程访问并允许 AI 全权限模式（公网部署请务必前置 Caddy/Nginx HTTPS 并加 `--secure-cookie`，参考 [`Caddyfile.example`](Caddyfile.example)）：
+```powershell
+.\dist\tymp-studio-server.exe --serve 0.0.0.0:8080 --workspace D:\Scores --password 你的密码 --allow-ai-full-access --secure-cookie
+```
+启动后浏览器访问 `http://127.0.0.1:8080` 即可使用。
+
+> **提示**：可使用 `--hash-password "你的密码"` 预先生成 Argon2id 哈希，通过 `--password-hash` 或环境变量 `TYMP_PASSWORD_HASH` 传入，避免明文密码出现在命令行历史中。
+
+**3. 独立命令行纯 C99 导出 `.svp`：**
+```powershell
+.\core\tymp2svp.exe .\sample_workspace\demo_rumei.tymp vocal.svp --vocals-only --auto-expr --lang mandarin --orphan-lyric 啊
+```
+
+---
+
+### 方式二：从源码编译与测试
+
+```powershell
+# 1. 编译 5 个 C99 核心二进制（输出至 core/）
+.\scripts\build_core.ps1
+
+# 2. 运行前端单元测试并构建生产包（输出至 frontend/dist）
 cd frontend
 npm install
 npx vitest run
 npm run build
-```
+cd ..
 
-### 3. Run Self-Hosted Web Workstation (`--serve`)
-```powershell
+# 3. 运行 Go 后端与轻量服务端单元测试
+go test ./internal/... ./cmd/... -count=1
+
+# 4. 编译轻量命令行无头服务端（纯 Go CGO_ENABLED=0，支持交叉编译 Linux）
+.\scripts\build_server_lite.ps1 -Target host          # dist\tymp-server.exe
+.\scripts\build_server_lite.ps1 -Target linux-amd64   # dist\tymp-server-linux-amd64
+.\scripts\build_server_lite.ps1 -Target all           # Windows + Linux amd64/arm64
+
+# 5. 编译一体化自托管 Web 服务端（单文件内嵌前端）
 go build -tags server -o dist\tymp-studio-server.exe .
-.\dist\tymp-studio-server.exe --serve 127.0.0.1:8080 --workspace .\sample_workspace --password your-secret
-```
-To allow Tier-4 Full-Access AI (`host-unrestricted`, still requires in-app password elevation):
-```powershell
-.\dist\tymp-studio-server.exe --serve 0.0.0.0:8080 --workspace D:\Scores --password your-secret --allow-ai-full-access
-```
-(Place behind Caddy/Nginx for HTTPS — see [Caddyfile.example](file:///d:/Datastruct/tymp-studio/Caddyfile.example).)
 
-### 4. Build Native Cross-Platform Desktop App (Wails v2)
-```powershell
-wails build -clean -o tymp-studio.exe
-```
-Outputs `build\bin\tymp-studio.exe` (keep `core\` beside the executable or pass `--core-dir`).
+# 6. 编译原生桌面端（Wails v2，输出至 build\bin\tymp-studio.exe）
+wails build -s -skipbindings -o tymp-studio.exe
 
-### 5. Standalone Pure C99 `.svp` CLI Usage
-```powershell
-.\core\tymp2svp.exe score.tymp vocal.svp --vocals-only --auto-expr --lang mandarin --orphan-lyric 啊
-```
+# 7. 编译 C99 WASM（可选，已预编译在 frontend/public/wasm/，需 Emscripten emsdk）
+.\scripts\build_wasm.ps1
 
-### 6. Built-in MCP Server (invoked automatically by Antigravity AI turns)
-```powershell
-.\dist\tymp-studio-server.exe --mcp --workspace .\sample_workspace --permission patch-review
+# 8. 编译 Android Debug / 签名 Release APK（需 JDK 21 + Android SDK）
+.\scripts\build_android.ps1 -SkipWasm
+.\scripts\build_android.ps1 -Release -SkipWasm `
+  -KeystorePath "$env:USERPROFILE\.tymp-studio\tymp-studio-release.jks" `
+  -KeyAlias tymp-release -KeystorePassword "<口令>" -KeyPassword "<口令>"
 ```
+Linux / macOS 用户可直接使用根目录 [`Makefile`](Makefile)：`make all` / `make server-lite` / `make server-lite-linux` / `make desktop` / `make test`。iOS / iPadOS 在 macOS 上运行 `bash scripts/build_ios_ci.sh`。
 
-## Syncing Upstream Core
+> **Windows 测试注记**：MinGW-W64 8.1.0 与 Go 1.27 的 CGo `-race` 检测器运行时 DLL 存在兼容性冲突（`0xc0000139`），Windows 本地请使用 `go test ./internal/... -count=1`。
+
+---
+
+## 常用 CLI 参数
+
+### `tymp-server`（轻量无头服务端，默认端口 `:8765`）
+
+| 参数 | 环境变量 | 说明 |
+|---|---|---|
+| `--listen <addr>` | `TYMP_LISTEN` | 监听地址（默认 `127.0.0.1:8765`，支持 `:8765` / `0.0.0.0:8765`） |
+| `--config <path>` | `TYMP_CONFIG` | JSON 配置文件路径（参考 [`tymp-server.example.json`](tymp-server.example.json)） |
+| `--workspace <dir>` | `TYMP_WORKSPACE` | `.tymp` 工作区根目录 |
+| `--core <dir>` | `TYMP_CORE_DIR` | 可选 C99 核心目录（填 `none` 进入纯零核心同步模式） |
+| `--web-dir <dir>` | `TYMP_WEB_DIR` | 可选外部静态 PWA/Web 目录热挂载（默认空 = 纯 API 无头模式） |
+| `--disable-ai` | — | 显式关闭 AI 代理（即使宿主机已安装 `agy`） |
+| `--password <str>` / `--password-hash <h>` | `TYMP_PASSWORD` / `TYMP_PASSWORD_HASH` | 登录密码或 Argon2id 哈希 |
+| `--token <str>` | `TYMP_API_TOKEN` | 静态 Bearer API 令牌 |
+| `--gen-token` / `--hash-password <pw>` | — | 生成 256-bit 随机令牌 / Argon2id 哈希并退出 |
+| `--allowed-origins <list>` | `TYMP_ALLOWED_ORIGINS` | 额外 CORS/WS Origin（默认已合并 `https://localhost,capacitor://localhost`） |
+| `--no-default-mobile-origins` | — | 取消默认放行的移动端 Capacitor Origin |
+| `--tls-cert <pem>` / `--tls-key <pem>` | — | 可选内置 HTTPS 证书与私钥（自动开启 `--secure-cookie`） |
+| `--public-url <url>` / `--name <label>` | `TYMP_PUBLIC_URL` / `TYMP_NODE_NAME` | `--print-pair` 对外基址与节点备注名 |
+| `--print-pair` | — | 启动时输出 `tymp://pair?...` 一键配对串（绝不输出明文密码） |
+| `--allow-ai-full-access` / `--unsafe-no-auth` | — | 同下（非环回严禁同时开启） |
+| `--version` | — | 打印服务端版本与 API 协议版本（`api/v1`）并退出 |
+
+### `tymp-studio` / `tymp-studio-server`（桌面端 & 一体化 Web 端）
+
+| 参数 | 环境变量 | 说明 |
+|---|---|---|
+| `--serve <addr>` | — | 启动 Web HTTP/WS 服务（如 `127.0.0.1:8080` 或 `:8080`） |
+| `--workspace <dir>` | — | `.tymp` 工作区根目录（默认 `./sample_workspace`） |
+| `--core <dir>` | — | C 核心二进制目录（默认自动探测 `./core`） |
+| `--password <str>` | `TYMP_PASSWORD` | Web 登录密码 |
+| `--password-hash <hash>` | `TYMP_PASSWORD_HASH` | 预计算的 Argon2id 密码哈希 |
+| `--token <str>` | `TYMP_API_TOKEN` | 静态 Bearer API 令牌 |
+| `--hash-password <str>` | — | 输出 Argon2id 哈希并退出 |
+| `--allowed-origins <list>` | — | 允许的 WebSocket Origin 白名单（逗号分隔） |
+| `--secure-cookie` | — | 为会话 Cookie 启用 `Secure` 标志（HTTPS 下推荐） |
+| `--allow-ai-full-access` | — | 允许启用 Tier 4 全权限 AI（仍需应用内密码二次提权） |
+| `--unsafe-no-auth` | — | 显式允许非环回无认证绑定（**禁止**与 `--allow-ai-full-access` 同用） |
+| `--musescore <path>` | — | 指定 `MuseScore4` 可执行文件路径（默认自动探测） |
+| `--soundfont <path>` | — | 指定 `.sf2`/`.sf3` 音色库路径（默认自动探测 `MS Basic.sf3`） |
+| `--sv2-bridge <path>` | — | 指定 `sv2-realtime-bridge` v2.0 目录 |
+| `--agy <path>` | — | 指定 `agy` CLI 路径 |
+| `--mcp` | `TYMP_MCP_TOKEN` | 启动内置 stdio MCP 服务（由 AI 编排器自动调用） |
+
+---
+
+## 常用快捷键
+
+| 快捷键 | 功能 |
+|---|---|
+| `左键任意空白格` | 虚拟光标直达（不脏化文档，键入时按需补空格） |
+| `Ctrl + 单击 / 拖拽` | 离散加选 / 再次点击反选（支持跨行与批量编辑） |
+| `Shift + 单击 / 拖拽 / 方向键` | 从锚点创建单行或跨行矩形块选区（`Ctrl+Shift` 追加块选） |
+| `Ctrl + A` | 三段渐进全选：当前行 → 当前组 → 当前作品全部展开声部 |
+| `Esc` | 优先清空选区；无选区时退出 `AUX-INS` 模式 |
+| `Space`（空格） | `EDIT` 下插入空格将右侧字符右推 1 列并前进 1 个记谱单位；`AUX-INS` 下前进 1 格 |
+| `Shift + Space` / `Ctrl+Alt+Space` / `F5` | 播放 / 暂停实时试听（自动按当前光标所在作品播放） |
+| `Tab` | 跳到下一整拍（`4/4` = 四分音符 4 列；`3/8`·`6/8`·`7/8`·`9/8`·`12/8` = 八分音符 2 列） |
+| `Shift + Tab` | 默认跳拍组（二/四/不规则拍 = 2 拍；`3n` 拍 = 3 拍，不规则小节末截齐至小节线；可在工具栏切为半拍或退一拍） |
+| `\|7/8`（组头/和弦/组尾/无 `=` 机动行） | 中途改拍号（组头行亦兼容省略 `\|` 的裸 `3/4`；自动同步小节线、标尺徽章、MusicXML、简谱、MIDI 与 `.svp`） |
+| `单击歌词条` | 从单击位置起直接逐字内联编辑歌词（支持 IME、实时音词高亮、`*l\|"..."` 行外记号零破坏） |
+| `Alt + ← / →` | 逐拍左/右移动（配 `Shift` 扩选） |
+| `Ctrl + ← / →` | 逐小节左/右移动（配 `Shift` 扩选） |
+| `Backspace / Delete`（`EDIT`） | 有选区时原子批量清为空格；无选区退格在全空白拍内智能退回上一整拍 |
+| `Insert` | 切换 `EDIT` 记谱模式 ↔ `AUX-INS` 机动行/歌词插入模式 |
+| `. ' * + - ~`（`AUX-INS`） | 向最近空上方机动行写入符号（支持多选区批量施加），满行自动插行并重编号 `@lN` |
+| `Backspace / Del`（`AUX-INS`） | 弹出最上方机动符号（支持多选区批量弹出；空自动行自动折叠） |
+| `" / L / 中文输入法`（`AUX-INS`） | 在音符下方弹出单音歌词气泡 `LyricPill`（`EDIT` 模式按 `Ctrl+L`） |
+| `Alt + ↑ / ↓` | 快捷升/降八度（支持多选区批量升降，自动写入 `'` 或 `.` 并试听新音高） |
+| `Ctrl + Space` | 呼出智能自动补全（含 `\|7/8` 等拍号、`Alt+P` 即时试听高亮和弦） |
+| `Ctrl + C / X / V` | 连同联动机动行一起复制/剪切/粘贴（支持多行矩形；`Ctrl+Shift+V` 仅粘贴数字） |
+| `Ctrl + Shift + O` | 切换 `八度阶梯` / `七声音阶轮廓` / `十二半音轮廓` |
+| `Alt + A` | 切换附加行 `自动折叠` / `全部展开` / `紧凑角标` |
+| `Ctrl + \` | 打开/关闭 `.tymp` 原始源码分屏对照 |
+| `Ctrl + K` | 打开命令面板 |
+| `Ctrl + S / Z / Y` | 无损保存 / 原子撤销 / 重做 |
+
+---
+
+## 同步上游解析核心
+
+若上游仓库 `d:\Datastruct\luoguc` 的基础规则或 C 解析源码有更新，可运行：
 ```powershell
 .\scripts\sync_core.ps1
 ```
-Copies updated parser sources from `d:\Datastruct\luoguc` into `core/` without touching the upstream repository.
+随后重新执行 `.\scripts\build_core.ps1` 即可，不会改动上游仓库。

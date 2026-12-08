@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -35,10 +36,30 @@ var (
 	ErrInvalidPermissionMode = errors.New("invalid AI permission mode")
 	ErrAgyNotFound           = errors.New("Antigravity CLI (agy) not found on server host")
 	ErrTurnNotFound          = errors.New("AI turn or proposal not found")
+	ErrWorkspaceMismatch     = errors.New("proposal or turn belongs to a different workspace")
+	ErrProposalConflict      = errors.New("target file changed since AI proposal was generated")
+	ErrProposalNotPending    = errors.New("AI proposal is no longer pending")
 )
+
+func sameRootPath(a, b string) bool {
+	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
+		return false
+	}
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
 
 type Config struct {
 	AgyPath           string
+	DisableAI         bool
 	AllowAIFullAccess bool
 	SelfExePath       string
 	StagingBaseURL    string // e.g. http://127.0.0.1:8080
@@ -51,8 +72,8 @@ type ChatRequest struct {
 	CurrentText            string         `json:"currentText,omitempty"`
 	Prompt                 string         `json:"prompt"`
 	ConversationID         string         `json:"conversationId,omitempty"`
-	Model                  string         `json:"model,omitempty"`      // flash_lite | flash | pro
-	Effort                 string         `json:"effort,omitempty"`     // low | medium | high | max
+	Model                  string         `json:"model,omitempty"`      // real agy model ID from `agy models` (empty = agy CLI default)
+	Effort                 string         `json:"effort,omitempty"`     // low | medium | high | xhigh | max
 	Permission             PermissionMode `json:"permission,omitempty"` // plan | patch-review | workspace-auto | host-unrestricted
 	Sv2AutoPush            bool           `json:"sv2AutoPush,omitempty"`
 	ExtraDirs              []string       `json:"extraDirs,omitempty"`
@@ -64,6 +85,7 @@ type StreamEvent struct {
 	Type           string          `json:"type"` // started | thought | delta | tool_call | tool_result | proposal | turn_applied | done | error
 	TurnID         string          `json:"turnId"`
 	ConversationID string          `json:"conversationId,omitempty"`
+	Model          string          `json:"model,omitempty"`
 	Text           string          `json:"text,omitempty"`
 	ToolName       string          `json:"toolName,omitempty"`
 	ToolArgs       any             `json:"toolArgs,omitempty"`
@@ -74,23 +96,31 @@ type StreamEvent struct {
 }
 
 type PatchProposal struct {
-	ID           string          `json:"id"`
-	TurnID       string          `json:"turnId"`
-	FilePath     string          `json:"filePath"`
-	Explanation  string          `json:"explanation"`
-	OriginalText string          `json:"originalText"`
-	ProposedText string          `json:"proposedText"`
-	OriginalAST  json.RawMessage `json:"originalAst,omitempty"`
-	PreviewAST   json.RawMessage `json:"previewAst,omitempty"`
-	Status       string          `json:"status"` // pending | accepted | rejected
-	CreatedAt    string          `json:"createdAt"`
+	ID            string          `json:"id"`
+	TurnID        string          `json:"turnId"`
+	WorkspaceRoot string          `json:"workspaceRoot,omitempty"`
+	FilePath      string          `json:"filePath"`
+	BaseSHA256    string          `json:"baseSha256,omitempty"`
+	BaseMissing   bool            `json:"baseMissing,omitempty"`
+	AfterSHA256   string          `json:"afterSha256,omitempty"`
+	Explanation   string          `json:"explanation"`
+	OriginalText  string          `json:"originalText"`
+	ProposedText  string          `json:"proposedText"`
+	OriginalAST   json.RawMessage `json:"originalAst,omitempty"`
+	PreviewAST    json.RawMessage `json:"previewAst,omitempty"`
+	Status        string          `json:"status"` // pending | accepted | rejected
+	CreatedAt     string          `json:"createdAt"`
+	inFlight      bool
 }
 
 type TurnRecord struct {
 	TurnID         string          `json:"turnId"`
 	ConversationID string          `json:"conversationId,omitempty"`
+	WorkspaceRoot  string          `json:"workspaceRoot,omitempty"`
 	FilePath       string          `json:"filePath"`
 	Permission     PermissionMode  `json:"permission"`
+	RequestedModel string          `json:"requestedModel,omitempty"`
+	Model          string          `json:"model,omitempty"`
 	Prompt         string          `json:"prompt"`
 	StartedAt      string          `json:"startedAt"`
 	FinishedAt     string          `json:"finishedAt,omitempty"`
@@ -110,6 +140,7 @@ type AuditRecord struct {
 	SessionID      string         `json:"sessionId"`
 	ConversationID string         `json:"conversationId,omitempty"`
 	Permission     PermissionMode `json:"permission"`
+	Model          string         `json:"model,omitempty"`
 	FilePath       string         `json:"filePath"`
 	Prompt         string         `json:"prompt"`
 	ToolCalls      []string       `json:"toolCalls,omitempty"`
@@ -119,11 +150,19 @@ type AuditRecord struct {
 	Error          string         `json:"error,omitempty"`
 }
 
+type ModelInfo struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
 type Status struct {
-	HasAgy            bool   `json:"hasAgy"`
-	AgyPath           string `json:"agyPath"`
-	AllowAIFullAccess bool   `json:"allowAiFullAccess"`
-	ActiveTurnID      string `json:"activeTurnId,omitempty"`
+	HasAgy            bool        `json:"hasAgy"`
+	AgyPath           string      `json:"agyPath"`
+	AllowAIFullAccess bool        `json:"allowAiFullAccess"`
+	ActiveTurnID      string      `json:"activeTurnId,omitempty"`
+	DefaultModel      string      `json:"defaultModel,omitempty"`
+	LastUsedModel     string      `json:"lastUsedModel,omitempty"`
+	Models            []ModelInfo `json:"models,omitempty"`
 }
 
 type EmitFunc func(ev StreamEvent)
@@ -134,10 +173,19 @@ type Orchestrator struct {
 	eng   *engine.Engine
 	emit  EmitFunc
 
-	mu        sync.RWMutex
-	active    map[string]*activeRun
-	proposals map[string]*PatchProposal
-	turns     map[string]*TurnRecord
+	mu            sync.RWMutex
+	active        map[string]*activeRun
+	proposals     map[string]*PatchProposal
+	turns         map[string]*TurnRecord
+	cachedModels  []ModelInfo
+	modelsAt      time.Time
+	lastUsedModel string
+}
+
+func (o *Orchestrator) SetStore(st *workspace.Store) {
+	o.mu.Lock()
+	o.store = st
+	o.mu.Unlock()
 }
 
 type activeRun struct {
@@ -165,7 +213,12 @@ func FindAgy(hint string) string {
 }
 
 func NewOrchestrator(cfg Config, store *workspace.Store, eng *engine.Engine, emit EmitFunc) *Orchestrator {
-	cfg.AgyPath = FindAgy(cfg.AgyPath)
+	if cfg.DisableAI {
+		cfg.AgyPath = ""
+		cfg.AllowAIFullAccess = false
+	} else {
+		cfg.AgyPath = FindAgy(cfg.AgyPath)
+	}
 	if cfg.SelfExePath == "" {
 		if p, err := os.Executable(); err == nil {
 			cfg.SelfExePath = p
@@ -196,26 +249,136 @@ func (o *Orchestrator) SetStagingBaseURL(u string) {
 
 func (o *Orchestrator) Status() Status {
 	o.mu.RLock()
-	defer o.mu.RUnlock()
 	activeID := ""
 	for k := range o.active {
 		activeID = k
 		break
 	}
+	models := append([]ModelInfo(nil), o.cachedModels...)
+	lastModel := o.lastUsedModel
+	agyPath := o.cfg.AgyPath
+	allowFull := o.cfg.AllowAIFullAccess
+	o.mu.RUnlock()
 	return Status{
-		HasAgy:            o.cfg.AgyPath != "",
-		AgyPath:           o.cfg.AgyPath,
-		AllowAIFullAccess: o.cfg.AllowAIFullAccess,
+		HasAgy:            agyPath != "",
+		AgyPath:           agyPath,
+		AllowAIFullAccess: allowFull,
 		ActiveTurnID:      activeID,
+		DefaultModel:      ReadAgyDefaultModel(),
+		LastUsedModel:     lastModel,
+		Models:            models,
 	}
+}
+
+// ParseAgyModelsOutput parses `agy models` stdout lines (`<id>\t<displayName>`).
+func ParseAgyModelsOutput(raw string) []ModelInfo {
+	seen := make(map[string]bool)
+	out := make([]ModelInfo, 0, 24)
+	for _, ln := range strings.Split(raw, "\n") {
+		ln = strings.TrimSpace(strings.TrimSuffix(ln, "\r"))
+		if ln == "" || strings.HasPrefix(ln, "Fetching ") || strings.HasPrefix(ln, "Available ") {
+			continue
+		}
+		var id, name string
+		if tab := strings.IndexByte(ln, '\t'); tab > 0 {
+			id = strings.TrimSpace(ln[:tab])
+			name = strings.TrimSpace(ln[tab+1:])
+		} else {
+			fields := strings.Fields(ln)
+			if len(fields) == 0 {
+				continue
+			}
+			id = fields[0]
+			if len(fields) > 1 {
+				name = strings.TrimSpace(strings.Join(fields[1:], " "))
+			}
+		}
+		if id == "" || strings.ContainsAny(id, " :\"'") || seen[id] {
+			continue
+		}
+		if name == "" {
+			name = id
+		}
+		seen[id] = true
+		out = append(out, ModelInfo{ID: id, Name: name})
+	}
+	return out
+}
+
+// ReadAgyDefaultModel inspects standard Antigravity CLI settings.json locations for an explicit default model.
+func ReadAgyDefaultModel() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	candidates := []string{
+		filepath.Join(home, ".gemini", "config", "settings.json"),
+		filepath.Join(home, ".gemini", "antigravity", "settings.json"),
+		filepath.Join(home, ".agy", "settings.json"),
+		filepath.Join(home, ".antigravity", "settings.json"),
+	}
+	for _, p := range candidates {
+		b, err := os.ReadFile(p)
+		if err != nil || len(b) == 0 {
+			continue
+		}
+		var doc map[string]any
+		if json.Unmarshal(b, &doc) != nil {
+			continue
+		}
+		if m, ok := doc["model"].(string); ok && strings.TrimSpace(m) != "" {
+			return strings.TrimSpace(m)
+		}
+	}
+	return ""
+}
+
+// ListModels queries the real available model catalog from host `agy models` (cached for 5 minutes).
+func (o *Orchestrator) ListModels(ctx context.Context, refresh bool) ([]ModelInfo, string, string, error) {
+	o.mu.RLock()
+	agyPath := o.cfg.AgyPath
+	cached := append([]ModelInfo(nil), o.cachedModels...)
+	fresh := len(cached) > 0 && time.Since(o.modelsAt) < 5*time.Minute
+	lastModel := o.lastUsedModel
+	o.mu.RUnlock()
+
+	defModel := ReadAgyDefaultModel()
+	if agyPath == "" {
+		return nil, defModel, lastModel, ErrAgyNotFound
+	}
+	if !refresh && fresh {
+		return cached, defModel, lastModel, nil
+	}
+
+	cctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, agyPath, "models")
+	var outBuf, errBuf strings.Builder
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		if len(cached) > 0 {
+			return cached, defModel, lastModel, nil
+		}
+		detail := strings.TrimSpace(errBuf.String())
+		if detail != "" {
+			return nil, defModel, lastModel, fmt.Errorf("agy models failed: %w (%s)", err, detail)
+		}
+		return nil, defModel, lastModel, fmt.Errorf("agy models failed: %w", err)
+	}
+	parsed := ParseAgyModelsOutput(outBuf.String())
+	if len(parsed) > 0 {
+		o.mu.Lock()
+		o.cachedModels = parsed
+		o.modelsAt = time.Now()
+		o.mu.Unlock()
+	}
+	return parsed, defModel, lastModel, nil
 }
 
 // BuildAgyArgs constructs strictly validated agy CLI arguments for each of the 4 permission tiers.
 func BuildAgyArgs(req ChatRequest, cfg Config, mcpSettingsJSON string) ([]string, error) {
 	model := strings.TrimSpace(req.Model)
-	if model == "" {
-		model = "flash"
-	}
 	effort := strings.TrimSpace(req.Effort)
 	if effort != "low" && effort != "medium" && effort != "high" && effort != "max" && effort != "xhigh" {
 		effort = "medium"
@@ -224,9 +387,11 @@ func BuildAgyArgs(req ChatRequest, cfg Config, mcpSettingsJSON string) ([]string
 		"-p",
 		"--input-format", "stream-json",
 		"--output-format", "stream-json",
-		"--model", model,
-		"--effort", effort,
 	}
+	if model != "" {
+		args = append(args, "--model", model)
+	}
+	args = append(args, "--effort", effort)
 	if mcpSettingsJSON != "" {
 		args = append(args, "--settings", mcpSettingsJSON)
 	}
@@ -324,6 +489,21 @@ func (o *Orchestrator) RegisterProposal(prop *PatchProposal) (*PatchProposal, er
 	}
 
 	o.mu.Lock()
+	curStore := o.store
+	if strings.TrimSpace(prop.WorkspaceRoot) == "" && curStore != nil {
+		prop.WorkspaceRoot = curStore.Root()
+	}
+	if strings.TrimSpace(prop.BaseSHA256) == "" && !prop.BaseMissing {
+		if prop.OriginalText != "" {
+			prop.BaseSHA256 = sha256Hex(prop.OriginalText)
+		} else if curStore != nil && prop.FilePath != "" && sameRootPath(prop.WorkspaceRoot, curStore.Root()) {
+			if _, diskSHA, rerr := curStore.ReadFile(prop.FilePath); rerr == nil {
+				prop.BaseSHA256 = diskSHA
+			} else if errors.Is(rerr, workspace.ErrNotFound) {
+				prop.BaseMissing = true
+			}
+		}
+	}
 	o.proposals[prop.ID] = prop
 	o.mu.Unlock()
 	if o.emit != nil {
@@ -344,19 +524,65 @@ func (o *Orchestrator) AcceptProposal(propID, sessionID string) (*PatchProposal,
 		o.mu.Unlock()
 		return nil, ErrTurnNotFound
 	}
-	prop.Status = "accepted"
+	if prop.Status != "pending" || prop.inFlight {
+		o.mu.Unlock()
+		return nil, fmt.Errorf("%w (status=%s)", ErrProposalNotPending, prop.Status)
+	}
+	st := o.store
+	if st == nil || (prop.WorkspaceRoot != "" && !sameRootPath(prop.WorkspaceRoot, st.Root())) {
+		curRoot := ""
+		if st != nil {
+			curRoot = st.Root()
+		}
+		o.mu.Unlock()
+		return nil, fmt.Errorf("%w: 提案生成于工作区 %q，当前工作区为 %q，已拒绝写入", ErrWorkspaceMismatch, prop.WorkspaceRoot, curRoot)
+	}
+	filePath := prop.FilePath
+	proposedText := prop.ProposedText
+	baseSHA := prop.BaseSHA256
+	baseMissing := prop.BaseMissing
+	if baseSHA == "" && !baseMissing && prop.OriginalText != "" {
+		baseSHA = sha256Hex(prop.OriginalText)
+	}
+	if baseSHA == "" && !baseMissing {
+		o.mu.Unlock()
+		return nil, fmt.Errorf("%w: 提案缺少基线版本校验信息", ErrProposalConflict)
+	}
+	// Hold inFlight (NOT "accepted") while performing atomic compare-and-swap on disk
+	prop.inFlight = true
 	o.mu.Unlock()
 
-	sha, err := o.store.AtomicWrite(prop.FilePath, prop.ProposedText, true, "ai-accept")
+	var sha string
+	var err error
+	if baseMissing {
+		sha, err = st.CreateExclusive(filePath, proposedText)
+		if errors.Is(err, workspace.ErrAlreadyExists) {
+			err = fmt.Errorf("%w: 目标文件 %q 在生成提案后已被创建，已保留人工版本", ErrProposalConflict, filePath)
+		}
+	} else {
+		sha, err = st.AtomicWriteIfMatch(filePath, proposedText, baseSHA, true, "ai-accept")
+		if errors.Is(err, workspace.ErrConflict) {
+			err = fmt.Errorf("%w: 文件 %q 在生成提案后已被人工修改，已保留人工版本", ErrProposalConflict, filePath)
+		}
+	}
+
+	o.mu.Lock()
+	prop.inFlight = false
 	if err != nil {
+		o.mu.Unlock()
 		return nil, err
 	}
-	_ = o.store.AppendAudit(AuditRecord{
+	prop.Status = "accepted"
+	prop.AfterSHA256 = sha
+	turnID := prop.TurnID
+	o.mu.Unlock()
+
+	_ = st.AppendAudit(AuditRecord{
 		Timestamp:   time.Now().Format(time.RFC3339),
-		TurnID:      prop.TurnID,
+		TurnID:      turnID,
 		SessionID:   sessionID,
 		Permission:  PermPatchReview,
-		FilePath:    prop.FilePath,
+		FilePath:    filePath,
 		Changed:     true,
 		AfterSHA256: sha,
 		Action:      "accept_proposal",
@@ -391,14 +617,19 @@ func (o *Orchestrator) RollbackTurn(turnID, sessionID string) (*TurnRecord, erro
 		o.mu.Unlock()
 		return nil, ErrTurnNotFound
 	}
+	st := o.store
+	if st == nil || (tr.WorkspaceRoot != "" && !sameRootPath(tr.WorkspaceRoot, st.Root())) {
+		o.mu.Unlock()
+		return nil, fmt.Errorf("%w: 回滚记录属于其他工作区", ErrWorkspaceMismatch)
+	}
 	o.mu.Unlock()
 
 	if len(tr.SnapshotFiles) > 0 {
-		if err := o.store.RollbackTurnSnapshot(turnID, tr.SnapshotFiles); err != nil {
+		if err := st.RollbackTurnSnapshot(turnID, tr.SnapshotFiles); err != nil {
 			return nil, err
 		}
 	} else if tr.FilePath != "" && tr.BeforeText != "" {
-		if _, err := o.store.AtomicWrite(tr.FilePath, tr.BeforeText, true, "ai-rollback"); err != nil {
+		if _, err := st.AtomicWrite(tr.FilePath, tr.BeforeText, true, "ai-rollback"); err != nil {
 			return nil, err
 		}
 	}
@@ -476,15 +707,28 @@ func (o *Orchestrator) StartChat(req ChatRequest) (string, error) {
 	if req.FilePath != "" && (perm == PermWorkspaceAuto || perm == PermHostUnrestricted) {
 		snapMap, _ = o.store.CreateTurnSnapshot(turnID, []string{req.FilePath})
 	}
+	o.mu.RLock()
+	turnWsRoot := ""
+	if o.store != nil {
+		turnWsRoot = o.store.Root()
+	}
+	o.mu.RUnlock()
+	reqModel := strings.TrimSpace(req.Model)
 	tr := &TurnRecord{
 		TurnID:         turnID,
 		ConversationID: req.ConversationID,
+		WorkspaceRoot:  turnWsRoot,
 		FilePath:       req.FilePath,
 		Permission:     perm,
+		RequestedModel: reqModel,
+		Model:          reqModel,
 		Prompt:         req.Prompt,
 		StartedAt:      time.Now().Format(time.RFC3339),
 		BeforeText:     beforeText,
 		SnapshotFiles:  snapMap,
+	}
+	if tr.Model == "" {
+		tr.Model = ReadAgyDefaultModel()
 	}
 	if beforeText != "" {
 		pctx, pcancel := context.WithTimeout(context.Background(), 4*time.Second)
@@ -547,7 +791,7 @@ func (o *Orchestrator) pumpTurn(ctx context.Context, turnID string, req ChatRequ
 		o.mu.Unlock()
 	}()
 
-	o.send(StreamEvent{Type: "started", TurnID: turnID, ConversationID: req.ConversationID})
+	o.send(StreamEvent{Type: "started", TurnID: turnID, ConversationID: req.ConversationID, Model: tr.Model})
 
 	// Build contextual arranging prompt instructing agy about permission tier & MCP tools
 	var pb strings.Builder
@@ -604,12 +848,18 @@ func (o *Orchestrator) pumpTurn(ctx context.Context, turnID string, req ChatRequ
 		} else if cid, _ := obj["session_id"].(string); cid != "" {
 			tr.ConversationID = cid
 		}
+		if rm := extractEventModel(obj); rm != "" && rm != tr.Model {
+			tr.Model = rm
+			o.mu.Lock()
+			o.lastUsedModel = rm
+			o.mu.Unlock()
+		}
 		evType, _ := obj["type"].(string)
 		switch evType {
 		case "thinking", "thought", "reasoning":
 			txt := extractAnyText(obj)
 			if txt != "" {
-				o.send(StreamEvent{Type: "thought", TurnID: turnID, ConversationID: tr.ConversationID, Text: txt})
+				o.send(StreamEvent{Type: "thought", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Text: txt})
 			}
 		case "tool_use", "tool_call":
 			tn, _ := obj["name"].(string)
@@ -619,16 +869,20 @@ func (o *Orchestrator) pumpTurn(ctx context.Context, turnID string, req ChatRequ
 			if tn != "" {
 				tr.ToolCalls = append(tr.ToolCalls, tn)
 			}
-			o.send(StreamEvent{Type: "tool_call", TurnID: turnID, ToolName: tn, ToolArgs: obj["input"]})
+			o.send(StreamEvent{Type: "tool_call", TurnID: turnID, Model: tr.Model, ToolName: tn, ToolArgs: obj["input"]})
 		case "tool_result":
 			tn, _ := obj["name"].(string)
-			o.send(StreamEvent{Type: "tool_result", TurnID: turnID, ToolName: tn, Text: extractAnyText(obj)})
+			o.send(StreamEvent{Type: "tool_result", TurnID: turnID, Model: tr.Model, ToolName: tn, Text: extractAnyText(obj)})
 		case "error":
-			o.send(StreamEvent{Type: "error", TurnID: turnID, Error: extractAnyText(obj)})
+			o.send(StreamEvent{Type: "error", TurnID: turnID, Model: tr.Model, Error: extractAnyText(obj)})
 		default:
 			txt := extractAnyText(obj)
 			if txt != "" {
-				o.send(StreamEvent{Type: "delta", TurnID: turnID, ConversationID: tr.ConversationID, Text: txt})
+				o.send(StreamEvent{Type: "delta", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Text: txt})
+			} else if evType == "system" || evType == "init" {
+				if tr.Model != "" {
+					o.send(StreamEvent{Type: "started", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model})
+				}
 			}
 		}
 	}
@@ -654,12 +908,18 @@ func (o *Orchestrator) pumpTurn(ctx context.Context, turnID string, req ChatRequ
 		}
 	}
 
+	if tr.Model != "" {
+		o.mu.Lock()
+		o.lastUsedModel = tr.Model
+		o.mu.Unlock()
+	}
 	audit := AuditRecord{
 		Timestamp:      time.Now().Format(time.RFC3339),
 		TurnID:         turnID,
 		SessionID:      req.SessionID,
 		ConversationID: tr.ConversationID,
 		Permission:     req.Permission,
+		Model:          tr.Model,
 		FilePath:       req.FilePath,
 		Prompt:         req.Prompt,
 		ToolCalls:      tr.ToolCalls,
@@ -674,11 +934,27 @@ func (o *Orchestrator) pumpTurn(ctx context.Context, turnID string, req ChatRequ
 		}
 		audit.Error = msg
 		_ = o.store.AppendAudit(audit)
-		o.send(StreamEvent{Type: "error", TurnID: turnID, ConversationID: tr.ConversationID, Error: msg})
+		o.send(StreamEvent{Type: "error", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Error: msg})
 		return
 	}
 	_ = o.store.AppendAudit(audit)
-	o.send(StreamEvent{Type: "done", TurnID: turnID, ConversationID: tr.ConversationID, Turn: tr})
+	o.send(StreamEvent{Type: "done", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Turn: tr})
+}
+
+func extractEventModel(obj map[string]any) string {
+	for _, k := range []string{"model", "model_id", "modelId", "modelName", "model_name"} {
+		if s, ok := obj[k].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	for _, nest := range []string{"message", "metadata", "result", "usage", "session", "data"} {
+		if sub, ok := obj[nest].(map[string]any); ok {
+			if s := extractEventModel(sub); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
 }
 
 func extractAnyText(obj map[string]any) string {

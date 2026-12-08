@@ -198,7 +198,7 @@ typedef struct {
     int measure_base;       /* 段起始作品内小节号(0 基) */
     int seg_group;
     int work;               /* 所属作品(隔离多作品时间轴) */
-    int accu;               /* 每四分音符列数 */
+    int accu;               /* 每拍列数 (16 / beat_type) */
 } TimeSeg;
 
 typedef struct {
@@ -282,6 +282,8 @@ int    octave_lookup(Voice *v, const GroupState *g, int next_solm, int sym, int 
                      char *step, int *alter, int *oct);
 int    solm_from_step(const GroupState *g, char step);   /* 字母 → 调内唱名 1..7 */
 
+int    parse_timesig_strict(const char *tok, int *out_n, int *out_d);
+int    parse_timesig_is_frac(const char *tok, int *out_n, int *out_d);
 void   parse_timesig(const char *tok, GroupState *g);
 void   parse_keyspec(const char *tok, GroupState *g);
 void   parse_tempo_mark(const char *tok, GroupState *g);
@@ -324,6 +326,7 @@ void   parse_temp_acc_list(const char *s, int deg_acc[8], int let_acc[7]);
 void   voice_push(Voice *v, Note nt);
 void   voice_push_mark(Voice *v, Note nt);   /* 标记展开音(锚点按调用点重置) */
 int    next_grp_id(void);    /* 精确时值差分组 ID 生成器 */
+void   reset_grp_id(void);   /* 重置精确时值差分组 ID(供可重入库模式) */
 /* 标记名字符判定(字母且不含 A~G) */
 int    is_mark_letter(char c);
 int    step_to_index(char step);
@@ -336,5 +339,14 @@ int    tymp_parse_with_hook(const char *src_path, const char *mem_text, size_t m
                             int nolyrics, TympParseHook hook, void *userdata);
 int    tymp_emit_json_ast_stream(const TympParsedView *view, FILE *out);
 void   tymp_emit_instruments_json(FILE *out);
+void   tymp_reset_parser_globals(void);
+void   tymp_set_nodump(int nodump);
+
+/* ============================ 可重入库入口 (TYMP_LIB_MODE / WASM) ============================ */
+int    tymp_musicxml_to_tymp_file(const char *in_path, const char *out_path, const char *parts, int verbose);
+int    tymp_tool_run(int argc, char **argv);
+int    tymp_newfile_generate(const char *out_path, const char *title, const char *author,
+                             const char *keyroot, int num, int den, double speed,
+                             int numofHarm, int numofAcco, int numofLines, int accuracy);
 
 #endif /* TYMP_IMPL_H */

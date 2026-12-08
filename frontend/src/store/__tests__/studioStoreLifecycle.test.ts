@@ -1,0 +1,305 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { AstResponse, FileReadResult, PatchProposal, ProjectMeta } from '../../api/types';
+
+function makeDeferred<T>() {
+  let resolve!: (v: T) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function stubAst(title: string): AstResponse {
+  return {
+    version: 1,
+    headWidth: 10,
+    parseMs: 0.1,
+    works: [{ index: 0, title, author: 'T', maxCol: 16, maxMeasure: 1 }],
+    groups: [{ index: 0, work: 0, headLine: 4, tailLine: 6, accompSplitLine: 0 }],
+    timeSegs: [
+      { work: 0, group: 0, startCol: 0, measureBase: 1, mcols: 16, beats: 4, beatType: 4, accu: 4, fifths: 0, isMinor: false, tempo: 120 },
+    ],
+    rows: [],
+    voices: [],
+    chords: [],
+    marks: [],
+    directions: [],
+    diagnostics: [],
+  };
+}
+
+const emptyMeta: ProjectMeta = {
+  version: 1,
+  lyricDrafts: [],
+  mixer: {},
+  pitchMode: 'octave-band',
+  auxMode: 'auto',
+};
+
+function makeFileRes(path: string, content: string, sha256: string, title = path): FileReadResult {
+  return { path, content, sha256, meta: { ...emptyMeta }, ast: stubAst(title) };
+}
+
+const mockApi = vi.hoisted(() => ({
+  openFile: vi.fn(),
+  saveFile: vi.fn(),
+  saveMeta: vi.fn(),
+  parseAST: vi.fn(),
+  listFiles: vi.fn(),
+  systemInfo: vi.fn(),
+  pickWorkspaceDirDesktop: vi.fn(),
+  aiAcceptProposal: vi.fn(),
+  aiListProposals: vi.fn(),
+  aiListTurns: vi.fn(),
+}));
+
+vi.mock('../../api/client', () => ({
+  api: mockApi,
+  isWailsDesktop: () => true,
+}));
+
+vi.mock('../../audio/AudioEngine', () => ({
+  audioEngine: {
+    stop: vi.fn(),
+    play: vi.fn(),
+    setCallbacks: vi.fn(),
+    setTempoScale: vi.fn(),
+    setLoop: vi.fn(),
+    setMetronome: vi.fn(),
+    setMixer: vi.fn(),
+    auditionNote: vi.fn(),
+    auditionChord: vi.fn(),
+  },
+}));
+
+import { __resetStoreInternalTimersForTest, useStudioStore } from '../studioStore';
+
+describe('studioStore lifecycle & race condition guards (#2, #3, #4, #8, #9, #11)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.stubGlobal('window', {
+      setTimeout: (fn: () => void, ms?: number) => globalThis.setTimeout(fn, ms),
+      clearTimeout: (id?: number) => globalThis.clearTimeout(id),
+    });
+    __resetStoreInternalTimersForTest();
+    mockApi.saveMeta.mockResolvedValue({ ok: true });
+    mockApi.parseAST.mockImplementation(async (c: string) => stubAst(c.slice(0, 12)));
+    mockApi.listFiles.mockResolvedValue([]);
+    const sys1 = {
+      version: '1.0',
+      mode: 'desktop' as const,
+      workspaceRoot: '/ws1',
+      authEnabled: false,
+      allowAiFullAccess: false,
+      capabilities: { museScore4Path: '', hasMuseScore4: false, browserPath: '', hasJianpuPdf: false, hasSvpC: true },
+      soundFont: { name: '', path: '', size: 0, found: false },
+      ai: { hasAgy: false, agyPath: '', allowAiFullAccess: false },
+      sv2BridgeDir: '',
+    };
+    mockApi.systemInfo.mockResolvedValue(sys1);
+    useStudioStore.setState({
+      system: sys1,
+      filePath: '',
+      content: '',
+      savedContent: '',
+      savedSha: '',
+      dirty: false,
+      ast: null,
+      undoStack: [],
+      redoStack: [],
+      unsavedPrompt: null,
+      saveConflict: null,
+      proposals: [],
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+    __resetStoreInternalTimersForTest();
+  });
+
+  it('#2 keeps dirty=true when editing during an in-flight save, and ignores stale save after file switch', async () => {
+    useStudioStore.getState().loadOpenedResult(makeFileRes('a.tymp', 'v0', 'sha0'));
+    useStudioStore.getState().setContentRaw('v1', 'edit1');
+    const saveDef = makeDeferred<{ ok: boolean; sha256: string }>();
+    mockApi.saveFile.mockReturnValueOnce(saveDef.promise);
+
+    const pSave = useStudioStore.getState().saveCurrentFile('manual');
+    // User keeps typing BEFORE save returns
+    useStudioStore.getState().setContentRaw('v2', 'edit2');
+    saveDef.resolve({ ok: true, sha256: 'sha1' });
+    await pSave;
+
+    const st = useStudioStore.getState();
+    expect(st.content).toBe('v2');
+    expect(st.savedContent).toBe('v1');
+    expect(st.savedSha).toBe('sha1');
+    expect(st.dirty).toBe(true);
+
+    // Now start save on a.tymp, force-switch to b.tymp before response arrives
+    const saveDef2 = makeDeferred<{ ok: boolean; sha256: string }>();
+    mockApi.saveFile.mockReturnValueOnce(saveDef2.promise);
+    const pSave2 = useStudioStore.getState().saveCurrentFile('manual');
+    useStudioStore.getState().loadOpenedResult(makeFileRes('b.tymp', 'B-content', 'shaB'));
+    saveDef2.resolve({ ok: true, sha256: 'sha2' });
+    await pSave2;
+
+    const st2 = useStudioStore.getState();
+    expect(st2.filePath).toBe('b.tymp');
+    expect(st2.savedContent).toBe('B-content');
+    expect(st2.savedSha).toBe('shaB');
+    expect(st2.dirty).toBe(false);
+  });
+
+  it('#3 prompts before discarding unsaved edits and preserves 3-item undoStack on cancel', async () => {
+    useStudioStore.getState().loadOpenedResult(makeFileRes('a.tymp', 'v0', 'sha0'));
+    useStudioStore.getState().setContentRaw('v1', 'e1');
+    useStudioStore.getState().setContentRaw('v2', 'e2');
+    useStudioStore.getState().setContentRaw('v3', 'e3');
+    expect(useStudioStore.getState().dirty).toBe(true);
+    expect(useStudioStore.getState().undoStack).toHaveLength(3);
+
+    const openPromise = useStudioStore.getState().openFile('b.tymp');
+    await Promise.resolve();
+    expect(useStudioStore.getState().unsavedPrompt).not.toBeNull();
+    useStudioStore.getState().resolveUnsavedPrompt('cancel');
+    const opened = await openPromise;
+
+    expect(opened).toBe(false);
+    expect(mockApi.openFile).not.toHaveBeenCalled();
+    expect(useStudioStore.getState().filePath).toBe('a.tymp');
+    expect(useStudioStore.getState().content).toBe('v3');
+    expect(useStudioStore.getState().undoStack).toHaveLength(3);
+
+    // Choosing discard opens b.tymp
+    mockApi.openFile.mockResolvedValueOnce(makeFileRes('b.tymp', 'B0', 'shaB0'));
+    const openPromise2 = useStudioStore.getState().openFile('b.tymp');
+    await Promise.resolve();
+    useStudioStore.getState().resolveUnsavedPrompt('discard');
+    const opened2 = await openPromise2;
+    expect(opened2).toBe(true);
+    expect(useStudioStore.getState().filePath).toBe('b.tymp');
+  });
+
+  it('#4 clears active document when switching to an empty workspace', async () => {
+    useStudioStore.getState().loadOpenedResult(makeFileRes('old.tymp', 'OLD', 'shaOld'));
+    mockApi.pickWorkspaceDirDesktop.mockResolvedValueOnce('/ws-empty');
+    mockApi.systemInfo.mockResolvedValueOnce({
+      ...useStudioStore.getState().system!,
+      workspaceRoot: '/ws-empty',
+    });
+    mockApi.listFiles.mockResolvedValueOnce([]);
+
+    await useStudioStore.getState().switchWorkspaceDesktop();
+
+    const st = useStudioStore.getState();
+    expect(st.system?.workspaceRoot).toBe('/ws-empty');
+    expect(st.filePath).toBe('');
+    expect(st.content).toBe('');
+    expect(st.savedContent).toBe('');
+    expect(st.savedSha).toBe('');
+    expect(st.ast).toBeNull();
+    expect(st.undoStack).toHaveLength(0);
+    expect(st.dirty).toBe(false);
+  });
+
+  it('#8 ignores delayed AST parse response from previous file B after opening file C', async () => {
+    vi.useFakeTimers();
+    useStudioStore.getState().loadOpenedResult(makeFileRes('B.tymp', 'B-init', 'shaB', 'TITLE_B'));
+    const parseB = makeDeferred<AstResponse>();
+    mockApi.parseAST.mockReturnValueOnce(parseB.promise);
+
+    // Trigger debounced parse on B
+    useStudioStore.getState().setContentRaw('B-edited', 'editB');
+    await vi.advanceTimersByTimeAsync(200);
+    expect(mockApi.parseAST).toHaveBeenCalledTimes(1);
+
+    // Switch to C before B's parse resolves
+    useStudioStore.getState().loadOpenedResult(makeFileRes('C.tymp', 'C-init', 'shaC', 'TITLE_C'));
+    parseB.resolve(stubAst('STALE_TITLE_B'));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const st = useStudioStore.getState();
+    expect(st.filePath).toBe('C.tymp');
+    expect(st.ast?.works[0].title).toBe('TITLE_C');
+  });
+
+  it('#11 saves sidecar metadata for BOTH file A and file B when switching within 450 ms', async () => {
+    vi.useFakeTimers();
+    useStudioStore.getState().loadOpenedResult(makeFileRes('A.tymp', 'A0', 'shaA'));
+    useStudioStore.getState().updateLyricDrafts([{ voiceLine: 5, slot: 0, col: 0, text: '风' }]);
+
+    // Within 100ms (< 450ms debounce), open B and edit its drafts
+    await vi.advanceTimersByTimeAsync(100);
+    mockApi.openFile.mockResolvedValueOnce(makeFileRes('B.tymp', 'B0', 'shaB'));
+    await useStudioStore.getState().openFile('B.tymp', { force: true });
+    useStudioStore.getState().updateLyricDrafts([{ voiceLine: 5, slot: 0, col: 0, text: '雨' }]);
+
+    await vi.advanceTimersByTimeAsync(600);
+
+    const savedPaths = mockApi.saveMeta.mock.calls.map((c) => c[0]);
+    expect(savedPaths).toContain('A.tymp');
+    expect(savedPaths).toContain('B.tymp');
+  });
+
+  it('#9 opens saveConflict modal on 409 and retries with force:true on overwrite', async () => {
+    useStudioStore.getState().loadOpenedResult(makeFileRes('doc.tymp', 'v0', 'sha0'));
+    useStudioStore.getState().setContentRaw('v1', 'edit');
+    mockApi.saveFile
+      .mockRejectedValueOnce(
+        Object.assign(new Error('conflict'), {
+          status: 409,
+          code: 'conflict',
+          expectedSha256: 'sha0',
+          currentSha256: 'sha-remote',
+        })
+      )
+      .mockResolvedValueOnce({ ok: true, sha256: 'sha-forced' });
+
+    const pSave = useStudioStore.getState().saveCurrentFile('manual');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(useStudioStore.getState().saveConflict?.currentSha256).toBe('sha-remote');
+
+    await useStudioStore.getState().resolveSaveConflict('overwrite');
+    const ok = await pSave;
+    expect(ok).toBe(true);
+    expect(mockApi.saveFile).toHaveBeenLastCalledWith(
+      'doc.tymp',
+      'v1',
+      'manual',
+      expect.objectContaining({ force: true })
+    );
+    expect(useStudioStore.getState().savedSha).toBe('sha-forced');
+    expect(useStudioStore.getState().dirty).toBe(false);
+  });
+
+  it('updates savedSha after acceptProposal so subsequent save uses new baseline', async () => {
+    useStudioStore.getState().loadOpenedResult(makeFileRes('ai.tymp', 'v0', 'sha0'));
+    const prop: PatchProposal = {
+      id: 'p1',
+      turnId: 't1',
+      filePath: 'ai.tymp',
+      explanation: 'AI edit',
+      originalText: 'v0',
+      proposedText: 'v-ai',
+      status: 'pending',
+      createdAt: '',
+      workspaceRoot: '/ws1',
+      baseSha256: 'sha0',
+    };
+    useStudioStore.setState({ proposals: [prop] });
+    mockApi.aiAcceptProposal.mockResolvedValueOnce({ ...prop, status: 'accepted', afterSha256: 'sha-ai' });
+    mockApi.aiListProposals.mockResolvedValueOnce([{ ...prop, status: 'accepted', afterSha256: 'sha-ai' }]);
+    mockApi.aiListTurns.mockResolvedValueOnce([]);
+
+    await useStudioStore.getState().acceptProposal('p1');
+    expect(useStudioStore.getState().savedSha).toBe('sha-ai');
+    expect(useStudioStore.getState().content).toBe('v-ai');
+    expect(useStudioStore.getState().dirty).toBe(false);
+  });
+});

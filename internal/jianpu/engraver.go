@@ -52,6 +52,7 @@ type AstVoice struct {
 	IsMelody   bool      `json:"isMelody"`
 	IsHarmony  bool      `json:"isHarmony"`
 	IsAccomp   bool      `json:"isAccomp"`
+	IsEmpty    bool      `json:"isEmpty"`
 	Kind       int       `json:"kind"`
 	OctaveBase int       `json:"octaveBase"`
 	Notes      []AstNote `json:"notes"`
@@ -179,12 +180,32 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 	if opts.WorkIdx >= 0 && opts.WorkIdx < len(doc.Works) {
 		w = doc.Works[opts.WorkIdx]
 	}
-	seg := AstTimeSeg{MCols: 16, Beats: 4, BeatType: 4, Accu: 4, Tempo: 120}
+	var workSegs []AstTimeSeg
 	for _, ts := range doc.TimeSegs {
 		if ts.Work == opts.WorkIdx {
-			seg = ts
-			break
+			if ts.MCols <= 0 {
+				ts.MCols = 16
+			}
+			if ts.Beats <= 0 {
+				ts.Beats = 4
+			}
+			if ts.BeatType <= 0 {
+				ts.BeatType = 4
+			}
+			workSegs = append(workSegs, ts)
 		}
+	}
+	sort.SliceStable(workSegs, func(i, j int) bool {
+		if workSegs[i].StartCol != workSegs[j].StartCol {
+			return workSegs[i].StartCol < workSegs[j].StartCol
+		}
+		return workSegs[i].MeasureBase < workSegs[j].MeasureBase
+	})
+	seg := AstTimeSeg{MCols: 16, Beats: 4, BeatType: 4, Accu: 4, Tempo: 120}
+	if len(workSegs) > 0 {
+		seg = workSegs[0]
+	} else {
+		workSegs = []AstTimeSeg{seg}
 	}
 	if seg.MCols <= 0 {
 		seg.MCols = 16
@@ -201,19 +222,19 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 			want[vi] = true
 		}
 		for _, v := range doc.Voices {
-			if v.WorkIdx == opts.WorkIdx && want[v.Index] {
+			if !v.IsEmpty && v.WorkIdx == opts.WorkIdx && want[v.Index] {
 				voices = append(voices, v)
 			}
 		}
 	} else {
 		for _, v := range doc.Voices {
-			if v.WorkIdx == opts.WorkIdx && (v.IsMelody || v.IsHarmony) {
+			if !v.IsEmpty && v.WorkIdx == opts.WorkIdx && (v.IsMelody || v.IsHarmony) {
 				voices = append(voices, v)
 			}
 		}
 		if len(voices) == 0 {
 			for _, v := range doc.Voices {
-				if v.WorkIdx == opts.WorkIdx && len(voices) < 4 {
+				if !v.IsEmpty && v.WorkIdx == opts.WorkIdx && len(voices) < 4 {
 					voices = append(voices, v)
 				}
 			}
@@ -286,8 +307,67 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 		pages = append(pages, cur.String())
 	}
 
+	type measureSpan struct {
+		startCol    int
+		endCol      int
+		mcols       int
+		beats       int
+		beatType    int
+		showTimeSig bool
+	}
+	spans := make([]measureSpan, totalMeasures)
+	{
+		curCol := workSegs[0].StartCol
+		si := 0
+		prevB, prevBT := workSegs[0].Beats, workSegs[0].BeatType
+		for m := 0; m < totalMeasures; m++ {
+			for si+1 < len(workSegs) && workSegs[si+1].MeasureBase <= m {
+				si++
+				if workSegs[si].StartCol > curCol {
+					curCol = workSegs[si].StartCol
+				}
+			}
+			curSeg := workSegs[si]
+			mc := curSeg.MCols
+			if mc <= 0 {
+				mc = 16
+			}
+			endC := curCol + mc
+			if si+1 < len(workSegs) && workSegs[si+1].MeasureBase == m+1 && workSegs[si+1].StartCol > curCol && workSegs[si+1].StartCol < endC {
+				endC = workSegs[si+1].StartCol
+			}
+			changed := m > 0 && (curSeg.Beats != prevB || curSeg.BeatType != prevBT)
+			spans[m] = measureSpan{
+				startCol:    curCol,
+				endCol:      endC,
+				mcols:       endC - curCol,
+				beats:       curSeg.Beats,
+				beatType:    curSeg.BeatType,
+				showTimeSig: changed,
+			}
+			prevB, prevBT = curSeg.Beats, curSeg.BeatType
+			curCol = endC
+		}
+	}
+
 	startPage()
 	mpr := opts.MeasuresPerRow
+	refSysCols := float64(mpr * 16)
+	if len(spans) > 0 {
+		sumFirst := 0
+		lim := mpr
+		if lim > len(spans) {
+			lim = len(spans)
+		}
+		for i := 0; i < lim; i++ {
+			sumFirst += spans[i].mcols
+		}
+		if sumFirst > 0 && lim == mpr {
+			refSysCols = float64(sumFirst)
+		} else if seg.MCols > 0 {
+			refSysCols = float64(mpr * seg.MCols)
+		}
+	}
 	for mStart := 0; mStart < totalMeasures; mStart += mpr {
 		if y+sysH > pageH-marginBot {
 			finishPage()
@@ -297,13 +377,18 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 		if mEnd > totalMeasures {
 			mEnd = totalMeasures
 		}
-		nColsInSys := (mEnd - mStart) * seg.MCols
-		colW := contentW / float64(mpr*seg.MCols)
+		cLo := spans[mStart].startCol
+		cHi := spans[mEnd-1].endCol
+		nColsInSys := cHi - cLo
+		if nColsInSys < 1 {
+			nColsInSys = 1
+		}
+		colW := contentW / float64(nColsInSys)
 		if mEnd-mStart < mpr && mStart > 0 {
 			// Stretch short final system gently up to 1.25x for balanced engraving
-			stretched := contentW / float64(nColsInSys)
-			if stretched < colW*1.25 {
-				colW = stretched
+			baseW := contentW / refSysCols
+			if colW > baseW*1.25 {
+				colW = baseW * 1.25
 			}
 		}
 		sysX := marginL + labelW
@@ -316,8 +401,6 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 		// Chords strip
 		staffBaseY := y + 12
 		if opts.ShowChords {
-			cLo := mStart * seg.MCols
-			cHi := mEnd * seg.MCols
 			for _, ch := range doc.Chords {
 				if ch.Work != opts.WorkIdx || ch.IsNone || ch.Col < cLo || ch.Col >= cHi {
 					continue
@@ -336,8 +419,6 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 				sysX-4, topY, sysX-4, botY))
 		}
 
-		cLo := mStart * seg.MCols
-		cHi := mEnd * seg.MCols
 		for vi, v := range voices {
 			vy := staffBaseY + float64(vi)*staffH
 			noteY := vy + 22
@@ -354,14 +435,25 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 			cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="end" font-size="10.5" fill="#374151">%s</text>`,
 				sysX-9, noteY-1, escXML(lbl)))
 
-			// Barlines
+			// Barlines + mid-score time signature changes (e.g. 7/8)
 			for m := mStart; m <= mEnd; m++ {
-				bx := sysX + float64((m-mStart)*seg.MCols)*colW
+				var bCol int
+				if m < mEnd {
+					bCol = spans[m].startCol
+				} else {
+					bCol = spans[mEnd-1].endCol
+				}
+				bx := sysX + float64(bCol-cLo)*colW
 				if m == totalMeasures {
 					cur.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" stroke="#111827" stroke-width="1"/>`, bx-3.5, vy+7, bx-3.5, vy+27))
 					cur.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" stroke="#111827" stroke-width="2.6"/>`, bx, vy+7, bx, vy+27))
 				} else {
 					cur.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" class="jp-bar"/>`, bx, vy+7, bx, vy+27))
+				}
+				if m < mEnd && spans[m].showTimeSig && vi == 0 {
+					// Stacked inline time-signature badge right above the staff at meter change barline
+					cur.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="21" height="12" rx="2.5" fill="#eef2ff" stroke="#6366f1" stroke-width="0.6"/>`, bx+1.5, vy-7.5))
+					cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" font-size="8" font-weight="700" fill="#4338ca">%d/%d</text>`, bx+12, vy+1.5, spans[m].beats, spans[m].beatType))
 				}
 			}
 

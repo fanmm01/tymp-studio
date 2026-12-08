@@ -18,9 +18,26 @@ import (
 const DefaultBridgeDir = `C:\Users\fanmm\Desktop\文件夹\sv2-realtime-bridge`
 
 var (
-	ErrBridgeUnavailable = errors.New("sv2-realtime-bridge directory not found or offline")
-	ErrConfirmRequired   = errors.New("SV2 live push requires valid confirmation token")
+	ErrBridgeUnavailable    = errors.New("sv2-realtime-bridge directory not found or offline")
+	ErrConfirmRequired      = errors.New("SV2 live push requires valid confirmation token")
+	ErrDuplicateTargetTrack = errors.New("duplicate SV2 target track index")
+	ErrInvalidTargetTrack   = errors.New("invalid SV2 target track index (must be >= 1)")
 )
+
+func validateUniqueTargets(mappings []TrackMapping) error {
+	seen := make(map[int]string, len(mappings))
+	for _, m := range mappings {
+		if m.TargetTrackIndex < 1 {
+			return fmt.Errorf("%w: 源轨 %q 的目标轨索引为 %d", ErrInvalidTargetTrack, m.SourceName, m.TargetTrackIndex)
+		}
+		if prev, dup := seen[m.TargetTrackIndex]; dup {
+			return fmt.Errorf("%w: 目标轨 #%d 被源轨 %q 与 %q 重复映射，为防止前轨被覆盖已拒绝",
+				ErrDuplicateTargetTrack, m.TargetTrackIndex, prev, m.SourceName)
+		}
+		seen[m.TargetTrackIndex] = m.SourceName
+	}
+	return nil
+}
 
 type Instance struct {
 	InstanceID  string  `json:"instanceId"`
@@ -222,7 +239,10 @@ func (b *BridgeClient) PreparePush(ctx context.Context, tympText string, opts Ex
 	}
 	for i, tr := range payload.Tracks {
 		tgt := i + 1
-		if i < len(trackMap) && trackMap[i] > 0 {
+		if i < len(trackMap) {
+			if trackMap[i] < 1 {
+				return nil, fmt.Errorf("%w: 源轨 %q 的目标轨索引 %d 无效（须 >= 1）", ErrInvalidTargetTrack, tr.Name, trackMap[i])
+			}
 			tgt = trackMap[i]
 		}
 		plan.TrackMappings = append(plan.TrackMappings, TrackMapping{
@@ -232,6 +252,9 @@ func (b *BridgeClient) PreparePush(ctx context.Context, tympText string, opts Ex
 			NoteCount:        len(tr.Notes),
 		})
 		plan.TotalNotes += len(tr.Notes)
+	}
+	if err := validateUniqueTargets(plan.TrackMappings); err != nil {
+		return nil, err
 	}
 
 	b.mu.Lock()
@@ -306,6 +329,9 @@ func (b *BridgeClient) ConfirmPush(ctx context.Context, confirmToken string) (*P
 	b.mu.Unlock()
 	if !ok || time.Now().After(plan.expTime) {
 		return nil, ErrConfirmRequired
+	}
+	if err := validateUniqueTargets(plan.TrackMappings); err != nil {
+		return nil, err
 	}
 	if _, err := os.Stat(b.dir); err != nil {
 		return nil, ErrBridgeUnavailable

@@ -1,0 +1,332 @@
+import { describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import type { AstResponse } from '../../api/types';
+import { parsePairingString } from '../../api/serverProfiles';
+import { LocalWorkspaceStore } from '../../storage/opfsStore';
+import { renderJianpuSVG } from '../jianpuSvg';
+import { buildSmfFromAst } from '../smfBuilder';
+
+interface WasmMod {
+  _malloc: (n: number) => number;
+  _free: (p: number) => void;
+  _tymp_wasm_free: (p: number) => void;
+  _tymp_wasm_last_error: () => number;
+  _tymp_wasm_parse_ast: (txtPtr: number, len: number, nolyrics: number, outLenPtr: number) => number;
+  _tymp_wasm_list_instruments: (outLenPtr: number) => number;
+  _tymp_wasm_export_musicxml: (txtPtr: number, len: number, nolyrics: number, dumpExp: number, workIdx: number, outLenPtr: number) => number;
+  _tymp_wasm_export_svp: (txtPtr: number, len: number, optsPtr: number, outLenPtr: number) => number;
+  _tymp_wasm_import_musicxml: (xmlPtr: number, len: number, partsPtr: number, outLenPtr: number) => number;
+  _tymp_wasm_run_tool: (txtPtr: number, len: number, subcmdPtr: number, argsPtr: number, outLenPtr: number) => number;
+  UTF8ToString: (ptr: number) => string;
+  getValue: (ptr: number, type: string) => number;
+  HEAPU8: Uint8Array;
+}
+
+const repoRoot = path.resolve(process.cwd(), '..');
+const wasmJsPath = path.join(repoRoot, 'frontend', 'public', 'wasm', 'tymp-core.js');
+const wasmBinPath = path.join(repoRoot, 'frontend', 'public', 'wasm', 'tymp-core.wasm');
+const nativeXmlExe = path.join(repoRoot, 'core', 'tymp2musicxml.exe');
+const nativeSvpExe = path.join(repoRoot, 'core', 'tymp2svp.exe');
+
+const enc = new TextEncoder();
+const dec = new TextDecoder('utf-8');
+
+let cachedMod: WasmMod | null = null;
+async function loadWasm(): Promise<WasmMod> {
+  if (cachedMod) return cachedMod;
+  const mod = (await import(pathToFileURL(wasmJsPath).href)) as {
+    default: (opts: { locateFile: (p: string) => string }) => Promise<WasmMod>;
+  };
+  cachedMod = await mod.default({
+    locateFile: (p) => (p.endsWith('.wasm') ? wasmBinPath : path.join(path.dirname(wasmJsPath), p)),
+  });
+  return cachedMod;
+}
+
+function allocStr(m: WasmMod, s: string): { ptr: number; len: number } {
+  const b = enc.encode(s);
+  const ptr = m._malloc(b.byteLength + 1);
+  m.HEAPU8.set(b, ptr);
+  m.HEAPU8[ptr + b.byteLength] = 0;
+  return { ptr, len: b.byteLength };
+}
+
+function takeBuf(m: WasmMod, ptr: number, outLenPtr: number): Uint8Array {
+  if (!ptr) {
+    throw new Error(m.UTF8ToString(m._tymp_wasm_last_error()) || 'WASM error');
+  }
+  const len = m.getValue(outLenPtr, 'i32');
+  const out = new Uint8Array(len);
+  out.set(m.HEAPU8.subarray(ptr, ptr + len));
+  m._tymp_wasm_free(ptr);
+  return out;
+}
+
+function wasmParseAst(m: WasmMod, text: string): AstResponse {
+  const outLen = m._malloc(4);
+  const inp = allocStr(m, text);
+  try {
+    const p = m._tymp_wasm_parse_ast(inp.ptr, inp.len, 0, outLen);
+    return JSON.parse(dec.decode(takeBuf(m, p, outLen))) as AstResponse;
+  } finally {
+    m._free(inp.ptr);
+    m._free(outLen);
+  }
+}
+
+const SAMPLE_78 = [
+  '天堂漫游舞Demo by Test',
+  'instruments: PNO',
+  '                                                     #timestamp:|||   .   .   .   | . . . . . . |   .   .   .   ',
+  '               { |4/4 |=C |vb128 &gt: {a=E2,b=A2,c=D3,d=G3,e=B3,f=E4}}||                |7/8          |4/4            ',
+  '                                          chords,eg.C,Am,Bmin7:||C               Dm            G               ',
+  '                              /*LV.pitch range of 1st note:*/ >4||1   3   5   3   2 3 4 5 6 5 4 5               ',
+  '                                                      /*lyrics*/||轻  风  掠  过  七拍漫游自由飞翔              ',
+  '                                                               }||',
+  '',
+].join('\n');
+
+function findCorpusFile(pattern: RegExp): string | null {
+  const roots = [path.resolve('d:/Datastruct/luoguc'), path.join(repoRoot, 'sample_workspace')];
+  for (const r of roots) {
+    if (!fs.existsSync(r)) continue;
+    const stack = [r];
+    while (stack.length > 0) {
+      const dir = stack.pop()!;
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (ent.name === '.git' || ent.name === 'opt') continue;
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) stack.push(full);
+        else if (pattern.test(ent.name)) return full;
+      }
+    }
+  }
+  return null;
+}
+
+describe('Pure C99 WASM core parity, memory leak check & TS exporters', () => {
+  it('lists instrument catalog via tymp-core.wasm', async () => {
+    expect(fs.existsSync(wasmBinPath)).toBe(true);
+    const m = await loadWasm();
+    const outLen = m._malloc(4);
+    try {
+      const p = m._tymp_wasm_list_instruments(outLen);
+      const cat = JSON.parse(dec.decode(takeBuf(m, p, outLen))) as { groups: unknown[]; prototypes: unknown[] };
+      expect(cat.groups.length).toBeGreaterThan(5);
+      expect(cat.prototypes.length).toBeGreaterThan(50);
+    } finally {
+      m._free(outLen);
+    }
+  });
+
+  it('matches native C core on mid-score |7/8 AST, MusicXML, SVP v196, import round-trip, and tympTools', async () => {
+    const m = await loadWasm();
+    const ast = wasmParseAst(m, SAMPLE_78);
+    expect(ast.timeSegs.some((s) => s.beats === 7 && s.beatType === 8)).toBe(true);
+
+    const outLen = m._malloc(4);
+    const inp = allocStr(m, SAMPLE_78);
+    try {
+      // Export MusicXML
+      const xp = m._tymp_wasm_export_musicxml(inp.ptr, inp.len, 0, 0, 0, outLen);
+      const xml = dec.decode(takeBuf(m, xp, outLen));
+      expect(xml).toContain('<beats>7</beats>');
+      expect(xml).toContain('<beat-type>8</beat-type>');
+
+      // Import MusicXML back to .tymp preserving |7/8
+      const xinp = allocStr(m, xml);
+      const empty = allocStr(m, '');
+      try {
+        const ip = m._tymp_wasm_import_musicxml(xinp.ptr, xinp.len, empty.ptr, outLen);
+        const rtTymp = dec.decode(takeBuf(m, ip, outLen));
+        expect(rtTymp).toContain('|7/8');
+      } finally {
+        m._free(xinp.ptr);
+        m._free(empty.ptr);
+      }
+
+      // Export pure C99 SV2 v196 .svp
+      const opts = allocStr(m, JSON.stringify({ vocalsOnly: true, uuidSeed: 42, language: 'mandarin' }));
+      try {
+        const sp = m._tymp_wasm_export_svp(inp.ptr, inp.len, opts.ptr, outLen);
+        const svp = JSON.parse(dec.decode(takeBuf(m, sp, outLen))) as {
+          version: number;
+          time: { meter: Array<{ index: number; numerator: number; denominator: number }> };
+          tracks: Array<{ mainGroup: { notes: unknown[] } }>;
+        };
+        expect(svp.version).toBe(196);
+        expect(svp.time.meter.some((mt) => mt.numerator === 7 && mt.denominator === 8)).toBe(true);
+        expect(svp.tracks[0].mainGroup.notes.length).toBeGreaterThanOrEqual(4);
+      } finally {
+        m._free(opts.ptr);
+      }
+
+      // Run tympTools add-group
+      const sub = allocStr(m, 'add-group');
+      const args = allocStr(m, JSON.stringify(['-t', '6/8']));
+      try {
+        const tp = m._tymp_wasm_run_tool(inp.ptr, inp.len, sub.ptr, args.ptr, outLen);
+        const added = dec.decode(takeBuf(m, tp, outLen));
+        expect(added).toContain('|6/8');
+      } finally {
+        m._free(sub.ptr);
+        m._free(args.ptr);
+      }
+    } finally {
+      m._free(inp.ptr);
+      m._free(outLen);
+    }
+
+    // TS Jianpu SVG contains >7/8< badge
+    const jp = renderJianpuSVG(ast, { workIdx: 0, measuresPerRow: 4, showChords: true, showLyrics: true });
+    expect(jp.pages.length).toBeGreaterThanOrEqual(1);
+    expect(jp.pages[0]).toContain('>7/8<');
+    expect(jp.html).toContain('<!DOCTYPE html>');
+
+    // TS SMF Type 1 contains MThd + FF 58 04 07 03 18 08 (7/8 meter event)
+    const smf = buildSmfFromAst(ast, 0);
+    expect(dec.decode(smf.subarray(0, 4))).toBe('MThd');
+    const hex = Buffer.from(smf).toString('hex');
+    expect(hex).toContain('ff580407031808');
+  });
+
+  it('matches native tymp2musicxml.exe & tymp2svp.exe on full 《天堂漫游舞》 and survives 20x 3.1MB 《如梦人生》 with 0 leak', async () => {
+    const m = await loadWasm();
+    const tiantang = findCorpusFile(/^天堂漫游舞.*\.txt$|^天堂漫游舞.*\.tymp$/);
+    if (tiantang && fs.existsSync(nativeXmlExe) && fs.existsSync(nativeSvpExe)) {
+      const txt = fs.readFileSync(tiantang, 'utf8');
+      const wasmAst = wasmParseAst(m, txt);
+      const nativeAstRaw = execFileSync(nativeXmlExe, ['-json-ast', tiantang, '-'], { maxBuffer: 64 * 1024 * 1024 });
+      const nativeAst = JSON.parse(nativeAstRaw.toString('utf8')) as AstResponse;
+
+      expect(wasmAst.works.length).toBe(nativeAst.works.length);
+      expect(wasmAst.works[0].maxMeasure).toBe(nativeAst.works[0].maxMeasure);
+      expect(wasmAst.timeSegs).toEqual(nativeAst.timeSegs);
+      expect(wasmAst.voices.length).toBe(nativeAst.voices.length);
+
+      // Pure C99 .svp v196 byte-exact parity with --seed 12345
+      const outLen = m._malloc(4);
+      const inp = allocStr(m, txt);
+      const opts = allocStr(m, JSON.stringify({ vocalsOnly: true, uuidSeed: 12345, language: 'mandarin' }));
+      try {
+        const sp = m._tymp_wasm_export_svp(inp.ptr, inp.len, opts.ptr, outLen);
+        const wasmSvp = dec.decode(takeBuf(m, sp, outLen));
+        const nativeSvp = execFileSync(nativeSvpExe, [tiantang, '-', '--vocals-only', '--seed', '12345'], {
+          maxBuffer: 32 * 1024 * 1024,
+        }).toString('utf8');
+        expect(wasmSvp).toBe(nativeSvp);
+      } finally {
+        m._free(inp.ptr);
+        m._free(opts.ptr);
+        m._free(outLen);
+      }
+    }
+
+    const rumeng = findCorpusFile(/如梦人生.*最后第零个愿望\.txt$/);
+    if (rumeng) {
+      const txt = fs.readFileSync(rumeng, 'utf8');
+      expect(Buffer.byteLength(txt, 'utf8')).toBeGreaterThan(3_000_000);
+      // Warmup 2 runs
+      wasmParseAst(m, txt);
+      wasmParseAst(m, txt);
+      const heapAfterWarmup = m.HEAPU8.byteLength;
+
+      const times: number[] = [];
+      for (let i = 0; i < 20; i++) {
+        const t0 = performance.now();
+        const a = wasmParseAst(m, txt);
+        times.push(performance.now() - t0);
+        expect(a.voices.length).toBeGreaterThan(0);
+      }
+      const heapAfter20 = m.HEAPU8.byteLength;
+      const avgMs = times.reduce((s, v) => s + v, 0) / times.length;
+      const maxMs = Math.max(...times);
+      console.log(
+        `[WASM BENCH 3.1MB 如梦人生 x20] avg=${avgMs.toFixed(2)}ms max=${maxMs.toFixed(2)}ms heap=${(heapAfter20 / (1024 * 1024)).toFixed(1)}MB`
+      );
+      expect(heapAfter20).toBe(heapAfterWarmup); // ZERO linear memory leak across 20 runs!
+      expect(heapAfter20).toBeLessThanOrEqual(64 * 1024 * 1024); // <= 64 MB ceiling!
+      expect(avgMs).toBeLessThan(120);
+    }
+  }, 30_000);
+
+  it('parses tymp://pair URIs, JSON blobs, and bare LAN/HTTPS URLs cleanly', () => {
+    expect(parsePairingString('tymp://pair?url=https://studio.example.com:8765/&token=abc123&name=Home')).toEqual({
+      url: 'https://studio.example.com:8765',
+      token: 'abc123',
+      name: 'Home',
+    });
+    expect(parsePairingString('{"url":"192.168.1.25:8765","token":"tok","name":"LAN"}')).toEqual({
+      url: 'http://192.168.1.25:8765',
+      token: 'tok',
+      name: 'LAN',
+    });
+    expect(parsePairingString('music.example.com')).toEqual({
+      url: 'https://music.example.com',
+    });
+  });
+
+  it('round-trips full 100-measure 《天堂漫游舞_人声总谱.musicxml》 (M5/M38/M63 7/8) inside WASM', async () => {
+    const vocalXml = path.resolve('d:/Datastruct/luoguc/The100daysFinale/曲/gemini辅助下编曲/天堂漫游舞_人声总谱.musicxml');
+    if (!fs.existsSync(vocalXml)) return;
+    const m = await loadWasm();
+    const xmlStr = fs.readFileSync(vocalXml, 'utf8');
+    const outLen = m._malloc(4);
+    const xinp = allocStr(m, xmlStr);
+    const empty = allocStr(m, '');
+    try {
+      const ip = m._tymp_wasm_import_musicxml(xinp.ptr, xinp.len, empty.ptr, outLen);
+      const tymp = dec.decode(takeBuf(m, ip, outLen));
+      const ast = wasmParseAst(m, tymp);
+      expect(ast.works[0].maxMeasure).toBe(100);
+      const segs78 = ast.timeSegs.filter((s) => s.beats === 7 && s.beatType === 8).map((s) => s.measureBase);
+      expect(segs78).toEqual([4, 37, 62]); // 0-based M5, M38, M63!
+
+      const tinp = allocStr(m, tymp);
+      const sopts = allocStr(m, JSON.stringify({ vocalsOnly: true, uuidSeed: 7, language: 'mandarin' }));
+      try {
+        const sp = m._tymp_wasm_export_svp(tinp.ptr, tinp.len, sopts.ptr, outLen);
+        const svp = JSON.parse(dec.decode(takeBuf(m, sp, outLen))) as {
+          version: number;
+          time: { meter: Array<{ index: number; numerator: number; denominator: number }> };
+        };
+        expect(svp.version).toBe(196);
+        expect(svp.time.meter.filter((mt) => mt.numerator === 7 && mt.denominator === 8).map((mt) => mt.index)).toEqual([
+          4, 37, 62,
+        ]);
+      } finally {
+        m._free(tinp.ptr);
+        m._free(sopts.ptr);
+      }
+
+      const jp = renderJianpuSVG(ast, { workIdx: 0, measuresPerRow: 4, showChords: true, showLyrics: true });
+      expect(jp.pages.join('')).toContain('>7/8<');
+      const smf = buildSmfFromAst(ast, 0);
+      expect(Buffer.from(smf).toString('hex')).toContain('ff580407031808');
+    } finally {
+      m._free(xinp.ptr);
+      m._free(empty.ptr);
+      m._free(outLen);
+    }
+  }, 30_000);
+
+  it('prunes local snapshots to 30 and coalesces syncOutbox preserving earliest baseSha256', async () => {
+    const store = new LocalWorkspaceStore();
+    for (let i = 0; i < 35; i++) {
+      await store.writeFile('prune_test.tymp', `score v${i}`, 'edit', true);
+    }
+    const snaps = await store.listSnapshots('prune_test.tymp');
+    expect(snaps.length).toBe(30);
+
+    await store.enqueueOutbox({ path: 'sync_test.tymp', content: 'v1', baseSha256: 'sha-base-0', reason: 'offline-1' });
+    await store.enqueueOutbox({ path: 'sync_test.tymp', content: 'v2', baseSha256: 'sha-mid-1', reason: 'offline-2' });
+    const box = await store.getOutbox();
+    const hit = box.find((b) => b.path === 'sync_test.tymp');
+    expect(hit?.content).toBe('v2');
+    expect(hit?.baseSha256).toBe('sha-base-0');
+    await store.removeOutbox('sync_test.tymp');
+  });
+});

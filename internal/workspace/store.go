@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -17,9 +18,33 @@ import (
 )
 
 var (
-	ErrPathEscape = errors.New("path escapes workspace sandbox")
-	ErrNotFound   = errors.New("file not found")
+	ErrPathEscape    = errors.New("path escapes workspace sandbox")
+	ErrNotFound      = errors.New("file not found")
+	ErrAlreadyExists = errors.New("file already exists")
+	ErrConflict      = errors.New("file modified on disk")
 )
+
+// ConflictError reports an optimistic-locking SHA-256 mismatch during AtomicWriteIfMatch.
+type ConflictError struct {
+	ExpectedSHA string
+	CurrentSHA  string
+}
+
+func (e *ConflictError) Error() string {
+	return fmt.Sprintf("文件已在磁盘上被其他操作修改（期望 %s，当前 %s）", shortSHA(e.ExpectedSHA), shortSHA(e.CurrentSHA))
+}
+
+func (e *ConflictError) Unwrap() error { return ErrConflict }
+
+func shortSHA(s string) string {
+	if len(s) > 12 {
+		return s[:12]
+	}
+	if s == "" {
+		return "<missing>"
+	}
+	return s
+}
 
 type Entry struct {
 	Name    string `json:"name"`
@@ -222,7 +247,9 @@ func (s *Store) ReadFile(rel string) (string, string, error) {
 	return string(b), hex.EncodeToString(sum[:]), nil
 }
 
-func (s *Store) AtomicWrite(rel, content string, saveSnapshot bool, reason string) (string, error) {
+// CreateExclusive creates a new file atomically (O_CREATE|O_EXCL) and returns ErrAlreadyExists
+// without overwriting or touching the existing file if the target path already exists.
+func (s *Store) CreateExclusive(rel, content string) (string, error) {
 	p, err := s.SafePath(rel)
 	if err != nil {
 		return "", err
@@ -232,16 +259,72 @@ func (s *Store) AtomicWrite(rel, content string, saveSnapshot bool, reason strin
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return "", err
 	}
-	if saveSnapshot {
-		if old, err := os.ReadFile(p); err == nil && string(old) != content {
-			_ = s.writeSnapshotLocked(rel, old, reason)
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return "", ErrAlreadyExists
 		}
-	}
-	if err := atomicWriteBytes(p, []byte(content)); err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256([]byte(content))
+	data := []byte(content)
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(p)
+		return "", err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(p)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(p)
+		return "", err
+	}
+	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// AtomicWriteIfMatch writes content under s.mu.Lock(); when expectedSHA is non-empty,
+// verifies the current on-disk SHA-256 matches inside the SAME critical section before writing,
+// returning *ConflictError (wrapping ErrConflict) on mismatch.
+func (s *Store) AtomicWriteIfMatch(rel, content, expectedSHA string, saveSnapshot bool, reason string) (string, error) {
+	p, err := s.SafePath(rel)
+	if err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return "", err
+	}
+	old, readErr := os.ReadFile(p)
+	if expectedSHA != "" {
+		if readErr != nil {
+			if errors.Is(readErr, os.ErrNotExist) {
+				return "", &ConflictError{ExpectedSHA: expectedSHA, CurrentSHA: ""}
+			}
+			return "", readErr
+		}
+		curSum := sha256.Sum256(old)
+		curSHA := hex.EncodeToString(curSum[:])
+		if !strings.EqualFold(curSHA, strings.TrimSpace(expectedSHA)) {
+			return "", &ConflictError{ExpectedSHA: expectedSHA, CurrentSHA: curSHA}
+		}
+	}
+	if saveSnapshot && readErr == nil && string(old) != content {
+		_ = s.writeSnapshotLocked(rel, old, reason)
+	}
+	data := []byte(content)
+	if err := atomicWriteBytes(p, data); err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func (s *Store) AtomicWrite(rel, content string, saveSnapshot bool, reason string) (string, error) {
+	return s.AtomicWriteIfMatch(rel, content, "", saveSnapshot, reason)
 }
 
 func atomicWriteBytes(target string, data []byte) error {
@@ -274,15 +357,105 @@ func atomicWriteBytes(target string, data []byte) error {
 	return nil
 }
 
-func (s *Store) historyDir(rel string) string {
-	safe := strings.ReplaceAll(filepath.ToSlash(rel), "/", "__")
+type historyMeta struct {
+	Path string `json:"path"`
+}
+
+func normalizeRelPath(rel string) string {
+	clean := path.Clean(strings.ReplaceAll(strings.TrimSpace(rel), "\\", "/"))
+	clean = strings.TrimPrefix(clean, "./")
+	clean = strings.TrimPrefix(clean, "/")
+	return clean
+}
+
+// historyDirV2 hashes the normalized relative path so distinct files such as
+// `a/b.tymp` and `a__b.tymp` NEVER share a snapshot directory.
+func (s *Store) historyDirV2(rel string) (string, string) {
+	norm := normalizeRelPath(rel)
+	sum := sha256.Sum256([]byte(norm))
+	key := "v2_" + hex.EncodeToString(sum[:12])
+	return filepath.Join(s.realRoot, ".tymp-history", key), norm
+}
+
+func (s *Store) historyDirLegacy(rel string) string {
+	norm := normalizeRelPath(rel)
+	safe := strings.ReplaceAll(norm, "/", "__")
 	return filepath.Join(s.realRoot, ".tymp-history", safe)
 }
 
+func (s *Store) legacyHistoryAmbiguous(normRel string) bool {
+	targetKey := strings.ReplaceAll(normRel, "/", "__")
+	matches := 0
+	_ = filepath.WalkDir(s.realRoot, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil || p == s.realRoot {
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() && (name == ".git" || name == ".tymp-history" || name == "node_modules" || strings.HasPrefix(name, ".")) {
+			return filepath.SkipDir
+		}
+		if d.IsDir() {
+			return nil
+		}
+		r, err := filepath.Rel(s.realRoot, p)
+		if err != nil {
+			return nil
+		}
+		nr := normalizeRelPath(r)
+		if strings.ReplaceAll(nr, "/", "__") == targetKey {
+			matches++
+			if matches > 1 || nr != normRel {
+				return fs.SkipAll
+			}
+		}
+		return nil
+	})
+	return matches > 1
+}
+
+func verifyHistoryMeta(dir, normRel string) bool {
+	b, err := os.ReadFile(filepath.Join(dir, "meta.json"))
+	if err != nil {
+		return false
+	}
+	var hm historyMeta
+	if json.Unmarshal(b, &hm) != nil {
+		return false
+	}
+	return normalizeRelPath(hm.Path) == normRel
+}
+
+// resolveHistoryDirForRead returns the verified snapshot directory for `rel`.
+// Falls back to unambiguous legacy directories when no v2 directory exists yet.
+func (s *Store) resolveHistoryDirForRead(rel string) (string, bool) {
+	v2, norm := s.historyDirV2(rel)
+	if st, err := os.Stat(v2); err == nil && st.IsDir() {
+		if !verifyHistoryMeta(v2, norm) {
+			return "", false
+		}
+		return v2, true
+	}
+	leg := s.historyDirLegacy(norm)
+	if st, err := os.Stat(leg); err == nil && st.IsDir() {
+		if s.legacyHistoryAmbiguous(norm) {
+			return "", false
+		}
+		return leg, true
+	}
+	return "", false
+}
+
 func (s *Store) writeSnapshotLocked(rel string, data []byte, reason string) error {
-	dir := s.historyDir(rel)
+	dir, norm := s.historyDirV2(rel)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
+	}
+	metaFile := filepath.Join(dir, "meta.json")
+	if _, err := os.Stat(metaFile); errors.Is(err, os.ErrNotExist) {
+		mb, _ := json.Marshal(historyMeta{Path: norm})
+		_ = os.WriteFile(metaFile, mb, 0o644)
+	} else if !verifyHistoryMeta(dir, norm) {
+		return fmt.Errorf("snapshot directory ownership mismatch for %s", norm)
 	}
 	if reason == "" {
 		reason = "save"
@@ -297,12 +470,20 @@ func (s *Store) writeSnapshotLocked(rel string, data []byte, reason string) erro
 	if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil {
 		return err
 	}
-	// Rotate: keep latest 30 snapshots
+	// Rotate: keep latest 30 .snap files (never deleting meta.json!)
 	entries, err := os.ReadDir(dir)
-	if err == nil && len(entries) > 30 {
-		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-		for _, e := range entries[:len(entries)-30] {
-			_ = os.Remove(filepath.Join(dir, e.Name()))
+	if err == nil {
+		var snaps []fs.DirEntry
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".snap") {
+				snaps = append(snaps, e)
+			}
+		}
+		if len(snaps) > 30 {
+			sort.Slice(snaps, func(i, j int) bool { return snaps[i].Name() < snaps[j].Name() })
+			for _, e := range snaps[:len(snaps)-30] {
+				_ = os.Remove(filepath.Join(dir, e.Name()))
+			}
 		}
 	}
 	return nil
@@ -312,7 +493,10 @@ func (s *Store) ListSnapshots(rel string) ([]SnapshotInfo, error) {
 	if _, err := s.SafePath(rel); err != nil {
 		return nil, err
 	}
-	dir := s.historyDir(rel)
+	dir, ok := s.resolveHistoryDirForRead(rel)
+	if !ok {
+		return nil, nil
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -347,12 +531,22 @@ func (s *Store) ListSnapshots(rel string) ([]SnapshotInfo, error) {
 }
 
 func (s *Store) RestoreSnapshot(rel, snapID string) (string, error) {
-	if strings.ContainsAny(snapID, `/\`) || strings.Contains(snapID, "..") {
+	if _, err := s.SafePath(rel); err != nil {
+		return "", err
+	}
+	if strings.ContainsAny(snapID, `/\`) || strings.Contains(snapID, "..") || !strings.HasSuffix(snapID, ".snap") {
 		return "", ErrPathEscape
 	}
-	snapPath := filepath.Join(s.historyDir(rel), snapID)
+	dir, ok := s.resolveHistoryDirForRead(rel)
+	if !ok {
+		return "", ErrNotFound
+	}
+	snapPath := filepath.Join(dir, snapID)
 	data, err := os.ReadFile(snapPath)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", ErrNotFound
+		}
 		return "", err
 	}
 	if _, err := s.AtomicWrite(rel, string(data), true, "pre-restore"); err != nil {

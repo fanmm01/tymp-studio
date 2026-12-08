@@ -1,0 +1,454 @@
+/**
+ * Platform bridge for Capacitor 7 (Android / iOS) with graceful Web PWA & Desktop fallbacks.
+ * Uses Capacitor's global native plugin registry (`window.Capacitor?.Plugins`) so Vite bundles
+ * cleanly across Desktop Wails, Self-Hosted Web, PWA, Android APK, and iOS IPA with zero bundler bloat.
+ */
+
+interface CapWindow extends Window {
+  Capacitor?: {
+    isNativePlatform?: () => boolean;
+    getPlatform?: () => 'android' | 'ios' | 'web';
+    Plugins?: {
+      Filesystem?: {
+        writeFile: (opts: { path: string; data: string; directory: string; encoding?: string; recursive?: boolean }) => Promise<{ uri: string }>;
+        readFile: (opts: { path: string; directory?: string; encoding?: string }) => Promise<{ data: string }>;
+        deleteFile: (opts: { path: string; directory: string }) => Promise<void>;
+        readdir: (opts: { path: string; directory: string }) => Promise<{ files: Array<{ name: string; type: string; size?: number; mtime?: number }> }>;
+        mkdir: (opts: { path: string; directory: string; recursive?: boolean }) => Promise<void>;
+        stat: (opts: { path: string; directory: string }) => Promise<{ type: string; size: number; mtime: number; uri: string }>;
+        getUri: (opts: { path: string; directory: string }) => Promise<{ uri: string }>;
+      };
+      Share?: {
+        share: (opts: { title?: string; text?: string; url?: string; files?: string[]; dialogTitle?: string }) => Promise<void>;
+      };
+      Haptics?: {
+        impact: (opts: { style: 'LIGHT' | 'MEDIUM' | 'HEAVY' }) => Promise<void>;
+        selectionChanged?: () => Promise<void>;
+      };
+      KeepAwake?: {
+        keepAwake: () => Promise<void>;
+        allowSleep: () => Promise<void>;
+      };
+      Network?: {
+        getStatus: () => Promise<{ connected: boolean; connectionType: string }>;
+        addListener: (ev: 'networkStatusChange', cb: (s: { connected: boolean; connectionType: string }) => void) => Promise<{ remove: () => Promise<void> }>;
+      };
+      Preferences?: {
+        get: (opts: { key: string }) => Promise<{ value: string | null }>;
+        set: (opts: { key: string; value: string }) => Promise<void>;
+        remove: (opts: { key: string }) => Promise<void>;
+      };
+      StatusBar?: {
+        setStyle: (opts: { style: 'DARK' | 'LIGHT' }) => Promise<void>;
+        setBackgroundColor?: (opts: { color: string }) => Promise<void>;
+      };
+      App?: {
+        addListener: (ev: 'appUrlOpen', cb: (data: { url: string }) => void) => Promise<{ remove: () => Promise<void> }>;
+        getLaunchUrl?: () => Promise<{ url?: string } | null>;
+      };
+      TympSecureStorage?: {
+        get: (opts: { key: string }) => Promise<{ value: string | null }>;
+        set: (opts: { key: string; value: string }) => Promise<void>;
+        remove: (opts: { key: string }) => Promise<void>;
+      };
+      TympFileBridge?: {
+        readContentUri: (opts: { uri: string }) => Promise<{ name: string; base64: string; size: number }>;
+        saveWithSaf?: (opts: { filename: string; mime: string; base64: string }) => Promise<{ saved: boolean; name?: string }>;
+      };
+    };
+  };
+}
+
+function getCap(): CapWindow['Capacitor'] | undefined {
+  if (typeof window === 'undefined') return undefined;
+  return (window as CapWindow).Capacitor;
+}
+
+export function isCapacitorNative(): boolean {
+  try {
+    const cap = getCap();
+    if (!cap) return false;
+    if (typeof cap.isNativePlatform === 'function') return Boolean(cap.isNativePlatform());
+    const p = cap.getPlatform?.();
+    return p === 'android' || p === 'ios';
+  } catch {
+    return false;
+  }
+}
+
+export function getPlatformKind(): 'android' | 'ios' | 'web' {
+  try {
+    return getCap()?.getPlatform?.() ?? 'web';
+  } catch {
+    return 'web';
+  }
+}
+
+export function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const sub = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode(...sub);
+  }
+  return btoa(binary);
+}
+
+export function base64ToBytes(b64: string): Uint8Array {
+  const clean = b64.includes(',') ? b64.slice(b64.indexOf(',') + 1) : b64;
+  const bin = atob(clean);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+export function hapticTap(style: 'light' | 'medium' = 'light'): void {
+  const haptics = getCap()?.Plugins?.Haptics;
+  if (haptics?.impact) {
+    try {
+      void Promise.resolve(haptics.impact({ style: style === 'medium' ? 'MEDIUM' : 'LIGHT' })).catch(() => {});
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+    const ua = (navigator as Navigator & { userActivation?: { hasBeenActive?: boolean } }).userActivation;
+    if (ua && !ua.hasBeenActive) return;
+    try {
+      navigator.vibrate(style === 'medium' ? 18 : 10);
+    } catch {
+      // ignore blocked vibration
+    }
+  }
+}
+
+let wakeLockSentinel: { release: () => Promise<void> } | null = null;
+
+export async function keepAwake(active: boolean): Promise<void> {
+  const plugin = getCap()?.Plugins?.KeepAwake;
+  if (plugin) {
+    try {
+      if (active) await plugin.keepAwake();
+      else await plugin.allowSleep();
+      return;
+    } catch {
+      // fall through
+    }
+  }
+  const nav = typeof navigator !== 'undefined' ? (navigator as unknown as { wakeLock?: { request: (t: 'screen') => Promise<{ release: () => Promise<void> }> } }) : undefined;
+  if (!nav?.wakeLock) return;
+  try {
+    if (active) {
+      if (!wakeLockSentinel) {
+        wakeLockSentinel = await nav.wakeLock.request('screen');
+      }
+    } else if (wakeLockSentinel) {
+      await wakeLockSentinel.release();
+      wakeLockSentinel = null;
+    }
+  } catch {
+    // ignore wakeLock permission failure
+  }
+}
+
+export async function syncNativeStatusBar(theme: 'dark' | 'light'): Promise<void> {
+  const meta = typeof document !== 'undefined' ? document.querySelector('meta[name="theme-color"]') : null;
+  const color = theme === 'dark' ? '#0d0f13' : '#ebe6dc';
+  if (meta) meta.setAttribute('content', color);
+  const sb = getCap()?.Plugins?.StatusBar;
+  if (!sb) return;
+  try {
+    await sb.setStyle({ style: theme === 'dark' ? 'DARK' : 'LIGHT' });
+    await sb.setBackgroundColor?.({ color });
+  } catch {
+    // ignore
+  }
+}
+
+export async function lockLandscape(lock: boolean): Promise<boolean> {
+  if (typeof screen === 'undefined') return false;
+  const ori = screen.orientation as ScreenOrientation & { lock?: (o: string) => Promise<void>; unlock?: () => void };
+  if (!ori) return false;
+  try {
+    if (lock && typeof ori.lock === 'function') {
+      await ori.lock('landscape');
+      return true;
+    }
+    if (!lock && typeof ori.unlock === 'function') {
+      ori.unlock();
+      return true;
+    }
+  } catch {
+    // Some browsers require fullscreen before locking
+  }
+  return false;
+}
+
+/**
+ * Exports a binary file safely across Android/iOS Capacitor WebView (SAF / Cache + Share Sheet)
+ * and standard desktop/mobile browsers (Web Share API fallback or `<a download>`).
+ */
+export async function exportNativeFile(filename: string, bytes: Uint8Array, mime = 'application/octet-stream'): Promise<string> {
+  if (!bytes || bytes.byteLength === 0) {
+    throw new Error(`导出文件 "${filename}" 为空（0 字节）`);
+  }
+  const safeName = filename.replace(/[\\/:*?"<>|]+/g, '_') || 'export.bin';
+  const plugins = getCap()?.Plugins;
+
+  if (isCapacitorNative() && plugins?.Filesystem) {
+    const b64 = bytesToBase64(bytes);
+    // Prefer native Android SAF save dialog when available
+    if (plugins.TympFileBridge?.saveWithSaf) {
+      try {
+        const res = await plugins.TympFileBridge.saveWithSaf({ filename: safeName, mime, base64: b64 });
+        if (res?.saved) return res.name || safeName;
+      } catch {
+        // fallback to cache + share sheet
+      }
+    }
+    const exportPath = `exports/${safeName}`;
+    await plugins.Filesystem.writeFile({
+      path: exportPath,
+      data: b64,
+      directory: 'CACHE',
+      recursive: true,
+    });
+    const { uri } = await plugins.Filesystem.getUri({ path: exportPath, directory: 'CACHE' });
+    // Also mirror a copy into Documents/TympStudio/exports for offline user access
+    try {
+      await plugins.Filesystem.writeFile({
+        path: `TympStudio/exports/${safeName}`,
+        data: b64,
+        directory: 'DOCUMENTS',
+        recursive: true,
+      });
+    } catch {
+      // non-fatal on scoped storage
+    }
+    if (plugins.Share) {
+      await plugins.Share.share({
+        title: safeName,
+        url: uri,
+        files: [uri],
+        dialogTitle: `导出 / 分享 ${safeName}`,
+      });
+    }
+    return safeName;
+  }
+
+  // Standard Web / PWA download
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const blob = new Blob([copy], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = safeName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+  return safeName;
+}
+
+export async function getNetworkStatus(): Promise<{ connected: boolean; connectionType: string }> {
+  const net = getCap()?.Plugins?.Network;
+  if (net?.getStatus) {
+    try {
+      return await net.getStatus();
+    } catch {
+      // fallback
+    }
+  }
+  const connected = typeof navigator !== 'undefined' ? navigator.onLine !== false : true;
+  const conn = typeof navigator !== 'undefined'
+    ? (navigator as unknown as { connection?: { type?: string; effectiveType?: string } }).connection
+    : undefined;
+  return {
+    connected,
+    connectionType: conn?.type || conn?.effectiveType || (connected ? 'unknown' : 'none'),
+  };
+}
+
+export function subscribeNetworkStatus(cb: (s: { connected: boolean; connectionType: string }) => void): () => void {
+  let removed = false;
+  let removeCap: (() => Promise<void>) | null = null;
+  const net = getCap()?.Plugins?.Network;
+  if (net?.addListener) {
+    try {
+      void Promise.resolve(
+        net.addListener('networkStatusChange', (s) => {
+          if (!removed) cb(s);
+        })
+      )
+        .then((h) => {
+          if (!h || typeof h.remove !== 'function') return;
+          if (removed) void Promise.resolve(h.remove()).catch(() => {});
+          else removeCap = () => Promise.resolve(h.remove());
+        })
+        .catch(() => {});
+    } catch {
+      // ignore listener bridge error
+    }
+  }
+  const onWin = () => {
+    void getNetworkStatus().then((s) => {
+      if (!removed) cb(s);
+    });
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', onWin);
+    window.addEventListener('offline', onWin);
+  }
+  return () => {
+    removed = true;
+    if (removeCap) void removeCap().catch(() => {});
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', onWin);
+      window.removeEventListener('offline', onWin);
+    }
+  };
+}
+
+/**
+ * Stores sensitive server tokens in EncryptedSharedPreferences/Keychain on native builds
+ * (`TympSecureStorage` / Capacitor Preferences fallback) and session memory on Web PWA.
+ */
+const memSecretStore = new Map<string, string>();
+
+export async function secureSet(key: string, value: string): Promise<void> {
+  memSecretStore.set(key, value);
+  const plugins = getCap()?.Plugins;
+  if (isCapacitorNative() && plugins?.TympSecureStorage) {
+    await plugins.TympSecureStorage.set({ key, value });
+    return;
+  }
+  if (isCapacitorNative() && plugins?.Preferences) {
+    await plugins.Preferences.set({ key: `tymp_sec_${key}`, value });
+    return;
+  }
+  try {
+    sessionStorage.setItem(`tymp_sec_${key}`, value);
+  } catch {
+    // memory only
+  }
+}
+
+export async function secureGet(key: string): Promise<string | null> {
+  const plugins = getCap()?.Plugins;
+  if (isCapacitorNative() && plugins?.TympSecureStorage) {
+    const r = await plugins.TympSecureStorage.get({ key });
+    if (r?.value !== null && r?.value !== undefined) {
+      memSecretStore.set(key, r.value);
+      return r.value;
+    }
+  }
+  if (isCapacitorNative() && plugins?.Preferences) {
+    const r = await plugins.Preferences.get({ key: `tymp_sec_${key}` });
+    if (r?.value !== null && r?.value !== undefined) {
+      memSecretStore.set(key, r.value);
+      return r.value;
+    }
+  }
+  if (memSecretStore.has(key)) return memSecretStore.get(key) ?? null;
+  try {
+    return sessionStorage.getItem(`tymp_sec_${key}`);
+  } catch {
+    return null;
+  }
+}
+
+export async function secureRemove(key: string): Promise<void> {
+  memSecretStore.delete(key);
+  const plugins = getCap()?.Plugins;
+  if (isCapacitorNative() && plugins?.TympSecureStorage) {
+    await plugins.TympSecureStorage.remove({ key });
+  }
+  if (isCapacitorNative() && plugins?.Preferences) {
+    await plugins.Preferences.remove({ key: `tymp_sec_${key}` });
+  }
+  try {
+    sessionStorage.removeItem(`tymp_sec_${key}`);
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Registers `.tymp` / MusicXML "Open With" file-open handler for Capacitor App intents
+ * and PWA Launch Queue API (`window.launchQueue`).
+ */
+export function registerOpenWithHandler(onFile: (name: string, bytes: Uint8Array) => void): () => void {
+  let disposed = false;
+  let removeCap: (() => Promise<void>) | null = null;
+
+  const handleUrl = async (url: string) => {
+    if (!url || disposed) return;
+    const plugins = getCap()?.Plugins;
+    try {
+      if (url.startsWith('content://') && plugins?.TympFileBridge?.readContentUri) {
+        const res = await plugins.TympFileBridge.readContentUri({ uri: url });
+        const bytes = base64ToBytes(res.base64);
+        if (bytes.byteLength > 0) onFile(res.name || 'opened.tymp', bytes);
+        return;
+      }
+      if (plugins?.Filesystem?.readFile) {
+        const res = await plugins.Filesystem.readFile({ path: url });
+        const bytes = base64ToBytes(res.data);
+        const name = decodeURIComponent(url.split('/').pop() || 'opened.tymp');
+        if (bytes.byteLength > 0) onFile(name, bytes);
+      }
+    } catch {
+      // ignore unreadable intent
+    }
+  };
+
+  const appPlugin = getCap()?.Plugins?.App;
+  if (isCapacitorNative() && appPlugin) {
+    try {
+      if (typeof appPlugin.getLaunchUrl === 'function') {
+        void Promise.resolve(appPlugin.getLaunchUrl())
+          .then((r) => {
+            if (r?.url) void handleUrl(r.url);
+          })
+          .catch(() => {});
+      }
+      if (typeof appPlugin.addListener === 'function') {
+        void Promise.resolve(
+          appPlugin.addListener('appUrlOpen', (data) => {
+            if (data?.url) void handleUrl(data.url);
+          })
+        )
+          .then((h) => {
+            if (!h || typeof h.remove !== 'function') return;
+            if (disposed) void Promise.resolve(h.remove()).catch(() => {});
+            else removeCap = () => Promise.resolve(h.remove());
+          })
+          .catch(() => {});
+      }
+    } catch {
+      // ignore Capacitor App listener error
+    }
+  }
+
+  // PWA File Handling API (launchQueue)
+  const lq = typeof window !== 'undefined'
+    ? (window as unknown as { launchQueue?: { setConsumer: (fn: (p: { files?: Array<{ getFile: () => Promise<File> }> }) => void) => void } }).launchQueue
+    : undefined;
+  if (lq?.setConsumer) {
+    lq.setConsumer((params) => {
+      const f = params.files?.[0];
+      if (!f || disposed) return;
+      void f.getFile().then(async (file) => {
+        const buf = new Uint8Array(await file.arrayBuffer());
+        if (buf.byteLength > 0 && !disposed) onFile(file.name, buf);
+      }).catch(() => {});
+    });
+  }
+
+  return () => {
+    disposed = true;
+    if (removeCap) void removeCap().catch(() => {});
+  };
+}

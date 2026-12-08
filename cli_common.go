@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -43,7 +44,7 @@ type cliFlags struct {
 func parseFlags() cliFlags {
 	var f cliFlags
 	flag.StringVar(&f.serveAddr, "serve", "", "Start Web workstation HTTP/WS server (e.g. 127.0.0.1:8080 or :8080)")
-	flag.StringVar(&f.workspaceDir, "workspace", "./sample_workspace", "Workspace root directory for .tymp storage")
+	flag.StringVar(&f.workspaceDir, "workspace", "", "Workspace root directory for .tymp storage (auto-detects sample_workspace if empty)")
 	flag.StringVar(&f.coreDir, "core", "", "Directory containing compiled C core binaries")
 	flag.StringVar(&f.ms4Path, "musescore", "", "Path to MuseScore4 executable (auto-detected if empty)")
 	flag.StringVar(&f.sfPath, "soundfont", "", "Path to SoundFont .sf2/.sf3 file (auto-detects MS Basic.sf3)")
@@ -63,7 +64,41 @@ func parseFlags() cliFlags {
 	flag.StringVar(&f.stagingURL, "staging-url", "", "Internal staging URL for --mcp proposals")
 	flag.BoolVar(&f.sv2AutoPush, "sv2-auto-push", false, "Allow autonomous SV2 bridge push inside --mcp")
 	flag.Parse()
+	if strings.TrimSpace(f.workspaceDir) == "" {
+		f.workspaceDir = resolveDefaultWorkspace()
+	}
 	return f
+}
+
+// resolveDefaultWorkspace locates an existing sample_workspace relative to cwd or executable
+// so double-clicking dist/tymp-studio.exe or build/bin/tymp-studio.exe opens real sample scores
+// instead of silently creating an empty folder inside dist/.
+func resolveDefaultWorkspace() string {
+	var candidates []string
+	if wd, err := os.Getwd(); err == nil {
+		candidates = append(candidates,
+			filepath.Join(wd, "sample_workspace"),
+			filepath.Join(wd, "..", "sample_workspace"),
+			filepath.Join(wd, "..", "..", "sample_workspace"),
+		)
+	}
+	if exe, err := os.Executable(); err == nil {
+		ed := filepath.Dir(exe)
+		candidates = append(candidates,
+			filepath.Join(ed, "sample_workspace"),
+			filepath.Join(ed, "..", "sample_workspace"),
+			filepath.Join(ed, "..", "..", "sample_workspace"),
+		)
+	}
+	for _, c := range candidates {
+		if st, err := os.Stat(c); err == nil && st.IsDir() {
+			if abs, err := filepath.Abs(c); err == nil {
+				return abs
+			}
+			return c
+		}
+	}
+	return "./sample_workspace"
 }
 
 func runSharedCLI(f cliFlags) (handled bool, code int) {

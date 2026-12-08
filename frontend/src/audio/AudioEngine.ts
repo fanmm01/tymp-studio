@@ -1,6 +1,100 @@
 import type { AstNote, AstResponse, AstVoice, MixerChannel } from '../api/types';
+import { getBeatMetrics } from '../editor/beatNavigation';
 
 export type SynthBackend = 'webaudio' | 'loading-sf3' | 'spessasynth';
+export type SoundFontTier = 'synth' | 'lite' | 'full';
+
+const SF_IDB_NAME = 'tymp-studio-sf-db';
+const SF_IDB_STORE = 'soundfonts';
+
+async function readPersistentSf(key: string): Promise<ArrayBuffer | null> {
+  // 1. Prefer OPFS (Origin Private File System) for large binary durability on mobile Safari/Chrome
+  try {
+    const stor = (navigator as unknown as { storage?: { getDirectory?: () => Promise<FileSystemDirectoryHandle> } }).storage;
+    if (stor?.getDirectory) {
+      const root = await stor.getDirectory();
+      const safe = key.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
+      const fh = await root.getFileHandle(`sf_${safe}`);
+      const file = await fh.getFile();
+      if (file.size > 0) return await file.arrayBuffer();
+    }
+  } catch { /* fall through to IndexedDB */ }
+
+  // 2. IndexedDB fallback
+  if (typeof indexedDB !== 'undefined') {
+    try {
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const req = indexedDB.open(SF_IDB_NAME, 1);
+        req.onupgradeneeded = () => {
+          if (!req.result.objectStoreNames.contains(SF_IDB_STORE)) {
+            req.result.createObjectStore(SF_IDB_STORE);
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      const val = await new Promise<ArrayBuffer | null>((resolve) => {
+        const tx = db.transaction(SF_IDB_STORE, 'readonly');
+        const req = tx.objectStore(SF_IDB_STORE).get(key);
+        req.onsuccess = () => {
+          const r = req.result;
+          if (r instanceof ArrayBuffer) resolve(r);
+          else if (r instanceof Uint8Array) resolve(r.buffer.slice(r.byteOffset, r.byteOffset + r.byteLength) as ArrayBuffer);
+          else resolve(null);
+        };
+        req.onerror = () => resolve(null);
+      });
+      db.close();
+      if (val && val.byteLength > 0) return val;
+    } catch { /* ignore */ }
+  }
+  return null;
+}
+
+async function writePersistentSf(key: string, data: Uint8Array): Promise<void> {
+  try {
+    const stor = (navigator as unknown as { storage?: { getDirectory?: () => Promise<FileSystemDirectoryHandle> } }).storage;
+    if (stor?.getDirectory) {
+      const root = await stor.getDirectory();
+      const safe = key.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
+      const fh = await root.getFileHandle(`sf_${safe}`, { create: true });
+      const writable = await (fh as unknown as { createWritable?: () => Promise<{ write: (b: Uint8Array) => Promise<void>; close: () => Promise<void> }> }).createWritable?.();
+      if (writable) {
+        await writable.write(data);
+        await writable.close();
+        return;
+      }
+    }
+  } catch { /* fallback to IDB */ }
+
+  if (typeof indexedDB !== 'undefined') {
+    try {
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const req = indexedDB.open(SF_IDB_NAME, 1);
+        req.onupgradeneeded = () => {
+          if (!req.result.objectStoreNames.contains(SF_IDB_STORE)) {
+            req.result.createObjectStore(SF_IDB_STORE);
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      await new Promise<void>((resolve) => {
+        const tx = db.transaction(SF_IDB_STORE, 'readwrite');
+        tx.objectStore(SF_IDB_STORE).put(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength), key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      });
+      db.close();
+    } catch { /* ignore */ }
+  }
+}
+
+export function isCellularConnection(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const conn = (navigator as unknown as { connection?: { type?: string; saveData?: boolean } }).connection;
+  return Boolean(conn?.type === 'cellular' || conn?.saveData);
+}
 
 interface ScheduledNote {
   startSec: number;
@@ -35,30 +129,118 @@ function midiToFreq(midi: number): number {
   return 440 * Math.pow(2, (midi - 69) / 12);
 }
 
-/** Builds a piecewise column -> seconds map respecting timeSegs & tempo directions. */
-export function buildTimeline(ast: AstResponse): {
+const COLS_PER_QUARTER = 4; // 1 grid column is always a 1/16 note
+const TICK60_PER_COL = 15;  // 60 tick60 per quarter note = 15 tick60 per 1/16 column
+
+export interface NoteTickSpan {
+  note: AstNote;
+  startTick60: number;
+  endTick60: number;
+}
+
+/**
+ * Computes exact fractional tick60 `[startTick60, endTick60)` spans for a single voice,
+ * matching `core/tymp2svp.c` Stage 2 (cumulative numerator differencing per `grpId` tuplet group,
+ * chord notes sharing the preceding anchor onset/duration, and exact `durNum / durDen` fractions).
+ */
+export function computeVoiceNoteSpans(notes: readonly AstNote[]): NoteTickSpan[] {
+  const ordered = notes.map((note, idx) => ({ note, idx }));
+  ordered.sort((a, b) => {
+    if (a.note.col !== b.note.col) return a.note.col - b.note.col;
+    if (a.note.grpId !== b.note.grpId && a.note.grpId > 0 && b.note.grpId > 0) {
+      return a.note.grpId - b.note.grpId;
+    }
+    if (a.note.grpId === b.note.grpId && a.note.grpId > 0 && a.note.grpOrd !== b.note.grpOrd) {
+      return a.note.grpOrd - b.note.grpOrd;
+    }
+    return a.idx - b.idx;
+  });
+
+  const out: NoteTickSpan[] = [];
+  let curGid = 0;
+  let grpBase = 0;
+  let grpAccNum = 0;
+  let grpDen = 1;
+  let grpPrevEnd = 0;
+  let anchorStart = 0;
+  let anchorEnd = TICK60_PER_COL;
+  let hasAnchor = false;
+
+  for (const { note: n } of ordered) {
+    let startTick60: number;
+    let endTick60: number;
+    if (n.isChord && hasAnchor) {
+      startTick60 = anchorStart;
+      endTick60 = anchorEnd;
+    } else {
+      const hasFrac = n.durNum > 0 && n.durDen > 0;
+      const dnum = hasFrac ? n.durNum : Math.max(1, n.dur) * TICK60_PER_COL;
+      const dden = hasFrac ? n.durDen : 1;
+      if (n.grpId > 0) {
+        if (n.grpId !== curGid) {
+          curGid = n.grpId;
+          grpBase = n.col * TICK60_PER_COL;
+          grpAccNum = 0;
+          grpDen = dden;
+          grpPrevEnd = grpBase;
+        }
+        if (dden === grpDen) {
+          grpAccNum += dnum;
+          const newEnd = grpBase + grpAccNum / grpDen;
+          startTick60 = grpPrevEnd;
+          endTick60 = newEnd;
+          grpPrevEnd = newEnd;
+        } else {
+          startTick60 = grpPrevEnd;
+          endTick60 = startTick60 + dnum / dden;
+          grpPrevEnd = endTick60;
+        }
+      } else {
+        curGid = 0;
+        startTick60 = n.col * TICK60_PER_COL;
+        endTick60 = startTick60 + dnum / dden;
+      }
+      if (endTick60 <= startTick60) endTick60 = startTick60 + 1;
+      anchorStart = startTick60;
+      anchorEnd = endTick60;
+      hasAnchor = true;
+    }
+    out.push({ note: n, startTick60, endTick60 });
+  }
+  return out;
+}
+
+/**
+ * Builds a piecewise column -> seconds map respecting timeSegs & tempo directions for a single work.
+ * Consistent with `tymp2musicXML.c` (`<beat-unit>quarter</beat-unit>`), `tymp2svp.c`, and SMF:
+ * BPM is quarter-notes per minute and 1 grid column is always 1/16 note (`COLS_PER_QUARTER = 4`),
+ * so switching e.g. `4/4 -> 7/8` preserves steady eighth-note/quarter-note pulse without halving speed!
+ */
+export function buildTimeline(ast: AstResponse, workIdx = 0): {
   points: TempoPoint[];
   colToSec: (col: number) => number;
   secToCol: (sec: number) => number;
   totalCols: number;
   totalSec: number;
 } {
-  const segs = [...(ast.timeSegs ?? [])].sort((a, b) => a.startCol - b.startCol);
+  const workSegs = (ast.timeSegs ?? []).filter((s) => s.work === workIdx);
+  const segs = [...(workSegs.length ? workSegs : (ast.timeSegs ?? []))].sort((a, b) => a.startCol - b.startCol);
   const dirs = [...(ast.directions ?? [])]
-    .filter((d) => d.kind === 'tempo' && d.tempo > 0)
+    .filter((d) => d.kind === 'tempo' && d.tempo > 0 && d.work === workIdx)
     .sort((a, b) => a.col - b.col);
 
-  const defaultAccu = segs[0]?.accu > 0 ? segs[0].accu : 4;
   const defaultBpm = segs[0]?.tempo > 0 ? segs[0].tempo : 120;
 
-  const changeMap = new Map<number, { bpm?: number; accu?: number }>();
-  changeMap.set(0, { bpm: defaultBpm, accu: defaultAccu });
+  const changeMap = new Map<number, { bpm?: number }>();
+  changeMap.set(0, { bpm: defaultBpm });
   for (const s of segs) {
-    const cur = changeMap.get(s.startCol) ?? {};
-    if (s.tempo > 0) cur.bpm = s.tempo;
-    if (s.accu > 0) cur.accu = s.accu;
-    changeMap.set(s.startCol, cur);
+    if (s.tempo > 0) {
+      const cur = changeMap.get(s.startCol) ?? {};
+      cur.bpm = s.tempo;
+      changeMap.set(s.startCol, cur);
+    }
   }
+  // Explicit |vbN directions override base segment tempo on the same column
   for (const d of dirs) {
     const cur = changeMap.get(d.col) ?? {};
     cur.bpm = d.tempo;
@@ -68,29 +250,28 @@ export function buildTimeline(ast: AstResponse): {
   const cols = [...changeMap.keys()].sort((a, b) => a - b);
   const points: TempoPoint[] = [];
   let curSec = 0;
-  let curBpm = defaultBpm;
-  let curAccu = defaultAccu;
+  let curBpm = Math.max(20, Math.min(400, defaultBpm));
   let prevCol = 0;
 
   for (const c of cols) {
     if (c > prevCol) {
-      const secPerCol = 60 / (curBpm * curAccu);
+      const secPerCol = 60 / (curBpm * COLS_PER_QUARTER);
       curSec += (c - prevCol) * secPerCol;
     }
     const ch = changeMap.get(c)!;
     if (ch.bpm && ch.bpm > 0) curBpm = Math.max(20, Math.min(400, ch.bpm));
-    if (ch.accu && ch.accu > 0) curAccu = ch.accu;
-    points.push({ col: c, sec: curSec, bpm: curBpm, accu: curAccu });
+    points.push({ col: c, sec: curSec, bpm: curBpm, accu: COLS_PER_QUARTER });
     prevCol = c;
   }
 
   let maxCol = 0;
   for (const w of ast.works ?? []) {
-    if (w.maxCol > maxCol) maxCol = w.maxCol;
+    if (w.index === workIdx && w.maxCol > maxCol) maxCol = w.maxCol;
   }
   for (const v of ast.voices ?? []) {
-    for (const n of v.notes ?? []) {
-      const endC = n.col + Math.max(1, n.dur / 15);
+    if (v.workIdx !== workIdx || v.isEmpty) continue;
+    for (const sp of computeVoiceNoteSpans(v.notes ?? [])) {
+      const endC = sp.endTick60 / TICK60_PER_COL;
       if (endC > maxCol) maxCol = Math.ceil(endC);
     }
   }
@@ -103,7 +284,7 @@ export function buildTimeline(ast: AstResponse): {
       if (points[i].col <= col) pt = points[i];
       else break;
     }
-    return pt.sec + (col - pt.col) * (60 / (pt.bpm * pt.accu));
+    return pt.sec + (col - pt.col) * (60 / (pt.bpm * COLS_PER_QUARTER));
   };
 
   const secToCol = (sec: number): number => {
@@ -113,7 +294,7 @@ export function buildTimeline(ast: AstResponse): {
       if (points[i].sec <= sec) pt = points[i];
       else break;
     }
-    return pt.col + (sec - pt.sec) * ((pt.bpm * pt.accu) / 60);
+    return pt.col + (sec - pt.sec) * ((pt.bpm * COLS_PER_QUARTER) / 60);
   };
 
   return {
@@ -137,54 +318,64 @@ function getDynamicVel(ast: AstResponse, voice: AstVoice, col: number): number {
   return Math.max(20, Math.min(122, base));
 }
 
-function extractNotes(ast: AstResponse, colToSec: (col: number) => number): ScheduledNote[] {
+export function extractNotes(ast: AstResponse, colToSec: (col: number) => number, workIdx = 0): ScheduledNote[] {
   const out: ScheduledNote[] = [];
-  const defaultAccu = ast.timeSegs?.[0]?.accu > 0 ? ast.timeSegs[0].accu : 4;
 
   for (const v of ast.voices ?? []) {
+    if (v.isEmpty || v.workIdx !== workIdx) continue;
     const isPerc = v.kind === 1 || v.kind === 2 || v.unpitched > 0 || v.clef === 'percussion';
     const prog = Math.max(0, Math.min(127, (v.program > 0 ? v.program - 1 : 0)));
-    const sorted = [...(v.notes ?? [])].sort((a, b) => a.col - b.col);
+    const spans = computeVoiceNoteSpans(v.notes ?? []);
 
-    // Track tie continuation starts so tied notes ring continuously
-    const skipTieStop = new Set<AstNote>();
-    const durBonus = new Map<AstNote, number>();
+    // Merge contiguous tied continuations (`tieStart` -> `tieStop`) using exact fractional tick60 ends
+    interface MergedSpan {
+      col: number;
+      startTick60: number;
+      endTick60: number;
+      midi: number;
+      tieStart: boolean;
+    }
+    const merged: MergedSpan[] = [];
+    for (const sp of spans) {
+      const n = sp.note;
+      if (n.isRest) continue;
+      const midi = isPerc ? (n.midi >= 27 && n.midi <= 87 ? n.midi : 38) : n.midi;
+      if (!isPerc && (midi < 12 || midi > 115)) continue;
 
-    for (let i = 0; i < sorted.length; i++) {
-      const n = sorted[i];
-      if (n.isRest || skipTieStop.has(n)) continue;
-      if (n.tieStart) {
-        let bonus = 0;
-        let cur = n;
-        for (let j = i + 1; j < sorted.length; j++) {
-          const cand = sorted[j];
-          if (cand.midi === cur.midi && cand.tieStop && !cand.isRest) {
-            bonus += cand.dur;
-            skipTieStop.add(cand);
-            cur = cand;
-            if (!cand.tieStart) break;
-          } else if (cand.col > cur.col + 64) {
+      let combined = false;
+      if (n.tieStop) {
+        for (let k = merged.length - 1; k >= 0; k--) {
+          const prev = merged[k];
+          if (prev.midi === midi && prev.tieStart && Math.abs(sp.startTick60 - prev.endTick60) <= 0.25) {
+            prev.endTick60 = sp.endTick60;
+            prev.tieStart = n.tieStart;
+            combined = true;
             break;
           }
         }
-        if (bonus > 0) durBonus.set(n, bonus);
+      }
+      if (!combined) {
+        merged.push({
+          col: n.col,
+          startTick60: sp.startTick60,
+          endTick60: sp.endTick60,
+          midi,
+          tieStart: n.tieStart,
+        });
       }
     }
 
-    for (const n of sorted) {
-      if (n.isRest || skipTieStop.has(n)) continue;
-      const midi = isPerc ? (n.midi >= 27 && n.midi <= 87 ? n.midi : 38) : n.midi;
-      if (!isPerc && (midi < 12 || midi > 115)) continue;
-      const totalTicks = Math.max(4, n.dur + (durBonus.get(n) ?? 0));
-      const colsDur = (totalTicks / 60) * defaultAccu;
-      const startSec = colToSec(n.col);
-      const endSec = Math.max(startSec + 0.045, colToSec(n.col + colsDur));
-      const vel = getDynamicVel(ast, v, n.col);
+    for (const ms of merged) {
+      const startCol = ms.startTick60 / TICK60_PER_COL;
+      const endCol = ms.endTick60 / TICK60_PER_COL;
+      const startSec = colToSec(startCol);
+      const endSec = Math.max(startSec + 0.02, colToSec(endCol));
+      const vel = getDynamicVel(ast, v, ms.col);
       out.push({
         startSec,
         endSec,
-        col: n.col,
-        midi,
+        col: ms.col,
+        midi: ms.midi,
         vel,
         voiceIdx: v.index,
         program: prog,
@@ -192,7 +383,7 @@ function extractNotes(ast: AstResponse, colToSec: (col: number) => number): Sche
       });
     }
   }
-  out.sort((a, b) => a.startSec - b.startSec);
+  out.sort((a, b) => a.startSec - b.startSec || a.voiceIdx - b.voiceIdx || a.midi - b.midi);
   return out;
 }
 
@@ -208,9 +399,13 @@ class TympAudioEngine {
   } | null = null;
 
   private backend: SynthBackend = 'webaudio';
+  private sfTier: SoundFontTier = 'synth';
   private sfProgress = 0;
   private sfError = '';
   private sfLoadingPromise: Promise<void> | null = null;
+  private unlocked = false;
+  private mediaHandlersBound = false;
+  private mediaControls: { onToggle?: () => void; onStop?: () => void; onSeekDelta?: (dCol: number) => void } = {};
   private statusListeners = new Set<() => void>();
 
   // Playback transport state
@@ -226,9 +421,10 @@ class TympAudioEngine {
   private loopStartCol = 0;
   private loopEndCol = 32;
   private metronome = false;
-  private lastMetroBeat = -1;
+  private lastMetroCol = -1;
   private timeline: ReturnType<typeof buildTimeline> | null = null;
   private activeAst: AstResponse | null = null;
+  private activeWorkIdx = 0;
   private mixer: Record<string, MixerChannel> = {};
   private onTickCb: ((col: number, sec: number, playing: boolean) => void) | null = null;
   private activeWebNodes = new Set<ActiveVoiceNode>();
@@ -236,8 +432,73 @@ class TympAudioEngine {
   private noiseBuf: AudioBuffer | null = null;
   private lastProgramByCh = new Map<number, number>();
 
-  public getStatus(): { backend: SynthBackend; progress: number; error: string } {
-    return { backend: this.backend, progress: this.sfProgress, error: this.sfError };
+  public getStatus(): { backend: SynthBackend; tier: SoundFontTier; progress: number; error: string } {
+    return { backend: this.backend, tier: this.sfTier, progress: this.sfProgress, error: this.sfError };
+  }
+
+  /** Synchronously unlocks iOS WebKit / Android Chromium AudioContext on first user gesture. */
+  public unlockFromGesture(): void {
+    if (this.unlocked && this.ctx && this.ctx.state === 'running') return;
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    try {
+      if (ctx.state === 'suspended') {
+        void ctx.resume();
+      }
+      const silent = ctx.createBuffer(1, 1, Math.max(8000, ctx.sampleRate || 44100));
+      const src = ctx.createBufferSource();
+      src.buffer = silent;
+      src.connect(ctx.destination);
+      src.start(0);
+      this.unlocked = true;
+    } catch {
+      // ignore if still awaiting gesture
+    }
+  }
+
+  public bindMediaSessionControls(ctrls: {
+    onToggle?: () => void;
+    onStop?: () => void;
+    onSeekDelta?: (dCol: number) => void;
+  }): void {
+    this.mediaControls = ctrls;
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator) || this.mediaHandlersBound) return;
+    this.mediaHandlersBound = true;
+    const ms = navigator.mediaSession;
+    const safe = (action: MediaSessionAction, fn: () => void) => {
+      try { ms.setActionHandler(action, fn); } catch { /* unsupported action */ }
+    };
+    safe('play', () => { if (!this.playing) this.mediaControls.onToggle?.(); });
+    safe('pause', () => { if (this.playing) this.mediaControls.onToggle?.(); });
+    safe('stop', () => { this.mediaControls.onStop?.(); });
+    safe('seekbackward', () => { this.mediaControls.onSeekDelta?.(-16); });
+    safe('seekforward', () => { this.mediaControls.onSeekDelta?.(16); });
+  }
+
+  private updateMediaSession(state: 'playing' | 'paused' | 'none', title?: string): void {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    try {
+      navigator.mediaSession.playbackState = state;
+      if (title && typeof MediaMetadata !== 'undefined') {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title,
+          artist: 'Tymp Studio',
+          album: this.sfTier === 'full' ? 'MS Basic SF3' : this.sfTier === 'lite' ? 'Lite GM SF3' : 'WebAudio Synth',
+        });
+      }
+    } catch { /* ignore */ }
+  }
+
+  /** Switch back to zero-memory built-in WebAudio synth (useful on low-RAM mobile devices). */
+  public switchToWebAudio(): void {
+    this.silenceAllVoices();
+    this.sfSynth = null;
+    this.backend = 'webaudio';
+    this.sfTier = 'synth';
+    this.sfProgress = 0;
+    this.sfError = '';
+    this.lastProgramByCh.clear();
+    this.emitStatus();
   }
 
   public onStatus(cb: () => void): () => void {
@@ -269,20 +530,24 @@ class TympAudioEngine {
     return this.ctx;
   }
 
-  /** Lazily fetches MS Basic.sf3 (cached via CacheStorage) and initializes spessasynth_lib v4 WorkletSynthesizer. */
-  public async loadSoundFont(url = '/api/v1/audio/soundfont'): Promise<void> {
-    if (this.sfSynth) return;
+  /** Lazily fetches SF3/SF2 (persisted via OPFS / IndexedDB / CacheStorage) and initializes spessasynth_lib v4 WorkletSynthesizer. */
+  public async loadSoundFont(
+    url = '/api/v1/audio/soundfont',
+    headers?: Record<string, string>,
+    tier: 'lite' | 'full' = 'full'
+  ): Promise<void> {
+    if (this.sfSynth && this.sfTier === tier) return;
     if (this.sfLoadingPromise) return this.sfLoadingPromise;
-    this.sfLoadingPromise = this._doLoadSoundFont(url).finally(() => {
+    this.sfLoadingPromise = this._doLoadSoundFont(url, headers, tier).finally(() => {
       this.sfLoadingPromise = null;
     });
     return this.sfLoadingPromise;
   }
 
-  private async _doLoadSoundFont(url: string): Promise<void> {
+  private async _doLoadSoundFont(url: string, headers: Record<string, string> | undefined, tier: 'lite' | 'full'): Promise<void> {
     const ctx = this.ensureContext();
     if (!ctx || !ctx.audioWorklet) {
-      this.sfError = '浏览器不支持 AudioWorklet，已使用内置合成器';
+      this.sfError = '当前环境不支持 AudioWorklet（HTTP 明文或旧内核），已平滑回退内置 WebAudio 合成器';
       this.emitStatus();
       return;
     }
@@ -292,9 +557,14 @@ class TympAudioEngine {
     this.emitStatus();
 
     try {
-      let buf: ArrayBuffer | null = null;
+      const cacheKey = `${tier}:${url}`;
+      let buf: ArrayBuffer | null = await readPersistentSf(cacheKey);
+      if (buf) {
+        this.sfProgress = 68;
+        this.emitStatus();
+      }
       const cacheName = 'tymp-studio-sf-v1';
-      if ('caches' in window) {
+      if (!buf && 'caches' in window) {
         try {
           const cache = await caches.open(cacheName);
           const cached = await cache.match(url);
@@ -302,6 +572,7 @@ class TympAudioEngine {
             this.sfProgress = 65;
             this.emitStatus();
             buf = await cached.arrayBuffer();
+            void writePersistentSf(cacheKey, new Uint8Array(buf.slice(0)));
           }
         } catch {
           // CacheStorage unavailable (e.g. opaque desktop webview origin)
@@ -309,7 +580,7 @@ class TympAudioEngine {
       }
 
       if (!buf) {
-        const res = await fetch(url, { credentials: 'include' });
+        const res = await fetch(url, { credentials: 'include', headers });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const total = parseInt(res.headers.get('content-length') || '0', 10);
         if (res.body && total > 0) {
@@ -333,6 +604,7 @@ class TympAudioEngine {
             off += c.byteLength;
           }
           buf = merged.buffer;
+          void writePersistentSf(cacheKey, merged);
           if ('caches' in window) {
             try {
               const cache = await caches.open(cacheName);
@@ -341,6 +613,7 @@ class TympAudioEngine {
           }
         } else {
           buf = await res.arrayBuffer();
+          void writePersistentSf(cacheKey, new Uint8Array(buf.slice(0)));
         }
       }
 
@@ -351,13 +624,15 @@ class TympAudioEngine {
       const synth = new mod.WorkletSynthesizer(ctx);
       synth.connect(this.masterGain ?? ctx.destination);
       await synth.isReady;
-      await synth.soundBankManager.addSoundBank(buf, 'ms-basic');
+      await synth.soundBankManager.addSoundBank(buf, tier === 'lite' ? 'tymp-lite' : 'ms-basic');
       this.sfSynth = synth as unknown as TympAudioEngine['sfSynth'];
       this.backend = 'spessasynth';
+      this.sfTier = tier;
       this.sfProgress = 100;
       this.emitStatus();
     } catch (e) {
       this.backend = 'webaudio';
+      this.sfTier = 'synth';
       this.sfProgress = 0;
       this.sfError = e instanceof Error ? e.message : String(e);
       this.emitStatus();
@@ -595,21 +870,23 @@ class TympAudioEngine {
   public play(
     ast: AstResponse,
     startCol: number,
-    onTick: (col: number, sec: number, playing: boolean) => void
+    onTick: (col: number, sec: number, playing: boolean) => void,
+    workIdx = 0
   ) {
     this.stop(false);
     const ctx = this.ensureContext();
     if (!ctx) return;
 
     this.activeAst = ast;
-    this.timeline = buildTimeline(ast);
-    this.notes = extractNotes(ast, this.timeline.colToSec);
+    this.activeWorkIdx = workIdx;
+    this.timeline = buildTimeline(ast, workIdx);
+    this.notes = extractNotes(ast, this.timeline.colToSec, workIdx);
     this.onTickCb = onTick;
 
     const clampedCol = Math.max(0, Math.min(startCol, this.timeline.totalCols));
     this.scoreStartSec = this.timeline.colToSec(clampedCol);
     this.ctxStartTime = ctx.currentTime + 0.025;
-    this.lastMetroBeat = -1;
+    this.lastMetroCol = -1;
 
     // Binary search first note >= scoreStartSec
     let lo = 0;
@@ -621,6 +898,8 @@ class TympAudioEngine {
     }
     this.nextIdx = lo;
     this.playing = true;
+    const workTitle = ast.works?.find((w) => w.index === workIdx)?.title || 'Tymp Score';
+    this.updateMediaSession('playing', workTitle);
 
     this.schedTimer = window.setInterval(() => this.scheduleAhead(), 25);
     this.scheduleAhead();
@@ -647,7 +926,7 @@ class TympAudioEngine {
     this.silenceAllVoices();
     this.scoreStartSec = this.timeline.colToSec(Math.max(0, col));
     this.ctxStartTime = this.ctx.currentTime + 0.015;
-    this.lastMetroBeat = -1;
+    this.lastMetroCol = -1;
     let lo = 0;
     let hi = this.notes.length;
     while (lo < hi) {
@@ -717,21 +996,24 @@ class TympAudioEngine {
       }
     }
 
-    // Metronome scheduling
+    // Metronome scheduling (tracks mid-score meter changes dynamically without double-dividing beatType)
     if (this.metronome && this.activeAst) {
-      const seg = this.activeAst.timeSegs?.[0];
-      const beats = seg && seg.beats > 0 ? seg.beats : 4;
-      const beatType = seg && seg.beatType > 0 ? seg.beatType : 4;
-      const accu = seg && seg.accu > 0 ? seg.accu : 4;
-      const beatCols = Math.max(1, Math.floor((accu * 4) / beatType));
       const curCol = this.timeline.secToCol(curScoreSec);
-      const nextBeat = Math.floor(curCol / beatCols) + (curCol % beatCols === 0 ? 0 : 1);
-      if (nextBeat !== this.lastMetroBeat) {
-        const bSec = this.timeline.colToSec(nextBeat * beatCols);
+      const bm = getBeatMetrics(this.activeAst, this.activeWorkIdx, curCol);
+      const rel = Math.max(0, curCol - bm.segStart);
+      const stepIdx = Math.ceil(rel / bm.beatCols - 1e-6);
+      let nextBeatCol = bm.segStart + stepIdx * bm.beatCols;
+      if (bm.nextSegStart !== null && nextBeatCol > bm.nextSegStart && curCol <= bm.nextSegStart) {
+        nextBeatCol = bm.nextSegStart;
+      }
+      if (nextBeatCol !== this.lastMetroCol) {
+        const bSec = this.timeline.colToSec(nextBeatCol);
         if (bSec <= horizonScoreSec && bSec < loopEndSec) {
-          this.lastMetroBeat = nextBeat;
+          this.lastMetroCol = nextBeatCol;
+          const bBm = getBeatMetrics(this.activeAst, this.activeWorkIdx, nextBeatCol);
+          const isDownbeat = (nextBeatCol - bBm.segStart) % bBm.measureCols === 0;
           const when = nowCtx + Math.max(0, (bSec - curScoreSec) / this.tempoScale);
-          this.triggerClick(nextBeat % beats === 0, when);
+          this.triggerClick(isDownbeat, when);
         }
       }
     }
@@ -756,6 +1038,7 @@ class TympAudioEngine {
       this.schedTimer = null;
     }
     this.silenceAllVoices();
+    this.updateMediaSession(notify ? 'paused' : 'none');
     if (notify && this.onTickCb && this.timeline) {
       const col = this.timeline.secToCol(this.scoreStartSec);
       this.onTickCb(col, this.scoreStartSec, false);

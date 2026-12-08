@@ -19,9 +19,10 @@ import (
 )
 
 const (
-	CookieName     = "tymp_session"
-	DefaultSessTTL = 24 * time.Hour
-	DefaultElevTTL = 60 * time.Minute
+	CookieName      = "tymp_session"
+	DefaultSessTTL  = 24 * time.Hour
+	DefaultElevTTL  = 60 * time.Minute
+	WSTicketTTL     = 30 * time.Second
 )
 
 var (
@@ -54,12 +55,18 @@ type bucket struct {
 	last   time.Time
 }
 
+type wsTicket struct {
+	SessionID string
+	ExpiresAt time.Time
+}
+
 type Manager struct {
-	cfg      Config
-	mu       sync.RWMutex
-	sessions map[string]*Session
-	rlMu     sync.Mutex
-	buckets  map[string]*bucket
+	cfg       Config
+	mu        sync.RWMutex
+	sessions  map[string]*Session
+	wsTickets map[string]wsTicket
+	rlMu      sync.Mutex
+	buckets   map[string]*bucket
 }
 
 func IsLoopbackAddr(addr string) bool {
@@ -96,9 +103,10 @@ func NewManager(cfg Config) (*Manager, error) {
 		return nil, err
 	}
 	return &Manager{
-		cfg:      cfg,
-		sessions: make(map[string]*Session),
-		buckets:  make(map[string]*bucket),
+		cfg:       cfg,
+		sessions:  make(map[string]*Session),
+		wsTickets: make(map[string]wsTicket),
+		buckets:   make(map[string]*bucket),
 	}, nil
 }
 
@@ -314,6 +322,54 @@ func (m *Manager) IsElevated(sid string) (bool, time.Time) {
 		return true, s.ElevatedTo
 	}
 	return false, time.Time{}
+}
+
+func (m *Manager) IssueWSTicket(sessID string) (string, time.Time, error) {
+	tok, err := RandomToken(24)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	now := time.Now()
+	exp := now.Add(WSTicketTTL)
+	m.mu.Lock()
+	for k, v := range m.wsTickets {
+		if now.After(v.ExpiresAt) {
+			delete(m.wsTickets, k)
+		}
+	}
+	m.wsTickets[tok] = wsTicket{SessionID: sessID, ExpiresAt: exp}
+	m.mu.Unlock()
+	return tok, exp, nil
+}
+
+// ConsumeWSTicket validates and atomically destroys a 30-second one-time WebSocket ticket.
+func (m *Manager) ConsumeWSTicket(ticket string) (*Session, bool) {
+	if ticket == "" {
+		return nil, false
+	}
+	now := time.Now()
+	m.mu.Lock()
+	t, ok := m.wsTickets[ticket]
+	if ok {
+		delete(m.wsTickets, ticket)
+	}
+	var sess *Session
+	if ok && now.Before(t.ExpiresAt) {
+		if s, sok := m.sessions[t.SessionID]; sok && now.Before(s.ExpiresAt) {
+			sess = s
+		} else if t.SessionID == "bearer" || t.SessionID == "local" || !m.cfg.Enabled {
+			sess = &Session{ID: t.SessionID, ExpiresAt: now.Add(time.Hour)}
+		}
+	}
+	m.mu.Unlock()
+	if sess == nil {
+		return nil, false
+	}
+	return sess, true
+}
+
+func (m *Manager) AllowedOrigins() []string {
+	return append([]string(nil), m.cfg.AllowedOrigins...)
 }
 
 func (m *Manager) CheckOrigin(r *http.Request) bool {

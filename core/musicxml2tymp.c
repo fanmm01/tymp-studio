@@ -148,21 +148,69 @@ typedef struct {                 /* 一个发声事件(和弦已取最高音;tie
     int  alter, octave;
 } RawEv;
 
+/* 统一归一化刻度:每四分音符 1440 tick (1 个 1/16 列 = 360 tick)，支持跨小节 <divisions> 切换 */
+#define MX_NORM_DIV 1440
+
+typedef struct {
+    int col;
+    int beats;
+    int beat_type;
+} MxMeterChange;
+
 typedef struct {
     char   id[48], name[128];
     int    beats, beat_type, fifths, is_minor;
+    int    has_init_time, has_init_key, has_init_tempo;
     int    divisions;
     double tempo;
     RawEv *ev; int n, cap;
+    MxMeterChange *meters; int nmeters, metercap;
 } MxPart;
 
-static void part_push(MxPart *pt, const RawEv *e) {
+static int part_push_meter(MxPart *pt, int col, int beats, int beat_type) {
+    if (beats <= 0 || beat_type <= 0) return 0;
+    if (col < 0) col = 0;
+    if (pt->nmeters > 0) {
+        MxMeterChange *last = &pt->meters[pt->nmeters - 1];
+        if (last->col == col) {
+            last->beats = beats; last->beat_type = beat_type;
+            return 0;
+        }
+        if (last->beats == beats && last->beat_type == beat_type) return 0;
+    }
+    if (pt->nmeters >= pt->metercap) {
+        int ncap = pt->metercap ? pt->metercap * 2 : 16;
+        MxMeterChange *tmp = (MxMeterChange *)realloc(pt->meters, (size_t)ncap * sizeof(MxMeterChange));
+        if (!tmp) { fprintf(stderr, "内存不足\n"); return -1; }
+        pt->meters = tmp;
+        pt->metercap = ncap;
+    }
+    pt->meters[pt->nmeters].col = col;
+    pt->meters[pt->nmeters].beats = beats;
+    pt->meters[pt->nmeters].beat_type = beat_type;
+    pt->nmeters++;
+    return 0;
+}
+
+static int norm_dur(int raw_dur, int divisions) {
+    if (divisions <= 0) divisions = 1;
+    return (int)(((long long)raw_dur * MX_NORM_DIV + divisions / 2) / divisions);
+}
+
+static int norm_col_round(int norm_tick) {
+    return (int)(((long long)norm_tick * 4 + MX_NORM_DIV / 2) / MX_NORM_DIV);
+}
+
+static int part_push(MxPart *pt, const RawEv *e) {
     if (pt->n >= pt->cap) {
-        pt->cap = pt->cap ? pt->cap * 2 : 256;
-        pt->ev = (RawEv *)realloc(pt->ev, pt->cap * sizeof(RawEv));
-        if (!pt->ev) { fprintf(stderr, "内存不足\n"); exit(1); }
+        int ncap = pt->cap ? pt->cap * 2 : 256;
+        RawEv *tmp = (RawEv *)realloc(pt->ev, (size_t)ncap * sizeof(RawEv));
+        if (!tmp) { fprintf(stderr, "内存不足\n"); return -1; }
+        pt->ev = tmp;
+        pt->cap = ncap;
     }
     pt->ev[pt->n++] = *e;
+    return 0;
 }
 
 
@@ -194,9 +242,11 @@ static MxPart *score_add(MxScore *sc, const char *id) {
     MxPart *p = score_part(sc, id);
     if (p) return p;
     if (sc->nparts >= sc->cap) {
-        sc->cap = sc->cap ? sc->cap * 2 : 16;
-        sc->parts = (MxPart *)realloc(sc->parts, sc->cap * sizeof(MxPart));
-        if (!sc->parts) { fprintf(stderr, "内存不足\n"); exit(1); }
+        int ncap = sc->cap ? sc->cap * 2 : 16;
+        MxPart *tmp = (MxPart *)realloc(sc->parts, (size_t)ncap * sizeof(MxPart));
+        if (!tmp) { fprintf(stderr, "内存不足\n"); return NULL; }
+        sc->parts = tmp;
+        sc->cap = ncap;
     }
     p = &sc->parts[sc->nparts++];
     memset(p, 0, sizeof(*p));
@@ -217,11 +267,12 @@ static int pitch_of(const char *blk, const char *lim, char *step, int *alter, in
 }
 
 /* 读一个 <measure>:推进 cursor,产出事件 */
-static void parse_measure(MxPart *pt, const char *body, const char *lim, int *cursor) {
+static int parse_measure(MxPart *pt, const char *body, const char *lim, int *cursor) {
     Walk w = { body, lim };
     char name[64];
     const char *bs, *be;
 
+    int   m_start = *cursor;
     int   pend = 0;              /* 当前和弦组:是否有待入列的「首音」 */
     RawEv p;                     /* 组内最高音 */
     int   gp_dur = 0;            /* 组内最大时值 */
@@ -232,21 +283,29 @@ static void parse_measure(MxPart *pt, const char *body, const char *lim, int *cu
             const char *tbs, *tbe;
             if (find_elem(bs, be, "time", &tbs, &tbe)) {
                 int b = pt->beats, bt = pt->beat_type;
-                if (elem_int(tbs, tbe, "beats", &b) && elem_int(tbs, tbe, "beat-type", &bt)) {
-                    pt->beats = b; pt->beat_type = bt;
+                if (elem_int(tbs, tbe, "beats", &b) && elem_int(tbs, tbe, "beat-type", &bt) && b > 0 && bt > 0) {
+                    if (!pt->has_init_time) {
+                        pt->beats = b; pt->beat_type = bt; pt->has_init_time = 1;
+                    }
+                    if (part_push_meter(pt, norm_col_round(m_start), b, bt) != 0) return -1;
                 }
             }
             const char *kbs, *kbe;
             if (find_elem(bs, be, "key", &kbs, &kbe)) {
                 char m[16] = "";
-                elem_int(kbs, kbe, "fifths", &pt->fifths);
+                int f = pt->fifths;
+                elem_int(kbs, kbe, "fifths", &f);
                 elem_text(kbs, kbe, "mode", m, sizeof(m));
-                pt->is_minor = (m[0] && !strncmp(m, "minor", 5));
+                int is_m = (m[0] && !strncmp(m, "minor", 5));
+                if (!pt->has_init_key) {
+                    pt->fifths = f; pt->is_minor = is_m; pt->has_init_key = 1;
+                }
             }
         } else if (!strcmp(name, "note")) {
-            int dur = 0;
-            elem_int(bs, be, "duration", &dur);
-            if (dur < 0) dur = 0;
+            int raw_d = 0;
+            elem_int(bs, be, "duration", &raw_d);
+            if (raw_d < 0) raw_d = 0;
+            int dur = norm_dur(raw_d, pt->divisions);
             const char *rp = strstr(bs, "<rest");
             const char *cp = strstr(bs, "<chord/>");
             int is_rest  = (rp && rp < be);
@@ -255,10 +314,10 @@ static void parse_measure(MxPart *pt, const char *body, const char *lim, int *cu
             int has_pitch = pitch_of(bs, be, &step, &alter, &oct);
 
             if (is_rest) {
-                if (pend) { p.dur = gp_dur; part_push(pt, &p); pend = 0; }
+                if (pend) { p.dur = gp_dur; if (part_push(pt, &p) != 0) return -1; pend = 0; }
                 RawEv e; memset(&e, 0, sizeof(e));
                 e.onset = *cursor; e.dur = dur; e.is_rest = 1;
-                part_push(pt, &e);
+                if (part_push(pt, &e) != 0) return -1;
                 *cursor += dur;
             } else if (is_chord && pend) {
                 /* 和弦:只留最高音 */
@@ -268,7 +327,7 @@ static void parse_measure(MxPart *pt, const char *body, const char *lim, int *cu
                 }
                 if (dur > gp_dur) gp_dur = dur;
             } else {
-                if (pend) { p.dur = gp_dur; part_push(pt, &p); pend = 0; }
+                if (pend) { p.dur = gp_dur; if (part_push(pt, &p) != 0) return -1; pend = 0; }
                 if (has_pitch) {
                     memset(&p, 0, sizeof(p));
                     p.onset = *cursor; p.dur = dur;
@@ -279,22 +338,23 @@ static void parse_measure(MxPart *pt, const char *body, const char *lim, int *cu
             }
         } else if (!strcmp(name, "backup")) {
             int d = 0; elem_int(bs, be, "duration", &d);
-            *cursor -= d; if (*cursor < 0) *cursor = 0;
+            *cursor -= norm_dur(d, pt->divisions); if (*cursor < 0) *cursor = 0;
         } else if (!strcmp(name, "forward")) {
             int d = 0; elem_int(bs, be, "duration", &d);
-            *cursor += d;
+            *cursor += norm_dur(d, pt->divisions);
         } else if (!strcmp(name, "direction")) {
             const char *s = strstr(bs, "<sound");
             if (s && s < be) {
                 const char *t = strstr(s, "tempo=\"");
                 if (t && t < be) {
                     double v = atof(t + 7);
-                    if (v > 0) pt->tempo = v;
+                    if (v > 0 && !pt->has_init_tempo) { pt->tempo = v; pt->has_init_tempo = 1; }
                 }
             }
         }
     }
-    if (pend) { p.dur = gp_dur; part_push(pt, &p); }
+    if (pend) { p.dur = gp_dur; if (part_push(pt, &p) != 0) return -1; }
+    return 0;
 }
 
 static int parse_score(const char *xml, MxScore *sc) {
@@ -321,6 +381,7 @@ static int parse_score(const char *xml, MxScore *sc) {
             while (*idp && *idp != '"' && k < 47) id[k++] = *idp++;
             id[k] = '\0';
             MxPart *pt = score_add(sc, id);
+            if (!pt) return -1;
             const char *pe = strstr(gt, "</score-part>");
             if (pe && pe < be && elem_text(gt + 1, pe, "part-name", pt->name, sizeof(pt->name)))
                 strip_trailing_spaces(pt->name);
@@ -342,13 +403,14 @@ static int parse_score(const char *xml, MxScore *sc) {
         if (!pend) break;
 
         MxPart *pt = score_add(sc, id);
+        if (!pt) return -1;
         int cursor = 0;
         Walk w = { gt + 1, pend };
         char name[64];
         const char *m1, *m2;
         while (walk_next(&w, name, sizeof(name), &m1, &m2)) {
             if (strcmp(name, "measure")) continue;
-            parse_measure(pt, m1, m2, &cursor);
+            if (parse_measure(pt, m1, m2, &cursor) != 0) return -1;
         }
         p = pend + 7;
     }
@@ -380,11 +442,17 @@ typedef struct {
     int   first_oct;
 } MxRow;
 
-static void row_init(MxRow *r, int n) {
+static int row_init(MxRow *r, int n) {
     r->n = n;
     r->cells = (char *)malloc((size_t)n + 1);
     for (int i = 0; i < 2; i++) r->aux[i] = (char *)malloc((size_t)n + 1);
-    if (!r->cells || !r->aux[0] || !r->aux[1]) { fprintf(stderr, "内存不足\n"); exit(1); }
+    if (!r->cells || !r->aux[0] || !r->aux[1]) {
+        fprintf(stderr, "内存不足\n");
+        free(r->cells); free(r->aux[0]); free(r->aux[1]);
+        r->cells = r->aux[0] = r->aux[1] = NULL;
+        r->n = 0;
+        return -1;
+    }
     memset(r->cells, ' ', (size_t)n);
     for (int i = 0; i < 2; i++) {
         memset(r->aux[i], ' ', (size_t)n);
@@ -393,6 +461,7 @@ static void row_init(MxRow *r, int n) {
     }
     r->cells[n] = '\0';
     r->first_oct = 4;
+    return 0;
 }
 
 static void row_free(MxRow *r) { free(r->cells); free(r->aux[0]); free(r->aux[1]); }
@@ -404,20 +473,30 @@ static int col_of(int tick, int divisions) {          /* tick → 列(1/16 音�
 
 static int part_to_row(const MxPart *pt, const GroupState *gs, MxRow *r, int verbose, int part_no) {
     if (pt->n <= 0) return 0;
-    int dv = pt->divisions > 0 ? pt->divisions : 1;
+    int dv = MX_NORM_DIV;
 
     int last_col = 0;
     for (int i = 0; i < pt->n; i++) {
-        int c = col_of(pt->ev[i].onset + pt->ev[i].dur, dv);
+        int c = norm_col_round(pt->ev[i].onset + pt->ev[i].dur);
         if (c > last_col) last_col = c;
     }
-    int mcols = 16 * pt->beats / (pt->beat_type > 0 ? pt->beat_type : 4);
+    int last_start = 0;
+    int last_b = pt->beats > 0 ? pt->beats : 4;
+    int last_bt = pt->beat_type > 0 ? pt->beat_type : 4;
+    if (pt->nmeters > 0) {
+        const MxMeterChange *lm = &pt->meters[pt->nmeters - 1];
+        if (lm->col <= last_col) {
+            last_start = lm->col;
+            last_b = lm->beats;
+            last_bt = lm->beat_type;
+        }
+    }
+    int mcols = 16 * last_b / (last_bt > 0 ? last_bt : 4);
     if (mcols <= 0) mcols = 16;
-    int ncol = last_col;
-    ncol = ((ncol + mcols - 1) / mcols) * mcols;      /* 补齐到整小节;行尾事件
-                                                         由转换器延续到小节末 */
-    if (ncol < mcols) ncol = mcols;
-    row_init(r, ncol);
+    int rel_end = last_col - last_start;
+    if (rel_end < mcols) rel_end = mcols;
+    int ncol = last_start + ((rel_end + mcols - 1) / mcols) * mcols;
+    if (row_init(r, ncol) != 0) return -1;
 
     int  has_anchor = 0, anchor_oct = 4;
     char anchor_step = 'C';
@@ -489,9 +568,11 @@ static int part_to_row(const MxPart *pt, const GroupState *gs, MxRow *r, int ver
             for (int t = 0; t < cnt && nseq < 10; t++) seq[nseq++] = sym;
         }
 
-        /* 先填数字后缀(占列 = 个数,须 ≤ dur-1),余下逐行放机动行 */
+        /* 先填数字后缀(占列 = 个数,须 ≤ dur_cols-1 防止覆盖下一音起音列),余下逐行放机动行 */
         r->cells[col] = (char)('0' + deg);
-        int avail = e->dur - 1; if (avail < 0) avail = 0;
+        int dur_cols = norm_col_round(e->dur);
+        if (dur_cols < 1) dur_cols = 1;
+        int avail = dur_cols - 1;
         int nsfx = nseq < avail ? nseq : avail;         /* 进后缀的符号数 */
         int naux = nseq - nsfx;                         /* 进机动行的符号数 */
         if (naux > 2) {
@@ -549,33 +630,29 @@ static void emit_line(FILE *fp, const char *meta, int mw, const char *zone) {
     fputc('\n', fp);
 }
 
-static void usage(const char *a0) {
-    fprintf(stderr,
-        "用法: %s <输入.musicxml> [输出.tymp] [-p 1,2,...] [-v]\n"
-        "  -p  选择声部(按 <part-list> 顺序,1 基;可重复);缺省 = 全部声部\n"
-        "  -v  打印逐音解析信息\n", a0);
+static void score_free_mx(MxScore *sc) {
+    if (!sc) return;
+    for (int i = 0; i < sc->nparts; i++) {
+        free(sc->parts[i].ev);
+        free(sc->parts[i].meters);
+    }
+    free(sc->parts);
+    sc->parts = NULL;
+    sc->nparts = sc->cap = 0;
 }
 
-int main(int argc, char **argv) {
-    const char *in = NULL, *out = NULL;
-    int sel[512] = {0}, nsel = 0, verbose = 0;
-
-    for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { usage(argv[0]); return 0; }
-        else if (!strcmp(argv[i], "-v")) verbose = 1;
-        else if (!strcmp(argv[i], "-p") && i + 1 < argc) {
-            const char *s = argv[++i];
-            while (*s) {
-                int v = atoi(s);
-                if (v >= 1 && v < 512) sel[v] = 1;
-                while (*s && *s != ',') s++;
-                if (*s == ',') s++;
-            }
-        } else if (!in) in = argv[i];
-        else if (!out) out = argv[i];
-        else { usage(argv[0]); return 1; }
+int tymp_musicxml_to_tymp_file(const char *in, const char *out, const char *parts, int verbose) {
+    if (!in || !in[0]) return 1;
+    int sel[512] = {0}, nsel = 0;
+    if (parts && parts[0]) {
+        const char *s = parts;
+        while (*s) {
+            int v = atoi(s);
+            if (v >= 1 && v < 512) sel[v] = 1;
+            while (*s && *s != ',') s++;
+            if (*s == ',') s++;
+        }
     }
-    if (!in) { usage(argv[0]); return 1; }
     for (int i = 1; i < 512; i++) if (sel[i]) nsel++;
 
     size_t xn = 0;
@@ -583,9 +660,16 @@ int main(int argc, char **argv) {
     if (!xml) { fprintf(stderr, "无法读取: %s\n", in); return 1; }
 
     MxScore sc; memset(&sc, 0, sizeof(sc));
-    if (parse_score(xml, &sc) <= 0) { fprintf(stderr, "未找到 <part>\n"); return 1; }
+    int prc = parse_score(xml, &sc);
+    if (prc <= 0) {
+        if (prc == 0) fprintf(stderr, "未找到 <part>\n");
+        score_free_mx(&sc);
+        free(xml);
+        return 1;
+    }
 
     int *picked = (int *)calloc((size_t)sc.nparts + 1, sizeof(int));
+    if (!picked) { score_free_mx(&sc); free(xml); return 1; }
     int npick = 0;
     for (int i = 0; i < sc.nparts; i++) {
         int no = i + 1;
@@ -597,7 +681,11 @@ int main(int argc, char **argv) {
         }
         picked[npick++] = i;
     }
-    if (npick == 0) { fprintf(stderr, "没有可转换的声部\n"); return 1; }
+    if (npick == 0) {
+        fprintf(stderr, "没有可转换的声部\n");
+        free(picked); score_free_mx(&sc); free(xml);
+        return 1;
+    }
 
     const MxPart *p0 = &sc.parts[picked[0]];
 
@@ -624,6 +712,7 @@ int main(int argc, char **argv) {
     parse_timesig(timetok, &gs);
 
     MxRow *rows = (MxRow *)calloc((size_t)npick, sizeof(MxRow));
+    if (!rows) { free(picked); score_free_mx(&sc); free(xml); return 1; }
     for (int i = 0; i < npick; i++) {
         int no = picked[i] + 1;
         if (verbose)
@@ -631,7 +720,11 @@ int main(int argc, char **argv) {
                     no, sc.parts[picked[i]].id, sc.parts[picked[i]].name,
                     sc.parts[picked[i]].n, sc.parts[picked[i]].divisions,
                     sc.parts[picked[i]].beats, sc.parts[picked[i]].beat_type);
-        part_to_row(&sc.parts[picked[i]], &gs, &rows[i], verbose, no);
+        if (part_to_row(&sc.parts[picked[i]], &gs, &rows[i], verbose, no) < 0) {
+            for (int j = 0; j <= i; j++) row_free(&rows[j]);
+            free(rows); free(picked); score_free_mx(&sc); free(xml);
+            return 1;
+        }
     }
 
     /* 元数据区宽度 */
@@ -648,7 +741,12 @@ int main(int argc, char **argv) {
     mw = ((mw + 3) / 4) * 4;
 
     FILE *fp = out ? fopen(out, "wb") : stdout;
-    if (!fp) { fprintf(stderr, "无法写出: %s\n", out); return 1; }
+    if (!fp) {
+        fprintf(stderr, "无法写出: %s\n", out);
+        for (int i = 0; i < npick; i++) row_free(&rows[i]);
+        free(rows); free(picked); score_free_mx(&sc); free(xml);
+        return 1;
+    }
 
     fprintf(fp, "%s by %s\n", sc.title[0] ? sc.title : "song",
             sc.author[0] ? sc.author : "author");
@@ -659,15 +757,45 @@ int main(int argc, char **argv) {
     }
     fputc('\n', fp);
 
-    /* 刻度尺(解析器跳过 #timestamp 行,仅供人眼对齐) */
+    /* 刻度尺(按中途换拍段逐段绘制 | 小节线与 . 拍点,供人眼对齐) */
     {
-        int accu = (p0->beat_type > 0 && 16 % p0->beat_type == 0) ? 16 / p0->beat_type : 4;
-        if (accu < 1) accu = 1;
-        int mcols = accu * p0->beats;
-        int width = rows[0].n + accu;
+        int max_w = rows[0].n;
+        for (int i = 1; i < npick; i++) if (rows[i].n > max_w) max_w = rows[i].n;
+        for (int mi = 0; mi < p0->nmeters; mi++)
+            if (p0->meters[mi].col + 16 > max_w) max_w = p0->meters[mi].col + 16;
+        int width = max_w + 4;
         char *zone = (char *)malloc((size_t)width + 1);
+        if (!zone) {
+            if (out) fclose(fp);
+            for (int i = 0; i < npick; i++) row_free(&rows[i]);
+            free(rows); free(picked); score_free_mx(&sc); free(xml);
+            return 1;
+        }
         memset(zone, ' ', (size_t)width);
-        for (int c = 0; c < width; c += accu) zone[c] = (c % mcols == 0) ? '|' : '.';
+        int seg_idx = 0;
+        int s_start = 0, s_b = p0->beats > 0 ? p0->beats : 4, s_bt = p0->beat_type > 0 ? p0->beat_type : 4;
+        if (p0->nmeters > 0 && p0->meters[0].col == 0) {
+            s_b = p0->meters[0].beats; s_bt = p0->meters[0].beat_type;
+        }
+        int s_accu = (s_bt > 0 && 16 % s_bt == 0) ? 16 / s_bt : 4;
+        if (s_accu < 1) s_accu = 1;
+        int s_mcols = (16 * s_b) / (s_bt > 0 ? s_bt : 4);
+        if (s_mcols < 1) s_mcols = 16;
+        for (int c = 0; c < width; c++) {
+            while (seg_idx + 1 < p0->nmeters && p0->meters[seg_idx + 1].col <= c) {
+                seg_idx++;
+                s_start = p0->meters[seg_idx].col;
+                s_b = p0->meters[seg_idx].beats;
+                s_bt = p0->meters[seg_idx].beat_type;
+                s_accu = (s_bt > 0 && 16 % s_bt == 0) ? 16 / s_bt : 4;
+                if (s_accu < 1) s_accu = 1;
+                s_mcols = (16 * s_b) / (s_bt > 0 ? s_bt : 4);
+                if (s_mcols < 1) s_mcols = 16;
+            }
+            int rel = c - s_start;
+            if (rel >= 0 && (rel % s_mcols) == 0) zone[c] = '|';
+            else if (rel >= 0 && (rel % s_accu) == 0) zone[c] = '.';
+        }
         zone[width] = '\0';
         emit_line(fp, "#timestamp:", mw, zone);
         free(zone);
@@ -675,7 +803,36 @@ int main(int argc, char **argv) {
 
     char ghead[192];
     snprintf(ghead, sizeof(ghead), "{ |%s %s |vb%.3f }", timetok, keytok, p0->tempo);
-    emit_line(fp, ghead, mw, "");
+    {
+        int hz_len = 0;
+        for (int mi = 0; mi < p0->nmeters; mi++) {
+            if (p0->meters[mi].col <= 0) continue;
+            char tok[24];
+            int tl = snprintf(tok, sizeof(tok), "|%d/%d", p0->meters[mi].beats, p0->meters[mi].beat_type);
+            if (p0->meters[mi].col + tl > hz_len) hz_len = p0->meters[mi].col + tl;
+        }
+        if (hz_len > 0) {
+            char *hzone = (char *)malloc((size_t)hz_len + 1);
+            if (!hzone) {
+                if (out) fclose(fp);
+                for (int i = 0; i < npick; i++) row_free(&rows[i]);
+                free(rows); free(picked); score_free_mx(&sc); free(xml);
+                return 1;
+            }
+            memset(hzone, ' ', (size_t)hz_len);
+            for (int mi = 0; mi < p0->nmeters; mi++) {
+                if (p0->meters[mi].col <= 0) continue;
+                char tok[24];
+                int tl = snprintf(tok, sizeof(tok), "|%d/%d", p0->meters[mi].beats, p0->meters[mi].beat_type);
+                memcpy(hzone + p0->meters[mi].col, tok, (size_t)tl);
+            }
+            hzone[hz_len] = '\0';
+            emit_line(fp, ghead, mw, hzone);
+            free(hzone);
+        } else {
+            emit_line(fp, ghead, mw, "");
+        }
+    }
 
     for (int i = 0; i < npick; i++) {
         char meta[192];
@@ -692,7 +849,36 @@ int main(int argc, char **argv) {
 
     for (int i = 0; i < npick; i++) row_free(&rows[i]);
     free(rows); free(picked); free(xml);
-    for (int i = 0; i < sc.nparts; i++) free(sc.parts[i].ev);
-    free(sc.parts);
+    score_free_mx(&sc);
     return 0;
 }
+
+#ifndef TYMP_LIB_MODE
+static void usage(const char *a0) {
+    fprintf(stderr,
+        "用法: %s <输入.musicxml> [输出.tymp] [-p 1,2,...] [-v]\n"
+        "  -p  选择声部(按 <part-list> 顺序,1 基;可重复);缺省 = 全部声部\n"
+        "  -v  打印逐音解析信息\n", a0);
+}
+
+int main(int argc, char **argv) {
+    const char *in = NULL, *out = NULL;
+    char parts_buf[1024] = {0};
+    int verbose = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { usage(argv[0]); return 0; }
+        else if (!strcmp(argv[i], "-v")) verbose = 1;
+        else if (!strcmp(argv[i], "-p") && i + 1 < argc) {
+            const char *s = argv[++i];
+            size_t cur = strlen(parts_buf);
+            if (cur > 0 && cur + 1 < sizeof(parts_buf)) { parts_buf[cur++] = ','; parts_buf[cur] = '\0'; }
+            snprintf(parts_buf + cur, sizeof(parts_buf) - cur, "%s", s);
+        } else if (!in) in = argv[i];
+        else if (!out) out = argv[i];
+        else { usage(argv[0]); return 1; }
+    }
+    if (!in) { usage(argv[0]); return 1; }
+    return tymp_musicxml_to_tymp_file(in, out, parts_buf[0] ? parts_buf : NULL, verbose);
+}
+#endif /* TYMP_LIB_MODE */

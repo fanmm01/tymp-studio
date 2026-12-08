@@ -1,0 +1,211 @@
+/**
+ * Multi-server profile manager & pairing string parser for Tymp Studio mobile/PWA.
+ * Supports 3 explicit engine modes:
+ *   - 'hybrid'  (Online sync + local WASM 0ms AST + offline syncOutbox replay + remote AI/MS4/SV2)
+ *   - 'remote'  (Direct self-hosted server browsing/editing + optional local WASM AST acceleration)
+ *   - 'offline' (Pure local standalone mode — OPFS/IDB/Capacitor Documents + C99 WASM)
+ */
+import { isCapacitorNative, secureGet, secureRemove, secureSet } from '../platform/mobileBridge';
+
+export type EngineMode = 'hybrid' | 'remote' | 'offline';
+
+export interface ServerProfile {
+  id: string;
+  name: string;
+  url: string; // e.g. "https://music.example.com" or "http://192.168.1.20:8765"
+  authKind: 'none' | 'bearer';
+  useWasmAccel?: boolean;
+  lastPingMs?: number;
+  lastCapabilities?: {
+    ms4: boolean;
+    sf: boolean;
+    agy: boolean;
+    sv2: boolean;
+    svpC: boolean;
+  };
+  lastConnectedAt?: string;
+}
+
+export interface PingResult {
+  ok: boolean;
+  latencyMs: number;
+  authEnabled: boolean;
+  authenticated: boolean;
+  version?: string;
+  capabilities?: {
+    ms4: boolean;
+    sf: boolean;
+    agy: boolean;
+    sv2: boolean;
+    svpC: boolean;
+  };
+  error?: string;
+}
+
+export interface EngineSettings {
+  mode: EngineMode;
+  activeServerId: string | null;
+  useWasmAccelInRemote: boolean;
+  profiles: ServerProfile[];
+}
+
+const STORAGE_KEY = 'tymp_studio_engine_settings_v1';
+
+function defaultMode(): EngineMode {
+  if (typeof window === 'undefined') return 'remote';
+  if (isCapacitorNative()) return 'offline'; // starts instantly offline until user pairs a server!
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return 'offline';
+  return 'remote';
+}
+
+export function loadEngineSettings(): EngineSettings {
+  const fallback: EngineSettings = {
+    mode: defaultMode(),
+    activeServerId: null,
+    useWasmAccelInRemote: false,
+    profiles: [],
+  };
+  if (typeof localStorage === 'undefined') return fallback;
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return fallback;
+    const p = JSON.parse(raw) as Partial<EngineSettings>;
+    return {
+      mode: p.mode === 'hybrid' || p.mode === 'remote' || p.mode === 'offline' ? p.mode : fallback.mode,
+      activeServerId: typeof p.activeServerId === 'string' ? p.activeServerId : null,
+      useWasmAccelInRemote: Boolean(p.useWasmAccelInRemote),
+      profiles: Array.isArray(p.profiles) ? p.profiles : [],
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export function saveEngineSettings(next: EngineSettings): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+  } catch { /* ignore */ }
+}
+
+export function normalizeServerUrl(raw: string): string {
+  let u = raw.trim().replace(/\/+$/, '');
+  if (!u) return '';
+  if (!/^https?:\/\//i.test(u)) {
+    const isPrivate =
+      /^(localhost|127\.|10\.|192\.168\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(u);
+    u = (isPrivate ? 'http://' : 'https://') + u;
+  }
+  return u;
+}
+
+/**
+ * Parses a QR / pasted connection string in any of 3 formats:
+ *   1. `tymp://pair?url=https://...&token=...&name=...`
+ *   2. JSON `{"url":"...","token":"...","name":"..."}`
+ *   3. Bare URL `https://host:8765`
+ */
+export function parsePairingString(raw: string): { name?: string; url: string; token?: string } | null {
+  const s = raw.trim();
+  if (!s) return null;
+  if (s.startsWith('{')) {
+    try {
+      const j = JSON.parse(s) as { url?: string; token?: string; name?: string };
+      if (j.url) {
+        return { url: normalizeServerUrl(j.url), token: j.token?.trim(), name: j.name?.trim() };
+      }
+    } catch {
+      return null;
+    }
+  }
+  if (/^tymp:\/\/pair/i.test(s)) {
+    try {
+      const u = new URL(s.replace(/^tymp:/i, 'https:'));
+      const target = u.searchParams.get('url') || '';
+      if (!target) return null;
+      return {
+        url: normalizeServerUrl(target),
+        token: u.searchParams.get('token')?.trim() || undefined,
+        name: u.searchParams.get('name')?.trim() || undefined,
+      };
+    } catch {
+      return null;
+    }
+  }
+  return { url: normalizeServerUrl(s) };
+}
+
+export async function saveProfileToken(profileId: string, token: string): Promise<void> {
+  if (!token) await secureRemove(`srv_tok_${profileId}`);
+  else await secureSet(`srv_tok_${profileId}`, token);
+}
+
+export async function getProfileToken(profileId: string | null): Promise<string> {
+  if (!profileId) return '';
+  return (await secureGet(`srv_tok_${profileId}`)) ?? '';
+}
+
+export async function deleteProfileToken(profileId: string): Promise<void> {
+  await secureRemove(`srv_tok_${profileId}`);
+}
+
+export async function pingServer(baseUrl: string, token = ''): Promise<PingResult> {
+  const norm = normalizeServerUrl(baseUrl);
+  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), 5000) : null;
+  try {
+    const headers: Record<string, string> = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch(`${norm}/api/v1/ping`, {
+      method: 'GET',
+      headers,
+      credentials: norm ? 'omit' : 'include',
+      signal: ctrl?.signal,
+    });
+    const latencyMs = Math.max(1, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0));
+    if (!res.ok) {
+      return { ok: false, latencyMs, authEnabled: false, authenticated: false, error: `HTTP ${res.status}` };
+    }
+    const data = (await res.json()) as {
+      ok?: boolean;
+      authEnabled?: boolean;
+      authenticated?: boolean;
+      version?: string;
+      capabilities?: PingResult['capabilities'];
+    };
+    return {
+      ok: Boolean(data.ok),
+      latencyMs,
+      authEnabled: Boolean(data.authEnabled),
+      authenticated: Boolean(data.authenticated),
+      version: data.version,
+      capabilities: data.capabilities,
+    };
+  } catch (e) {
+    const latencyMs = Math.max(1, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0));
+    return {
+      ok: false,
+      latencyMs,
+      authEnabled: false,
+      authenticated: false,
+      error: e instanceof Error ? e.message : String(e),
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function exchangePasswordForToken(baseUrl: string, secret: string): Promise<{ token: string; expiresAt: string }> {
+  const norm = normalizeServerUrl(baseUrl);
+  const res = await fetch(`${norm}/api/v1/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ secret, mode: 'token' }),
+  });
+  const j = (await res.json().catch(() => ({}))) as { ok?: boolean; token?: string; expiresAt?: string; error?: string };
+  if (!res.ok || !j.token) {
+    throw new Error(j.error || `登录失败 (HTTP ${res.status})`);
+  }
+  return { token: j.token, expiresAt: j.expiresAt || '' };
+}

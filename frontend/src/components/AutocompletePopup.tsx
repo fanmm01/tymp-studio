@@ -1,5 +1,6 @@
 import React from 'react';
 import { Volume2 } from 'lucide-react';
+import { getVisualViewportBounds } from '../hooks/useViewportMode';
 import { buildFretboardSvgData, type CompletionItem } from '../intellisense/providers';
 
 interface Props {
@@ -88,15 +89,20 @@ export const AutocompletePopup: React.FC<Props> = ({
 }) => {
   if (!items.length) return null;
   const active = items[selectedIndex] ?? items[0];
-  const popW = active?.fretboard ? 360 : 300;
-  const left = Math.max(8, Math.min(window.innerWidth - popW - 12, x));
-  const top = Math.max(50, Math.min(window.innerHeight - 280, y));
+  const vv = getVisualViewportBounds();
+  const isPhone = vv.width < 768;
+  const popW = isPhone ? Math.max(240, vv.width - 16) : active?.fretboard ? 360 : 300;
+  const left = isPhone ? 8 : Math.max(8, Math.min(vv.width - popW - 12, x));
+  const top = isPhone
+    ? Math.max(vv.offsetTop + 50, vv.offsetTop + vv.height - 236)
+    : Math.max(vv.offsetTop + 50, Math.min(vv.offsetTop + vv.height - 280, y));
 
   return (
     <div
       className="floating-pop"
       style={{ left, top, width: popW, display: 'flex' }}
       onMouseDown={(e) => e.preventDefault()}
+      onPointerDown={(e) => e.stopPropagation()}
     >
       <div style={{ flex: 1, maxHeight: 248, overflowY: 'auto', padding: '4px 0' }}>
         {items.map((it, idx) => (

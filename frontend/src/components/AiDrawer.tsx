@@ -3,6 +3,7 @@ import {
   Check,
   OctagonX,
   Play,
+  RefreshCw,
   RotateCcw,
   Send,
   Shield,
@@ -12,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import type { PermissionMode } from '../api/types';
+import { selectionSummary } from '../editor/selectionModel';
 import { useStudioStore } from '../store/studioStore';
 
 const QUICK_CHIPS = [
@@ -57,6 +59,12 @@ export const AiDrawer: React.FC = () => {
   const setPermissionMode = useStudioStore((s) => s.setPermissionMode);
   const aiModel = useStudioStore((s) => s.aiModel);
   const setAiModel = useStudioStore((s) => s.setAiModel);
+  const aiModels = useStudioStore((s) => s.aiModels);
+  const aiDefaultModel = useStudioStore((s) => s.aiDefaultModel);
+  const aiLastUsedModel = useStudioStore((s) => s.aiLastUsedModel);
+  const aiModelsLoading = useStudioStore((s) => s.aiModelsLoading);
+  const aiModelsError = useStudioStore((s) => s.aiModelsError);
+  const loadAiModels = useStudioStore((s) => s.loadAiModels);
   const aiEffort = useStudioStore((s) => s.aiEffort);
   const setAiEffort = useStudioStore((s) => s.setAiEffort);
   const sv2AutoPush = useStudioStore((s) => s.sv2AutoPush);
@@ -76,9 +84,17 @@ export const AiDrawer: React.FC = () => {
   const setActiveDiffTurn = useStudioStore((s) => s.setActiveDiffTurn);
   const auditionDiff = useStudioStore((s) => s.auditionDiff);
   const setModal = useStudioStore((s) => s.setModal);
+  const selections = useStudioStore((s) => s.selections);
+  const ast = useStudioStore((s) => s.ast);
 
   const [input, setInput] = useState('');
+  const [ignoreSelChip, setIgnoreSelChip] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
+
+  const selLabel = selectionSummary(selections, ast);
+  useEffect(() => {
+    setIgnoreSelChip(false);
+  }, [selLabel]);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -86,14 +102,41 @@ export const AiDrawer: React.FC = () => {
     }
   }, [messages, proposals, turns]);
 
+  useEffect(() => {
+    if (rightTab === 'ai' && system?.ai.hasAgy) {
+      void loadAiModels(false);
+    }
+  }, [rightTab, system?.ai.hasAgy, loadAiModels]);
+
   if (rightTab !== 'ai') return null;
   const pm = PERM_META[permissionMode];
+
+  const formatModelName = (id: string) => {
+    const found = aiModels.find((m) => m.id === id);
+    if (found && found.name && found.name !== found.id) {
+      return `${found.name} (${found.id})`;
+    }
+    return id;
+  };
+  const hasSelectedInList = !aiModel || aiModels.some((m) => m.id === aiModel);
+  const activeRunMsg = activeTurnId ? messages.find((m) => m.role === 'ai' && m.turnId === activeTurnId) : undefined;
+  const effectiveModelId = activeRunMsg?.model || aiModel || aiLastUsedModel || aiDefaultModel;
+  const effectiveModelSource = activeRunMsg?.model
+    ? '运行中'
+    : aiModel
+      ? '已指定'
+      : aiLastUsedModel
+        ? '最近实际调用'
+        : aiDefaultModel
+          ? 'agy 默认配置'
+          : '';
 
   const handleSend = () => {
     if (!input.trim() || activeTurnId) return;
     const text = input.trim();
     setInput('');
-    void sendAiPrompt(text);
+    const note = !ignoreSelChip && selLabel ? selLabel : undefined;
+    void sendAiPrompt(text, note);
   };
 
   return (
@@ -146,16 +189,42 @@ export const AiDrawer: React.FC = () => {
 
         <div style={{ fontSize: 10.5, color: 'var(--text-secondary)', lineHeight: 1.35 }}>{pm.desc}</div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          <select className="sel-compact" style={{ flex: 1 }} value={aiModel} onChange={(e) => setAiModel(e.target.value)}>
-            <option value="flash_lite">flash_lite（极速）</option>
-            <option value="flash">flash（均衡）</option>
-            <option value="pro">pro（深度编曲）</option>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+          <select
+            className="sel-compact"
+            style={{ flex: 1, minWidth: 0 }}
+            value={aiModel}
+            aria-label="AI 模型选择"
+            onChange={(e) => setAiModel(e.target.value)}
+          >
+            <option value="">
+              {aiDefaultModel
+                ? `默认 (${formatModelName(aiDefaultModel)})`
+                : aiLastUsedModel
+                  ? `默认 (上次: ${aiLastUsedModel})`
+                  : '默认 (由 agy 自动决定)'}
+            </option>
+            {!hasSelectedInList && <option value={aiModel}>{aiModel}</option>}
+            {aiModels.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id}
+              </option>
+            ))}
           </select>
+          <button
+            className="btn btn-icon btn-sm"
+            style={{ width: 24, height: 24, flexShrink: 0 }}
+            title="刷新服务端 agy models 真实可用模型列表"
+            disabled={aiModelsLoading || !system?.ai.hasAgy}
+            onClick={() => void loadAiModels(true)}
+          >
+            <RefreshCw size={11} className={aiModelsLoading ? 'spin' : undefined} />
+          </button>
           <select className="sel-compact" value={aiEffort} onChange={(e) => setAiEffort(e.target.value)}>
             <option value="low">低思考</option>
             <option value="medium">中思考</option>
             <option value="high">高思考</option>
+            <option value="xhigh">超高思考</option>
             <option value="max">极限</option>
           </select>
           <label
@@ -166,6 +235,41 @@ export const AiDrawer: React.FC = () => {
             SV2直推
           </label>
         </div>
+
+        <div
+          data-testid="ai-effective-model"
+          style={{
+            fontSize: 10,
+            color: 'var(--text-muted)',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 5,
+            flexWrap: 'wrap',
+            lineHeight: 1.3,
+          }}
+        >
+          <span>当前实际模型:</span>
+          {effectiveModelId ? (
+            <>
+              <code style={{ fontFamily: 'var(--font-mono)', color: 'var(--text-primary)', fontSize: 10 }}>
+                {formatModelName(effectiveModelId)}
+              </code>
+              {effectiveModelSource && <span className="badge badge-info">{effectiveModelSource}</span>}
+            </>
+          ) : aiModelsLoading ? (
+            <span>正在读取 agy models…</span>
+          ) : (
+            <span>由 agy CLI 默认决定（发送后回显真实模型）</span>
+          )}
+          {aiModels.length > 0 && (
+            <span style={{ marginLeft: 'auto', opacity: 0.75 }}>{aiModels.length} 个可用</span>
+          )}
+        </div>
+        {aiModelsError && system?.ai.hasAgy && (
+          <div style={{ fontSize: 10, color: 'var(--warn)', lineHeight: 1.3 }}>
+            模型列表获取提示: {aiModelsError}
+          </div>
+        )}
 
         {permissionMode === 'host-unrestricted' && auth?.authEnabled && auth.elevated && (
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 10, color: 'var(--danger)' }}>
@@ -237,10 +341,15 @@ export const AiDrawer: React.FC = () => {
               opacity: t.rolledBack ? 0.55 : 1,
             }}
           >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 4, marginBottom: 4 }}>
               <span className={`badge ${t.permission === 'host-unrestricted' ? 'badge-danger' : 'badge-warn'}`}>
                 {t.rolledBack ? '已回滚' : `已自动写入 (${t.permission === 'host-unrestricted' ? 'FULL' : 'AUTO'})`}
               </span>
+              {t.model && (
+                <code style={{ fontSize: 9.5, color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {t.model}
+                </code>
+              )}
               <button
                 className="btn btn-sm"
                 style={{ height: 20, fontSize: 10 }}
@@ -293,6 +402,11 @@ export const AiDrawer: React.FC = () => {
 
         {messages.map((m) => (
           <div key={m.id} className={`chat-msg ${m.role}`}>
+            {m.role === 'ai' && m.model && (
+              <div style={{ fontSize: 9.5, color: 'var(--text-muted)', marginBottom: 3, fontFamily: 'var(--font-mono)' }}>
+                model: {m.model}
+              </div>
+            )}
             {m.thoughts.length > 0 && (
               <details style={{ marginBottom: 5 }}>
                 <summary style={{ cursor: 'pointer', fontSize: 10.5, color: 'var(--text-muted)' }}>
@@ -319,6 +433,35 @@ export const AiDrawer: React.FC = () => {
 
       {/* Input / Kill Switch Footer */}
       <div style={{ padding: 8, borderTop: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+        {!ignoreSelChip && selLabel && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 6,
+              padding: '3px 7px',
+              borderRadius: 6,
+              fontSize: 10.5,
+              background: 'rgba(99,102,241,0.14)',
+              border: '1px solid rgba(99,102,241,0.35)',
+              color: 'var(--text-primary)',
+              fontFamily: 'var(--font-mono)',
+            }}
+          >
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              附带选区: {selLabel}
+            </span>
+            <button
+              className="btn btn-icon btn-sm"
+              style={{ width: 16, height: 16, padding: 0 }}
+              title="本次不附带选区"
+              onClick={() => setIgnoreSelChip(true)}
+            >
+              <X size={10} />
+            </button>
+          </div>
+        )}
         <textarea
           rows={3}
           placeholder="输入编曲指令… (Ctrl+Enter 发送)"

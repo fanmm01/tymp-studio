@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"tymp-studio/internal/ai"
+	"tymp-studio/internal/app"
 	"tymp-studio/internal/converter"
 	"tymp-studio/internal/engine"
 	"tymp-studio/internal/jianpu"
@@ -102,5 +105,90 @@ func TestEngineSvpJianpuAndPermissions(t *testing.T) {
 	aWs, err := ai.BuildAgyArgs(ai.ChatRequest{Permission: ai.PermWorkspaceAuto}, cfgNoFull, "")
 	if err != nil || !strings.Contains(strings.Join(aWs, " "), "--mode auto --sandbox") {
 		t.Fatalf("unexpected workspace-auto args: %v err=%v", aWs, err)
+	}
+}
+
+func TestEmptyVoiceSlotsToolsAndImportGuards(t *testing.T) {
+	eng := engine.New("../../core")
+	defer eng.Close()
+	ctx := context.Background()
+
+	// 1) Newly generated empty score MUST expose Melody + Harmony + Piano empty slots in JSON-AST
+	newTxt := engine.GenerateNewScore(engine.NewScoreSpec{
+		Title: "圈", Author: "Tester", Key: "C", Beats: 6, BeatType: 8, Tempo: 112,
+		Accu: 4, Measures: 8, Harmonies: 1, MelodyOct: 4,
+		Instruments: []engine.NewInstSpec{{ID: "PNO", Name: "Acoustic Grand Piano", Program: 1, Octave: 4}},
+	})
+	raw, err := eng.ParseAST(ctx, newTxt, false)
+	if err != nil {
+		t.Fatalf("ParseAST on new score failed: %v", err)
+	}
+	var ast struct {
+		Groups []struct {
+			Index           int `json:"index"`
+			HeadLine        int `json:"headLine"`
+			TailLine        int `json:"tailLine"`
+			AccompSplitLine int `json:"accompSplitLine"`
+		} `json:"groups"`
+		Voices []struct {
+			Index      int   `json:"index"`
+			Line       int   `json:"line"`
+			IsMelody   bool  `json:"isMelody"`
+			IsHarmony  bool  `json:"isHarmony"`
+			IsAccomp   bool  `json:"isAccomp"`
+			IsEmpty    bool  `json:"isEmpty"`
+			AuxAbove   []int `json:"auxAboveLines"`
+			LyricLines []int `json:"lyricLines"`
+		} `json:"voices"`
+	}
+	if err := json.Unmarshal(raw, &ast); err != nil {
+		t.Fatalf("invalid AST JSON: %v", err)
+	}
+	if len(ast.Voices) != 3 {
+		t.Fatalf("expected 3 empty voice slots (melody+harmony+PNO), got %d: %+v", len(ast.Voices), ast.Voices)
+	}
+	if !ast.Voices[0].IsMelody || !ast.Voices[0].IsEmpty || len(ast.Voices[0].AuxAbove) == 0 || len(ast.Voices[0].LyricLines) == 0 {
+		t.Fatalf("expected melody slot with aux & lyrics, got %+v", ast.Voices[0])
+	}
+	if !ast.Voices[1].IsHarmony || !ast.Voices[2].IsAccomp {
+		t.Fatalf("expected harmony then accomp slots, got %+v", ast.Voices)
+	}
+
+	// 2) tympTools add-group must NOT duplicate (-PNO- across all 3 rows, and all 4 subcommands must succeed
+	gTxt, _, err := eng.RunToolOnText(ctx, newTxt, "add-group")
+	if err != nil {
+		t.Fatalf("add-group failed: %v", err)
+	}
+	if cnt := strings.Count(gTxt, "(-PNO-"); cnt != 1 {
+		t.Fatalf("expected exactly 1 (-PNO- line in added group, got %d:\n%s", cnt, gTxt)
+	}
+	if _, _, err := eng.RunToolOnText(ctx, newTxt, "remeter", "1", "3/4"); err != nil {
+		t.Fatalf("remeter failed: %v", err)
+	}
+	if _, _, err := eng.RunToolOnText(ctx, newTxt, "add-accomp", "16", "-id", "STR", "-name", "String Ensemble 1", "-oct", "4"); err != nil {
+		t.Fatalf("add-accomp failed: %v", err)
+	}
+	if _, _, err := eng.RunToolOnText(ctx, newTxt, "add-harmony", "12", "-melody", "-oct", "5"); err != nil {
+		t.Fatalf("add-harmony -melody failed: %v", err)
+	}
+
+	// 3) ImportLocalFile rejects 0-byte files and imports non-empty scores cleanly
+	ws := t.TempDir()
+	svc, err := app.NewService(app.Options{WorkspaceDir: ws, CoreDir: "../../core", IsDesktop: true})
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer svc.Close()
+
+	zeroF := filepath.Join(t.TempDir(), "empty.txt")
+	_ = os.WriteFile(zeroF, nil, 0o644)
+	if _, err := svc.ImportLocalFile(ctx, zeroF, "", ""); err == nil {
+		t.Fatalf("expected 0-byte ImportLocalFile rejection")
+	}
+	goodF := filepath.Join(t.TempDir(), "测试&曲.txt")
+	_ = os.WriteFile(goodF, []byte(newTxt), 0o644)
+	imp, err := svc.ImportLocalFile(ctx, goodF, "", "")
+	if err != nil || imp.File.Content != newTxt {
+		t.Fatalf("ImportLocalFile failed: err=%v len=%d", err, len(imp.File.Content))
 	}
 }

@@ -454,6 +454,46 @@ void free_instruments(Instrument *instruments, int numofAcco) {
     free(instruments);
 }
 
+/* 库模式：直接写入指定 out_path（不拼接 __FILE__ 目录），供 WASM / 嵌入式调用 */
+int tymp_newfile_generate(const char *out_path, const char *title, const char *author,
+                          const char *keyroot, int num, int den, double speed,
+                          int numofHarm, int numofAcco, int numofLines, int accuracy) {
+    if (!out_path || !out_path[0]) return -1;
+    timesign ts;
+    ts.num = num > 0 ? num : 4;
+    ts.den = den > 0 ? den : 4;
+    if (speed <= 0) speed = 120.0;
+    if (numofHarm < 0) numofHarm = 0;
+    if (numofAcco < 1) numofAcco = 1;
+    if (numofLines < 0) numofLines = 0;
+    if (accuracy <= 0) accuracy = 4;
+
+    Instrument *instruments = (Instrument *)calloc((size_t)numofAcco, sizeof(Instrument));
+    if (!instruments) return -1;
+    FILE *fp = fopen(out_path, "wb");
+    if (!fp) {
+        free(instruments);
+        return -1;
+    }
+    const char *t = (title && title[0]) ? title : "Untitled Score";
+    const char *a = (author && author[0]) ? author : "Composer";
+    char kr[16];
+    snprintf(kr, sizeof(kr), "%s", (keyroot && keyroot[0]) ? keyroot : "C");
+
+    fprintf(fp, "%s by %s\ninstruments:", t, a);
+    for (int i = 0; i < numofAcco; i++) {
+        instruments[i] = MakeDefaultInstrument(i);
+        fprintf(fp, "%s ", instruments[i].score_part_id);
+    }
+    fprintf(fp, "\n");
+    new_firstLine(fp, kr, ts, speed, numofHarm, numofAcco, numofLines, accuracy, 38, instruments);
+    newline_nonFirst(fp, numofLines, ts, 18, numofHarm, numofAcco, accuracy, instruments);
+    fclose(fp);
+    free_instruments(instruments, numofAcco);
+    return 0;
+}
+
+#ifndef TYMP_LIB_MODE
 /* ---------- 输入助手：保证读入合法的值，非法输入重新提示 ---------- */
 static void ask_int(const char *prompt, int *out) {
     for (;;) {
@@ -640,3 +680,4 @@ int main() {
     free_basic_buffers(filename, title, author, keyroot);
     return 0;
 }
+#endif /* TYMP_LIB_MODE */

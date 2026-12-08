@@ -17,13 +17,67 @@ import (
 	"time"
 )
 
+// daemonProc holds immutable pipes for one persistent `tymp2musicxml -daemon` child so
+// I/O goroutines never race with Engine.daemon resets on cancel/timeout.
+type daemonProc struct {
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
+	stdoutPipe io.ReadCloser
+	stdout     *bufio.Reader
+	stderr     *tailBuffer
+}
+
+func (d *daemonProc) shutdown() {
+	if d == nil {
+		return
+	}
+	if d.stdin != nil {
+		_ = d.stdin.Close()
+	}
+	if d.stdoutPipe != nil {
+		_ = d.stdoutPipe.Close()
+	}
+	if d.cmd != nil && d.cmd.Process != nil {
+		_ = d.cmd.Process.Kill()
+	}
+}
+
+func (d *daemonProc) wait() {
+	if d != nil && d.cmd != nil {
+		_ = d.cmd.Wait()
+	}
+}
+
+func (d *daemonProc) stderrString() string {
+	if d == nil || d.stderr == nil {
+		return ""
+	}
+	return strings.TrimSpace(d.stderr.String())
+}
+
+// ValidateMeter enforces the fixed 1/16 column grid invariant across Go & C entry points:
+// den in {1,2,4,8,16,32}, 1 <= num <= 64, and (16 * num) % den == 0 (rejects e.g. 5/32 = 2.5 cols).
+func ValidateMeter(beats, beatType int) error {
+	if beats < 1 || beats > 64 {
+		return fmt.Errorf("无效拍号分子 %d（须在 1..64 之间）", beats)
+	}
+	switch beatType {
+	case 1, 2, 4, 8, 16, 32:
+	default:
+		return fmt.Errorf("无效拍号分母 %d（仅支持 1/2/4/8/16/32）", beatType)
+	}
+	if (16*beats)%beatType != 0 {
+		return fmt.Errorf("拍号 %d/%d 每小节为 %.1f 列，当前 1/16 网格仅支持整数列拍号（如偶数分子 /32 或改用 /16）",
+			beats, beatType, 16.0*float64(beats)/float64(beatType))
+	}
+	return nil
+}
+
 type Engine struct {
 	coreDir string
 
 	mu     sync.Mutex
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout *bufio.Reader
+	daemon *daemonProc
 
 	instOnce sync.Once
 	instJSON json.RawMessage
@@ -60,6 +114,9 @@ func binName(base string) string {
 }
 
 func FindCoreDir(hint string) string {
+	if strings.EqualFold(strings.TrimSpace(hint), "none") {
+		return ""
+	}
 	candidates := []string{hint}
 	if exe, err := os.Executable(); err == nil {
 		ed := filepath.Dir(exe)
@@ -96,69 +153,120 @@ func New(coreDir string) *Engine {
 }
 
 func (e *Engine) BinPath(base string) string {
+	if e.coreDir == "" {
+		return ""
+	}
 	return filepath.Join(e.coreDir, binName(base))
 }
 
-func (e *Engine) startDaemonLocked() error {
-	if e.cmd != nil && e.cmd.Process != nil {
-		return nil
+// HasCore reports whether the primary C99 parser binary is present without spawning a daemon.
+func (e *Engine) HasCore() bool {
+	if e == nil || e.coreDir == "" {
+		return false
+	}
+	_, err := os.Stat(e.BinPath("tymp2musicxml"))
+	return err == nil
+}
+
+func (e *Engine) startDaemonLocked() (*daemonProc, error) {
+	if e.daemon != nil && e.daemon.cmd != nil && e.daemon.cmd.Process != nil {
+		return e.daemon, nil
 	}
 	exe := e.BinPath("tymp2musicxml")
 	if _, err := os.Stat(exe); err != nil {
-		return fmt.Errorf("missing C core binary %s: %w", exe, err)
+		return nil, fmt.Errorf("missing C core binary %s: %w", exe, err)
 	}
 	cmd := exec.Command(exe, "-daemon")
 	hideWindow(cmd)
 	in, err := cmd.StdinPipe()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	out, err := cmd.StdoutPipe()
 	if err != nil {
-		in.Close()
-		return err
+		_ = in.Close()
+		return nil, err
 	}
-	cmd.Stderr = io.Discard
+	tb := &tailBuffer{limit: 4096}
+	cmd.Stderr = tb
 	if err := cmd.Start(); err != nil {
-		in.Close()
-		return err
+		_ = in.Close()
+		_ = out.Close()
+		return nil, err
 	}
-	e.cmd = cmd
-	e.stdin = in
-	e.stdout = bufio.NewReaderSize(out, 1<<20)
-	return nil
+	dp := &daemonProc{
+		cmd:        cmd,
+		stdin:      in,
+		stdoutPipe: out,
+		stdout:     bufio.NewReaderSize(out, 1<<20),
+		stderr:     tb,
+	}
+	e.daemon = dp
+	return dp, nil
 }
 
-func (e *Engine) resetDaemonLocked() {
-	if e.stdin != nil {
-		_ = e.stdin.Close()
-		e.stdin = nil
+func (e *Engine) resetDaemonLocked(dp *daemonProc, done <-chan struct{}) {
+	if dp == nil {
+		dp = e.daemon
 	}
-	if e.cmd != nil {
-		if e.cmd.Process != nil {
-			_ = e.cmd.Process.Kill()
+	if dp == e.daemon {
+		e.daemon = nil
+	}
+	if dp == nil {
+		return
+	}
+	dp.shutdown()
+	if done != nil {
+		// Wait for in-flight I/O goroutine to observe closed pipe and exit before reaping cmd
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
 		}
-		_ = e.cmd.Wait()
-		e.cmd = nil
 	}
-	e.stdout = nil
+	dp.wait()
+}
+
+type tailBuffer struct {
+	mu    sync.Mutex
+	buf   []byte
+	limit int
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > t.limit {
+		t.buf = append([]byte(nil), t.buf[len(t.buf)-t.limit:]...)
+	}
+	return len(p), nil
+}
+
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return string(t.buf)
 }
 
 func (e *Engine) Close() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.stdin != nil {
-		_, _ = io.WriteString(e.stdin, "-1 0\n")
+	if e.daemon != nil && e.daemon.stdin != nil {
+		_, _ = io.WriteString(e.daemon.stdin, "-1 0\n")
 	}
-	e.resetDaemonLocked()
+	e.resetDaemonLocked(e.daemon, nil)
 }
 
 // ParseAST sends raw UTF-8 .tymp text to the persistent C daemon and returns raw JSON AST.
 func (e *Engine) ParseAST(ctx context.Context, text string, nolyrics bool) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for attempt := 0; attempt < 2; attempt++ {
-		if err := e.startDaemonLocked(); err != nil {
+		dp, err := e.startDaemonLocked()
+		if err != nil {
 			return nil, err
 		}
 		nl := 0
@@ -173,42 +281,60 @@ func (e *Engine) ParseAST(ctx context.Context, text string, nolyrics bool) (json
 			err  error
 		}
 		ch := make(chan resp, 1)
+		done := make(chan struct{})
+		// Capture immutable local pipe references (never read mutable e.daemon fields inside goroutine)
+		stdin := dp.stdin
+		stdout := dp.stdout
 		go func() {
-			if _, err := io.WriteString(e.stdin, hdr); err != nil {
+			defer close(done)
+			if _, err := io.WriteString(stdin, hdr); err != nil {
 				ch <- resp{err: err}
 				return
 			}
 			if len(raw) > 0 {
-				if _, err := e.stdin.Write(raw); err != nil {
+				if _, err := stdin.Write(raw); err != nil {
 					ch <- resp{err: err}
 					return
 				}
 			}
-			line, err := e.stdout.ReadBytes('\n')
+			line, err := stdout.ReadBytes('\n')
 			ch <- resp{line: line, err: err}
 		}()
 
-		timer := time.NewTimer(5 * time.Second)
+		timer := time.NewTimer(15 * time.Second)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			e.resetDaemonLocked()
+			e.resetDaemonLocked(dp, done)
 			return nil, ctx.Err()
 		case <-timer.C:
-			e.resetDaemonLocked()
+			detail := dp.stderrString()
+			e.resetDaemonLocked(dp, done)
+			if detail != "" {
+				return nil, fmt.Errorf("C core AST parse timed out (%s)", detail)
+			}
 			return nil, errors.New("C core AST parse timed out")
 		case r := <-ch:
 			timer.Stop()
+			<-done
 			if r.err != nil {
-				e.resetDaemonLocked()
+				detail := dp.stderrString()
+				e.resetDaemonLocked(dp, nil)
 				if attempt == 0 {
 					continue
+				}
+				if detail != "" {
+					return nil, fmt.Errorf("C core daemon failed: %w (%s)", r.err, detail)
 				}
 				return nil, fmt.Errorf("C core daemon failed: %w", r.err)
 			}
 			trimmed := bytes.TrimSpace(r.line)
 			if len(trimmed) == 0 || trimmed[0] != '{' {
-				e.resetDaemonLocked()
+				detail := dp.stderrString()
+				e.resetDaemonLocked(dp, nil)
+				if detail != "" {
+					return nil, fmt.Errorf("invalid AST response from C core (%s)", detail)
+				}
 				return nil, fmt.Errorf("invalid AST response from C core")
 			}
 			return json.RawMessage(trimmed), nil

@@ -13,4 +13,17 @@ describe('lossless .tymp text-first round-trip', () => {
     expect(joinDocLines(splitDocLines(orig))).toBe(orig);
     expect(applyTransactionText(orig, [])).toBe(orig);
   });
+
+  it('inserts Space Notepad-style pushing subsequent characters right by 1 column', () => {
+    const orig = 'LV||123';
+    const out = applyTransactionText(orig, [
+      { kind: 'splice_music', line: 1, start: 1, deleteCount: 0, insert: ' ', headWidth: 2 },
+    ]);
+    expect(out).toBe('LV||1 23');
+    // On virtual whitespace past EOL, pads and appends 1 space
+    const out2 = applyTransactionText('LV||1', [
+      { kind: 'splice_music', line: 1, start: 3, deleteCount: 0, insert: ' ', headWidth: 2 },
+    ]);
+    expect(out2).toBe('LV||1   ');
+  });
 });

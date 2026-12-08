@@ -59,10 +59,18 @@ const COMMON_VOICINGS: { name: string; frets: string }[] = [
 ];
 
 const DIRECTIVES: { tok: string; detail: string; badge: string }[] = [
-  { tok: '|4/4', detail: '4/4 拍（每小节 16 列）', badge: '拍号' },
-  { tok: '|3/4', detail: '3/4 拍（每小节 12 列）', badge: '拍号' },
-  { tok: '|6/8', detail: '6/8 拍（每小节 12 列）', badge: '拍号' },
-  { tok: '|2/4', detail: '2/4 拍（每小节 8 列）', badge: '拍号' },
+  { tok: '|4/4', detail: '4/4 拍（每小节 16 列，中途改拍号）', badge: '拍号' },
+  { tok: '|3/4', detail: '3/4 拍（每小节 12 列，中途改拍号）', badge: '拍号' },
+  { tok: '|2/4', detail: '2/4 拍（每小节 8 列，中途改拍号）', badge: '拍号' },
+  { tok: '|6/4', detail: '6/4 拍（每小节 24 列，中途改拍号）', badge: '拍号' },
+  { tok: '|5/4', detail: '5/4 拍（每小节 20 列，不规则拍号）', badge: '拍号' },
+  { tok: '|7/8', detail: '7/8 拍（每小节 14 列，如《天堂漫游舞》）', badge: '拍号' },
+  { tok: '|6/8', detail: '6/8 拍（每小节 12 列，复二拍子）', badge: '拍号' },
+  { tok: '|3/8', detail: '3/8 拍（每小节 6 列）', badge: '拍号' },
+  { tok: '|5/8', detail: '5/8 拍（每小节 10 列，不规则拍号）', badge: '拍号' },
+  { tok: '|9/8', detail: '9/8 拍（每小节 18 列，复三拍子）', badge: '拍号' },
+  { tok: '|12/8', detail: '12/8 拍（每小节 24 列，复四拍子）', badge: '拍号' },
+  { tok: '|2/2', detail: '2/2 拍（每小节 16 列，二二拍）', badge: '拍号' },
   { tok: '|=C', detail: 'C 大调', badge: '调号' },
   { tok: '|=G', detail: 'G 大调 (1♯)', badge: '调号' },
   { tok: '|=D', detail: 'D 大调 (2♯)', badge: '调号' },

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
   Code2,
@@ -7,28 +7,93 @@ import {
   Layers,
   Lock,
   Play,
+  Plus,
   Volume2,
   VolumeX,
   X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { api, subscribeEvents } from './api/client';
+import { api, engineController, isWailsDesktop, subscribeEvents, type EngineMode } from './api/client';
+import { audioEngine } from './audio/AudioEngine';
 import { OctaveGridEditor } from './canvas/OctaveGridEditor';
+import type { TouchSelectMode } from './canvas/touchGestureController';
 import { AiDrawer } from './components/AiDrawer';
 import { BottomDrawer } from './components/BottomDrawer';
 import { LeftSidebar } from './components/LeftSidebar';
+import { MobileNotationKeypad } from './components/MobileNotationKeypad';
 import { LoginScreen, StudioModals } from './components/Modals';
 import { RawSplitPane } from './components/RawSplitPane';
 import { TopBar } from './components/TopBar';
 import { colToMeasureBeat } from './editor/beatNavigation';
+import { selectionStats } from './editor/selectionModel';
+import { useViewportMode } from './hooks/useViewportMode';
+import { keepAwake, registerOpenWithHandler, syncNativeStatusBar } from './platform/mobileBridge';
 import { useStudioStore } from './store/studioStore';
 
-export const App: React.FC = () => {
+class ErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { err: Error | null }
+> {
+  state: { err: Error | null } = { err: null };
+  static getDerivedStateFromError(err: Error) {
+    return { err };
+  }
+  render() {
+    if (this.state.err) {
+      return (
+        <div style={{ padding: 32, color: 'var(--text-primary)', background: 'var(--bg-frame)', height: '100%', display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <h2 style={{ margin: 0, color: 'var(--danger)' }}>Tymp Studio 界面渲染异常</h2>
+          <pre style={{ background: 'var(--bg-input)', padding: 12, borderRadius: 8, overflow: 'auto', fontSize: 12 }}>
+            {this.state.err.message}
+            {'\n'}
+            {this.state.err.stack}
+          </pre>
+          <button
+            className="btn btn-primary"
+            style={{ width: 160 }}
+            onClick={() => this.setState({ err: null })}
+          >
+            尝试恢复界面
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+const StudioInner: React.FC = () => {
+  const viewport = useViewportMode();
+  const isPhone = viewport.layoutTier === 'phone';
+  const isTablet = viewport.layoutTier === 'tablet';
+  const isOverlayTier = isPhone || isTablet;
+  const [touchSelectMode, setTouchSelectMode] = useState<TouchSelectMode>('normal');
+  const [keypadCollapsed, setKeypadCollapsed] = useState(false);
+  const [engineMode, setEngineMode] = useState<EngineMode>(() => engineController.getMode());
+  const [pendingSyncCount, setPendingSyncCount] = useState(() => engineController.getPendingSyncCount());
+  const autoCollapsedRef = useRef(false);
+
+  useEffect(() => {
+    void engineController.refreshPendingCount();
+    return engineController.onChange(() => {
+      setEngineMode(engineController.getMode());
+      setPendingSyncCount(engineController.getPendingSyncCount());
+    });
+  }, []);
+
   const booted = useStudioStore((s) => s.booted);
+  const playing = useStudioStore((s) => s.playing);
+  const theme = useStudioStore((s) => s.theme);
+  const rightTab = useStudioStore((s) => s.rightTab);
+  const bottomTab = useStudioStore((s) => s.bottomTab);
+  const toggleLeft = useStudioStore((s) => s.toggleLeft);
+  const setRightTab = useStudioStore((s) => s.setRightTab);
   const auth = useStudioStore((s) => s.auth);
   const ast = useStudioStore((s) => s.ast);
   const caret = useStudioStore((s) => s.caret);
+  const selections = useStudioStore((s) => s.selections);
+  const filePath = useStudioStore((s) => s.filePath);
   const editMode = useStudioStore((s) => s.editMode);
   const pitchMode = useStudioStore((s) => s.pitchMode);
   const auxMode = useStudioStore((s) => s.auxMode);
@@ -57,12 +122,17 @@ export const App: React.FC = () => {
   const toggleTypingAudition = useStudioStore((s) => s.toggleTypingAudition);
   const setColWidth = useStudioStore((s) => s.setColWidth);
   const setBottomTab = useStudioStore((s) => s.setBottomTab);
+  const setModal = useStudioStore((s) => s.setModal);
   const refreshFiles = useStudioStore((s) => s.refreshFiles);
-  const openFile = useStudioStore((s) => s.openFile);
+  const loadOpenedResult = useStudioStore((s) => s.loadOpenedResult);
+  const guardUnsavedChanges = useStudioStore((s) => s.guardUnsavedChanges);
+  const flushPendingMeta = useStudioStore((s) => s.flushPendingMeta);
+  const handleWorkspaceChangedExternal = useStudioStore((s) => s.handleWorkspaceChangedExternal);
   const showToast = useStudioStore((s) => s.showToast);
   const acceptProposal = useStudioStore((s) => s.acceptProposal);
   const rejectProposal = useStudioStore((s) => s.rejectProposal);
   const auditionDiff = useStudioStore((s) => s.auditionDiff);
+  const requestGridFocus = useStudioStore((s) => s.requestGridFocus);
 
   const importInputRef = useRef<HTMLInputElement>(null);
 
@@ -70,26 +140,142 @@ export const App: React.FC = () => {
     void boot();
   }, [boot]);
 
+  // Collapse left & right sidebars by default on phone/tablet so canvas occupies full screen on first paint
+  useEffect(() => {
+    if (!autoCollapsedRef.current && isOverlayTier) {
+      autoCollapsedRef.current = true;
+      const st = useStudioStore.getState();
+      if (st.showLeft) st.toggleLeft();
+      if (st.rightTab !== null) st.setRightTab(null);
+    }
+  }, [isOverlayTier]);
+
+  // Auto-collapse virtual notation keypad when a physical Bluetooth/USB keyboard is used
+  useEffect(() => {
+    if (viewport.hasHardwareKeyboard) {
+      setKeypadCollapsed(true);
+    }
+  }, [viewport.hasHardwareKeyboard]);
+
+  // Keep screen awake during playback + bind MediaSession lockscreen/headset controls
+  useEffect(() => {
+    void keepAwake(playing);
+  }, [playing]);
+
+  useEffect(() => {
+    audioEngine.bindMediaSessionControls({
+      onToggle: () => useStudioStore.getState().togglePlay(),
+      onStop: () => useStudioStore.getState().stopPlay(),
+      onSeekDelta: (dCol) => {
+        const st = useStudioStore.getState();
+        st.seekPlay(Math.max(0, Math.floor(st.playCol) + dCol));
+      },
+    });
+  }, []);
+
+  // Sync mobile status bar theme color
+  useEffect(() => {
+    void syncNativeStatusBar(theme);
+  }, [theme]);
+
+  // PWA Service Worker update notification toast
+  useEffect(() => {
+    const onSw = () => {
+      showToast('检测到新版本 Tymp Studio，刷新页面即可更新', 'info');
+    };
+    window.addEventListener('tymp:sw-update', onSw);
+    return () => window.removeEventListener('tymp:sw-update', onSw);
+  }, [showToast]);
+
+  // Handle "Open With" (.tymp / .musicxml) from Android Intent / iOS Document / PWA launchQueue
+  useEffect(() => {
+    if (!booted) return;
+    return registerOpenWithHandler((name, bytes) => {
+      void (async () => {
+        try {
+          const copy = new Uint8Array(bytes.byteLength);
+          copy.set(bytes);
+          const f = new File([copy], name);
+          await flushPendingMeta();
+          const res = await api.importUpload(f);
+          await refreshFiles();
+          loadOpenedResult(res.file);
+          showToast(`已打开外部文件: ${res.file.path}`, 'success');
+        } catch (ex) {
+          showToast(`打开外部文件失败: ${ex instanceof Error ? ex.message : String(ex)}`, 'danger');
+        }
+      })();
+    });
+  }, [booted, flushPendingMeta, loadOpenedResult, refreshFiles, showToast]);
+
   useEffect(() => {
     if (!booted) return;
     if (auth?.authEnabled && !auth.authenticated) return;
     return subscribeEvents({
       onAi: (ev) => handleAiEvent(ev),
       onFileChanged: (info) => void applyExternalReload(info.path, info.source),
+      onWorkspaceChanged: (info) => void handleWorkspaceChangedExternal(info?.root ?? ''),
     });
-  }, [booted, auth?.authEnabled, auth?.authenticated, handleAiEvent, applyExternalReload]);
+  }, [booted, engineMode, auth?.authEnabled, auth?.authenticated, handleAiEvent, applyExternalReload, handleWorkspaceChangedExternal]);
 
-  // Global Ctrl+K shortcut even when canvas isn't focused
+  // Flush pending sidecar metadata and guard tab close when dirty
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      const st = useStudioStore.getState();
+      void st.flushPendingMeta({ keepalive: true });
+      if (st.dirty) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, []);
+
+  // Global shortcuts (Ctrl+K command palette + F5 / Shift+Space / Ctrl+Alt+Space play/pause)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         useStudioStore.getState().setModal('palette');
+        return;
+      }
+      const tag = (document.activeElement?.tagName || '').toLowerCase();
+      const isProxy = (document.activeElement as HTMLElement | null)?.dataset?.tympGrid === '1';
+      const inTextInput = !isProxy && (tag === 'input' || tag === 'textarea' || tag === 'select');
+      if (inTextInput) return;
+
+      const isPlayCombo =
+        e.key === 'F5' ||
+        (e.code === 'Space' && e.shiftKey && !e.ctrlKey && !e.altKey) ||
+        (e.code === 'Space' && e.ctrlKey && e.altKey);
+      if (isPlayCombo) {
+        e.preventDefault();
+        useStudioStore.getState().togglePlay();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
+
+  const handlePickImport = async () => {
+    const proceed = await guardUnsavedChanges('导入乐谱');
+    if (!proceed) return;
+    if (isWailsDesktop() && window.go?.main?.DesktopApp?.PickAndImportFile) {
+      try {
+        const res = await api.pickAndImportDesktop('');
+        if (!res || !res.file) return; // cancelled
+        await flushPendingMeta();
+        await refreshFiles();
+        loadOpenedResult(res.file);
+        showToast(`导入成功: ${res.file.path}（${res.file.content.length} 字符）`, 'success');
+      } catch (ex) {
+        showToast(`导入失败: ${ex instanceof Error ? ex.message : String(ex)}`, 'danger');
+      }
+      return;
+    }
+    importInputRef.current?.click();
+  };
 
   if (!booted) {
     return (
@@ -104,14 +290,28 @@ export const App: React.FC = () => {
   }
 
   const activeProposal = proposals.find((p) => p.id === activeDiffProposalId && p.status === 'pending');
-  const mb = colToMeasureBeat(ast, 0, caret.col);
-  const curVoice = ast?.voices.find((v) => v.line === caret.line);
-  const curNote = curVoice?.notes.find((n) => n.col === caret.col && !n.isRest);
-  const diagCount = ast?.diagnostics.length ?? 0;
+  const curVoice = ast?.voices?.find((v) => v.line === caret.line);
+  const workIdx = curVoice?.workIdx ?? 0;
+  const mb = colToMeasureBeat(ast, workIdx, caret.col);
+  const curNote = curVoice?.notes?.find((n) => n.col === caret.col && !n.isRest);
+  const diagCount = ast?.diagnostics?.length ?? 0;
+  const realVoiceCount = (ast?.voices ?? []).filter((v) => !v.isEmpty).length;
+  const emptyVoiceCount = (ast?.voices ?? []).filter((v) => v.isEmpty).length;
+
+  const afterToolbar = (fn: () => void) => (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.currentTarget.blur();
+    fn();
+    requestGridFocus();
+  };
 
   return (
     <div className="studio-shell">
-      <TopBar onPickImport={() => importInputRef.current?.click()} />
+      <TopBar
+        onPickImport={() => void handlePickImport()}
+        engineMode={isWailsDesktop() ? undefined : engineMode}
+        pendingSyncCount={pendingSyncCount}
+        onOpenServerPair={isWailsDesktop() ? undefined : () => setModal('server-pair')}
+      />
 
       <input
         ref={importInputRef}
@@ -124,10 +324,11 @@ export const App: React.FC = () => {
           if (!f) return;
           try {
             showToast(`正在导入 ${f.name}…`, 'info');
+            await flushPendingMeta();
             const res = await api.importUpload(f);
             await refreshFiles();
-            await openFile(res.file.path);
-            showToast(`导入成功: ${res.file.path}`, 'success');
+            loadOpenedResult(res.file);
+            showToast(`导入成功: ${res.file.path}（${res.file.content.length} 字符）`, 'success');
           } catch (ex) {
             showToast(`导入失败: ${ex instanceof Error ? ex.message : String(ex)}`, 'danger');
           }
@@ -139,17 +340,25 @@ export const App: React.FC = () => {
         <div className="topbar-group">
           <button
             className={`btn btn-sm ${editMode === 'aux-ins' ? 'btn-aux-active' : 'btn-active'}`}
-            onClick={toggleEditMode}
+            onClick={afterToolbar(toggleEditMode)}
             title="按 Insert 键切换：EDIT 记谱 / AUX-INS 机动行与单音歌词插入"
           >
             {editMode === 'aux-ins' ? '● AUX-INS 机动/歌词模式' : '● EDIT 记谱模式'}
+          </button>
+          <button
+            className="btn btn-sm btn-ghost-border"
+            disabled={!filePath}
+            onClick={() => setModal('add-track')}
+            title="追加新段落组 / 新增主唱 / 和声 / 伴奏声部 (tympTools)"
+          >
+            <Plus size={12} /> 组/声部
           </button>
           <div className="divider-v" />
           <Eye size={13} color="var(--text-muted)" />
           <select
             className="sel-compact"
             value={pitchMode}
-            onChange={(e) => setPitchMode(e.target.value as typeof pitchMode)}
+            onChange={(e) => { setPitchMode(e.target.value as typeof pitchMode); e.currentTarget.blur(); requestGridFocus(); }}
             title="垂直音高视图 (Ctrl+Shift+O)"
           >
             <option value="octave-band">八度阶梯 (绝对八度)</option>
@@ -160,7 +369,7 @@ export const App: React.FC = () => {
           <select
             className="sel-compact"
             value={auxMode}
-            onChange={(e) => setAuxMode(e.target.value as typeof auxMode)}
+            onChange={(e) => { setAuxMode(e.target.value as typeof auxMode); e.currentTarget.blur(); requestGridFocus(); }}
             title="多附加行智能显示 (Alt+A)"
           >
             <option value="auto">附加行: 自动折叠</option>
@@ -170,9 +379,10 @@ export const App: React.FC = () => {
           <select
             className="sel-compact"
             value={shiftTabPreset}
-            onChange={(e) => setShiftTabPreset(e.target.value as typeof shiftTabPreset)}
-            title="Shift+Tab 行为预设"
+            onChange={(e) => { setShiftTabPreset(e.target.value as typeof shiftTabPreset); e.currentTarget.blur(); requestGridFocus(); }}
+            title="Shift+Tab 行为预设（默认：二/四/不规则拍跳 2 拍，3n 拍跳 3 拍）"
           >
+            <option value="beat-group">Shift+Tab: 跳拍组 (2/3拍)</option>
             <option value="half-beat">Shift+Tab: 跳半拍</option>
             <option value="back-tab">Shift+Tab: 退一整拍</option>
           </select>
@@ -181,39 +391,39 @@ export const App: React.FC = () => {
         <div className="topbar-group">
           <button
             className={`btn btn-sm ${globalOctaveLock ? 'btn-active' : ''}`}
-            onClick={toggleGlobalOctaveLock}
+            onClick={afterToolbar(toggleGlobalOctaveLock)}
             title="全局统一八度标尺（所有声部共享相同 O 刻度）"
           >
             <Lock size={12} /> 锁八度
           </button>
           <button
             className={`btn btn-sm ${showGhostNotes ? 'btn-active' : ''}`}
-            onClick={toggleGhostNotes}
+            onClick={afterToolbar(toggleGhostNotes)}
             title="显示/隐藏标记与 @lN 展开的半透明虚影音符"
           >
             <Ghost size={12} /> 虚影
           </button>
           <button
             className={`btn btn-icon btn-sm ${typingAudition ? 'btn-active' : ''}`}
-            onClick={toggleTypingAudition}
+            onClick={afterToolbar(toggleTypingAudition)}
             title={typingAudition ? '键入即时发声：开' : '键入即时发声：关'}
           >
             {typingAudition ? <Volume2 size={13} /> : <VolumeX size={13} />}
           </button>
           <div className="divider-v" />
-          <button className="btn btn-icon btn-sm" onClick={() => setColWidth(colWidth - 2)} title="横向缩小">
+          <button className="btn btn-icon btn-sm" onClick={afterToolbar(() => setColWidth(colWidth - 2))} title="横向缩小">
             <ZoomOut size={13} />
           </button>
           <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10.5, color: 'var(--text-muted)', minWidth: 28, textAlign: 'center' }}>
             {colWidth}px
           </span>
-          <button className="btn btn-icon btn-sm" onClick={() => setColWidth(colWidth + 2)} title="横向放大">
+          <button className="btn btn-icon btn-sm" onClick={afterToolbar(() => setColWidth(colWidth + 2))} title="横向放大">
             <ZoomIn size={13} />
           </button>
           <div className="divider-v" />
           <button
             className={`btn btn-sm ${showRawSplit ? 'btn-active' : 'btn-ghost-border'}`}
-            onClick={toggleRawSplit}
+            onClick={afterToolbar(toggleRawSplit)}
             title="切换原始 .tymp 源码对照分屏 (Ctrl+\)"
           >
             <Code2 size={12} /> 源码对照
@@ -223,7 +433,17 @@ export const App: React.FC = () => {
 
       {/* Main 3-Column Workbench */}
       <div className="workbench-body">
-        {showLeft && <LeftSidebar onPickImport={() => importInputRef.current?.click()} />}
+        {isOverlayTier && (showLeft || rightTab === 'ai' || (isPhone && bottomTab !== null)) && (
+          <div
+            className="drawer-backdrop"
+            onClick={() => {
+              if (showLeft) toggleLeft();
+              if (rightTab === 'ai') setRightTab(null);
+              if (isPhone && bottomTab !== null) setBottomTab(null);
+            }}
+          />
+        )}
+        {showLeft && <LeftSidebar onPickImport={() => void handlePickImport()} />}
 
         <main className="center-stage">
           {activeProposal && (
@@ -249,9 +469,22 @@ export const App: React.FC = () => {
           )}
 
           <div className="editor-split">
-            <OctaveGridEditor />
+            <OctaveGridEditor
+              touchSelectMode={touchSelectMode}
+              onChangeTouchSelectMode={setTouchSelectMode}
+            />
             {showRawSplit && <RawSplitPane />}
           </div>
+
+          {(isPhone || viewport.isCoarsePointer) && viewport.keyboardInset === 0 && !showRawSplit && (
+            <MobileNotationKeypad
+              touchSelectMode={touchSelectMode}
+              onChangeTouchSelectMode={setTouchSelectMode}
+              collapsed={keypadCollapsed}
+              onToggleCollapsed={() => setKeypadCollapsed((v) => !v)}
+              compact={viewport.orientation === 'landscape' && viewport.height <= 500}
+            />
+          )}
 
           <BottomDrawer />
         </main>
@@ -268,6 +501,21 @@ export const App: React.FC = () => {
           <span className="status-item">
             L{caret.line} : C{caret.col} · M{mb.measure}.{mb.beat}.{mb.sub}
           </span>
+          {selections.length > 0 && (() => {
+            const st = selectionStats(selections);
+            return (
+              <span
+                className="status-item"
+                style={{
+                  color: 'var(--accent)',
+                  fontWeight: 600,
+                }}
+                title="按 Esc 清空选区；支持 Delete/Backspace/Ctrl+C/X/Alt+↑↓/AUX-INS 批量操作"
+              >
+                已选 {st.lines > 1 ? `${st.lines} 行 · ` : ''}{st.spans} 处 · {st.cols} 列
+              </span>
+            );
+          })()}
           {curNote && (
             <span className="status-item" style={{ color: 'var(--text-primary)' }}>
               {curNote.step}
@@ -276,9 +524,13 @@ export const App: React.FC = () => {
               {curNote.lyric ? ` · 「${curNote.lyric}」` : ''})
             </span>
           )}
-          {editMode === 'aux-ins' && (
-            <span style={{ color: 'var(--mode-aux)' }}>
-              键入 . &apos; * + - ~ 改机动行 | &quot; / L / 中文 填单音歌词 | Backspace 弹出
+          {editMode === 'aux-ins' ? (
+            <span className="status-desktop-only" style={{ color: 'var(--mode-aux)' }}>
+              键入 . &apos; * + - ~ 改机动行 | &quot; / L / 中文 填单音歌词 | Backspace 弹出 | Shift+Space 播放
+            </span>
+          ) : (
+            <span className="status-desktop-only" style={{ color: 'var(--text-muted)' }}>
+              Space 插入空格 | Tab 1拍 | Shift+Tab 拍组 | 单击歌词逐字编辑 | Shift+Space 播放
             </span>
           )}
         </div>
@@ -292,11 +544,11 @@ export const App: React.FC = () => {
             {diagCount > 0 ? `⚠ ${diagCount} 诊断` : '✓ 0 诊断'}
           </button>
           {ast && (
-            <span className="status-item" title="原生 C 核心 -daemon 增量解析耗时">
-              AST {ast.parseMs.toFixed(1)} ms · {ast.voices.length} 轨
+            <span className="status-item status-desktop-only" title="C 核心增量解析耗时">
+              AST {(ast.parseMs ?? 0).toFixed(1)} ms · {realVoiceCount} 实轨{emptyVoiceCount > 0 ? ` + ${emptyVoiceCount} 空槽` : ''}
             </span>
           )}
-          <span className="status-item">UTF-8 · .tymp</span>
+          <span className="status-item status-desktop-only">UTF-8 · .tymp</span>
         </div>
       </footer>
 
@@ -322,3 +574,9 @@ export const App: React.FC = () => {
     </div>
   );
 };
+
+export const App: React.FC = () => (
+  <ErrorBoundary>
+    <StudioInner />
+  </ErrorBoundary>
+);

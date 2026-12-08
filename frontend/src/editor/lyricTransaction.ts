@@ -287,3 +287,111 @@ export function buildSetNoteLyricTx(
     notice,
   };
 }
+
+export interface InlineLyricCommitOpts {
+  voiceLine: number;
+  lyricLine: number; // -1 if voice has no lyric line yet
+  mode: 'bare' | 'control';
+  contentStart: number;
+  contentEnd: number;
+  nextSegmentText: string;
+  returnCaret: { line: number; col: number };
+}
+
+/**
+ * Commits direct inline text editing on a voice's lyric strip as a single atomic Undo transaction.
+ * - For `control` (`*l|"..."`) lines, replaces ONLY `[contentStart, contentEnd)` so external `|mf` / `< <`
+ *   directives and adjacent `*l` segments remain byte-for-byte untouched.
+ * - For voices without an existing lyric line, atomically inserts `/*lyrics* /||` right beneath the voice
+ *   (and any `auxBelowLines`) and shifts `@lN` / `@lN^±M` line references by +1.
+ * - Auto-wraps bare text in `*l|"..."` if it contains `|<>&` or starts with a digit.
+ * - Returns `tx: null` when unchanged or dismissing an empty newly-opened lyric line.
+ */
+export function buildInlineLyricCommitTx(
+  text: string,
+  ast: AstResponse,
+  opts: InlineLyricCommitOpts
+): { tx: Transaction | null; sanitizedQuotes: boolean; notice?: string } {
+  const voice = ast.voices.find((v) => v.line === opts.voiceLine);
+  if (!voice) return { tx: null, sanitizedQuotes: false };
+  if (voice.isAccomp) {
+    return { tx: null, sanitizedQuotes: false, notice: '伴奏声部不附着歌词（rule_0_3.txt:20）' };
+  }
+
+  const { lines } = splitDocLines(text);
+  const headWidth = ast.headWidth > 0 ? ast.headWidth : detectHeadWidth(lines);
+  const hasBars = lines.some((l) => l.includes('||'));
+  const sanitizedQuotes = opts.mode === 'control' && opts.nextSegmentText.includes('"');
+  const cleanText = sanitizedQuotes ? opts.nextSegmentText.replace(/"/g, '”') : opts.nextSegmentText;
+
+  const ops: DocOp[] = [];
+  if (opts.lyricLine < 0) {
+    if (!cleanText.trim()) return { tx: null, sanitizedQuotes: false };
+    const anchor = Math.max(opts.voiceLine, ...(voice.auxBelowLines.length ? voice.auxBelowLines : [opts.voiceLine]));
+    const insertedAt = anchor + 1;
+    ops.push(...buildLineRefShiftOps(lines, insertedAt, +1));
+    const head = '/*lyrics*/'.padEnd(headWidth, ' ');
+    const firstTok = splitIncomingLyric(cleanText)[0] ?? '';
+    const wrapped = needsControlWrap(cleanText, firstTok)
+      ? `*l|"${cleanText.replace(/"/g, '”')}"`
+      : cleanText;
+    const newLine = hasBars ? `${head}||${wrapped}` : `/*lyrics*/ ${wrapped}`;
+    ops.push({ kind: 'insert_line', line: insertedAt, text: newLine });
+    return {
+      sanitizedQuotes,
+      tx: {
+        label: `新建歌词行 L${insertedAt}`,
+        ops,
+        prevCaret: opts.returnCaret,
+        nextCaret: opts.returnCaret,
+      },
+    };
+  }
+
+  const origLine = lines[opts.lyricLine - 1] ?? '';
+  const { head: origHead, music: origMusic } = splitHeadMusic(origLine);
+  let nextMusic: string;
+  if (opts.mode === 'control') {
+    const s = Math.max(0, Math.min(origMusic.length, opts.contentStart));
+    const e = Math.max(s, Math.min(origMusic.length, opts.contentEnd));
+    if (origMusic.slice(s, e) === cleanText) {
+      return { tx: null, sanitizedQuotes };
+    }
+    nextMusic = origMusic.slice(0, s) + cleanText + origMusic.slice(e);
+  } else {
+    const trimmedOrig = origMusic.replace(/[ \t]+$/, '');
+    const trimmedNext = cleanText.replace(/[ \t]+$/, '');
+    if (trimmedOrig === trimmedNext) {
+      return { tx: null, sanitizedQuotes: false };
+    }
+    const firstTok = splitIncomingLyric(trimmedNext)[0] ?? '';
+    nextMusic =
+      trimmedNext && needsControlWrap(trimmedNext, firstTok)
+        ? `*l|"${trimmedNext.replace(/"/g, '”')}"`
+        : trimmedNext;
+  }
+
+  const finalHead = hasBars
+    ? origHead.length < headWidth
+      ? origHead + ' '.repeat(headWidth - origHead.length)
+      : origHead
+    : origHead;
+  const finalLine = hasBars ? `${finalHead}||${nextMusic}` : `${finalHead}${nextMusic}`;
+  if (finalLine === origLine) {
+    return { tx: null, sanitizedQuotes };
+  }
+
+  ops.push({ kind: 'set_line', line: opts.lyricLine, text: finalLine });
+  const notice = sanitizedQuotes ? '受控歌词段内双引号已自动转为中文弯引号 ” 以保护 *l|"..." 定界' : undefined;
+  return {
+    sanitizedQuotes,
+    notice,
+    tx: {
+      label: `编辑歌词 L${opts.lyricLine}`,
+      ops,
+      prevCaret: opts.returnCaret,
+      nextCaret: opts.returnCaret,
+      toast: notice,
+    },
+  };
+}

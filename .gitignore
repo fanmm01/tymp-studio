@@ -11,6 +11,16 @@ build/bin/
 frontend/node_modules/
 frontend/dist/
 frontend/.vite/
+*.tsbuildinfo
+
+# Mobile dependencies & signing secrets
+mobile/node_modules/
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+tymp-server.local.json
 
 # Runtime / user data
 .tymp-history/

@@ -2,12 +2,15 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,14 +28,25 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+// APIVersion identifies the long-term stable HTTP/WebSocket protocol served under /api/v1/.
+// Changes within v1 are strictly additive and backward-compatible across desktop/mobile client releases.
+const APIVersion = 1
+
 type HTTPServer struct {
-	svc        *app.Service
-	staticFS   fs.FS
-	mux        *http.ServeMux
-	upgrader   websocket.Upgrader
-	wsMu       sync.Mutex
-	wsClients  map[*wsConn]struct{}
-	unsubEvent func()
+	svc          *app.Service
+	staticFS     fs.FS
+	mux          *http.ServeMux
+	upgrader     websocket.Upgrader
+	wsMu         sync.Mutex
+	wsClients    map[*wsConn]struct{}
+	unsubEvent   func()
+	desktopToken string
+}
+
+// SetDesktopToken enables strict Origin CORS + per-session token verification
+// for the desktop mode internal 127.0.0.1 loopback server.
+func (s *HTTPServer) SetDesktopToken(tok string) {
+	s.desktopToken = tok
 }
 
 type wsConn struct {
@@ -74,10 +88,64 @@ func (s *HTTPServer) Close() {
 	}
 }
 
+func isAllowedDesktopOrigin(origin string) bool {
+	if origin == "" {
+		return false
+	}
+	low := strings.ToLower(strings.TrimRight(origin, "/"))
+	return low == "http://wails.localhost" ||
+		low == "https://wails.localhost" ||
+		low == "wails://wails" ||
+		strings.HasPrefix(low, "http://wails.localhost:") ||
+		strings.HasPrefix(low, "http://127.0.0.1:") ||
+		strings.HasPrefix(low, "http://localhost:")
+}
+
 func (s *HTTPServer) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+		if strings.HasPrefix(r.URL.Path, "/api/v1/") {
+			w.Header().Set("X-Tymp-API-Version", fmt.Sprintf("%d", APIVersion))
+		}
+		if s.desktopToken != "" {
+			if orig := r.Header.Get("Origin"); isAllowedDesktopOrigin(orig) {
+				w.Header().Set("Access-Control-Allow-Origin", orig)
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, If-Match, X-Tymp-Desktop-Token, X-Filename, X-Parts, X-Target-Path, Range")
+				w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, Content-Length, Content-Range, Accept-Ranges, ETag")
+				w.Header().Set("Access-Control-Allow-Credentials", "true")
+				w.Header().Set("Vary", "Origin")
+			}
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			// Require desktop token on cross-origin TCP loopback API calls (exempt internal MCP endpoint which has its own token)
+			if strings.HasPrefix(r.URL.Path, "/api/") && r.Header.Get("Origin") != "" {
+				if r.Header.Get("X-Tymp-Desktop-Token") != s.desktopToken && r.URL.Query().Get("dtok") != s.desktopToken {
+					writeErr(w, http.StatusForbidden, errors.New("missing or invalid desktop loopback token"))
+					return
+				}
+			}
+		} else if orig := r.Header.Get("Origin"); orig != "" && len(s.svc.Auth.AllowedOrigins()) > 0 {
+			if s.svc.Auth.CheckOrigin(r) {
+				w.Header().Set("Access-Control-Allow-Origin", orig)
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, If-Match, X-Filename, X-Parts, X-Target-Path, Range")
+				w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, Content-Length, Content-Range, Accept-Ranges, ETag")
+				w.Header().Set("Access-Control-Allow-Credentials", "true")
+				w.Header().Set("Vary", "Origin")
+			}
+			if r.Method == http.MethodOptions {
+				if s.svc.Auth.CheckOrigin(r) {
+					w.WriteHeader(http.StatusNoContent)
+				} else {
+					w.WriteHeader(http.StatusForbidden)
+				}
+				return
+			}
+		}
 		s.mux.ServeHTTP(w, r)
 	})
 }
@@ -121,6 +189,34 @@ func (s *HTTPServer) requireAuth(fn func(http.ResponseWriter, *http.Request, *au
 }
 
 func (s *HTTPServer) routes() {
+	// Lightweight health check + latency & capability probe for mobile multi-server pairing
+	s.mux.HandleFunc("/api/v1/ping", func(w http.ResponseWriter, r *http.Request) {
+		_, authed := s.svc.Auth.AuthenticateRequest(r)
+		resp := map[string]any{
+			"ok":                  true,
+			"apiVersion":          APIVersion,
+			"minClientApiVersion": 1,
+			"headless":            s.staticFS == nil,
+			"serverTime":          time.Now().UTC().Format(time.RFC3339Nano),
+			"authEnabled":         s.svc.Auth.Enabled(),
+			"authenticated":       authed,
+		}
+		if authed || !s.svc.Auth.Enabled() {
+			info := s.svc.GetSystemInfo()
+			resp["version"] = info.Version
+			resp["mode"] = info.Mode
+			resp["capabilities"] = map[string]bool{
+				"core": s.svc.Engine.HasCore(),
+				"ms4":  info.Capabilities.HasMuseScore4,
+				"sf":   info.SoundFont.Found,
+				"agy":  info.AI.HasAgy,
+				"sv2":  info.Sv2BridgeDir != "",
+				"svpC": info.Capabilities.HasSvpC,
+			}
+		}
+		writeJSON(w, 200, resp)
+	})
+
 	// Public auth endpoints
 	s.mux.HandleFunc("/api/v1/auth/status", func(w http.ResponseWriter, r *http.Request) {
 		sess, ok := s.svc.Auth.AuthenticateRequest(r)
@@ -149,6 +245,7 @@ func (s *HTTPServer) routes() {
 		}
 		var body struct {
 			Secret string `json:"secret"`
+			Mode   string `json:"mode"` // optional: "token" returns session Bearer token for cross-origin mobile clients
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeErr(w, 400, err)
@@ -163,13 +260,38 @@ func (s *HTTPServer) routes() {
 			writeErr(w, code, err)
 			return
 		}
-		s.svc.Auth.SetSessionCookie(w, sess)
-		writeJSON(w, 200, map[string]any{"ok": true, "expiresAt": sess.ExpiresAt.Format(time.RFC3339)})
+		resp := map[string]any{"ok": true, "expiresAt": sess.ExpiresAt.Format(time.RFC3339)}
+		if strings.EqualFold(strings.TrimSpace(body.Mode), "token") {
+			resp["token"] = sess.ID
+		} else {
+			s.svc.Auth.SetSessionCookie(w, sess)
+		}
+		writeJSON(w, 200, resp)
 	})
+
+	s.mux.HandleFunc("/api/v1/auth/ws-ticket", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		ticket, exp, err := s.svc.Auth.IssueWSTicket(sess.ID)
+		if err != nil {
+			writeErr(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{
+			"ticket":     ticket,
+			"expiresAt":  exp.UTC().Format(time.RFC3339),
+			"ttlSeconds": int(auth.WSTicketTTL.Seconds()),
+		})
+	}))
 
 	s.mux.HandleFunc("/api/v1/auth/logout", func(w http.ResponseWriter, r *http.Request) {
 		if c, err := r.Cookie(auth.CookieName); err == nil {
 			s.svc.Auth.Logout(c.Value)
+		}
+		if ah := r.Header.Get("Authorization"); strings.HasPrefix(ah, "Bearer ") {
+			s.svc.Auth.Logout(strings.TrimSpace(strings.TrimPrefix(ah, "Bearer ")))
 		}
 		s.svc.Auth.ClearSessionCookie(w)
 		writeJSON(w, 200, map[string]bool{"ok": true})
@@ -213,8 +335,18 @@ func (s *HTTPServer) routes() {
 		_, _ = w.Write(raw)
 	}))
 
-	// WebSocket event stream
-	s.mux.HandleFunc("/api/v1/ws", s.requireAuth(func(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
+	// WebSocket event stream (supports Cookie/Bearer OR 30-second one-time ?ticket= from /api/v1/auth/ws-ticket)
+	s.mux.HandleFunc("/api/v1/ws", func(w http.ResponseWriter, r *http.Request) {
+		authed := false
+		if ticket := strings.TrimSpace(r.URL.Query().Get("ticket")); ticket != "" {
+			_, authed = s.svc.Auth.ConsumeWSTicket(ticket)
+		} else {
+			_, authed = s.svc.Auth.AuthenticateRequest(r)
+		}
+		if !authed {
+			writeErr(w, http.StatusUnauthorized, auth.ErrUnauthorized)
+			return
+		}
 		conn, err := s.upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -234,6 +366,68 @@ func (s *HTTPServer) routes() {
 				break
 			}
 		}
+	})
+
+	// Incremental SHA-256 sync manifest for mobile HybridSyncBackend
+	s.mux.HandleFunc("/api/v1/sync/manifest", s.requireAuth(func(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		root := s.svc.Store.Root()
+		type manifestEntry struct {
+			Path   string `json:"path"`
+			SHA256 string `json:"sha256"`
+			Size   int64  `json:"size"`
+			MTime  string `json:"mtime"`
+		}
+		entries := make([]manifestEntry, 0, 32)
+		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			name := d.Name()
+			if d.IsDir() {
+				if p != root && (strings.HasPrefix(name, ".") || name == "node_modules" || name == "opt") {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			low := strings.ToLower(name)
+			if !strings.HasSuffix(low, ".tymp") && !strings.HasSuffix(low, ".tympproj.json") {
+				return nil
+			}
+			info, ierr := d.Info()
+			if ierr != nil || info.Size() > (64<<20) {
+				return nil
+			}
+			f, ferr := os.Open(p)
+			if ferr != nil {
+				return nil
+			}
+			h := sha256.New()
+			_, cerr := io.Copy(h, f)
+			_ = f.Close()
+			if cerr != nil {
+				return nil
+			}
+			rel, rerr := filepath.Rel(root, p)
+			if rerr != nil {
+				return nil
+			}
+			entries = append(entries, manifestEntry{
+				Path:   filepath.ToSlash(rel),
+				SHA256: hex.EncodeToString(h.Sum(nil)),
+				Size:   info.Size(),
+				MTime:  info.ModTime().UTC().Format(time.RFC3339),
+			})
+			return nil
+		})
+		writeJSON(w, 200, map[string]any{
+			"workspaceRoot": root,
+			"generatedAt":   time.Now().UTC().Format(time.RFC3339),
+			"entries":       entries,
+		})
 	}))
 
 	// Workspace files
@@ -255,7 +449,18 @@ func (s *HTTPServer) routes() {
 		switch r.Method {
 		case http.MethodGet:
 			p := r.URL.Query().Get("path")
-			res, err := s.svc.OpenScore(r.Context(), p)
+			q := r.URL.Query()
+			rawMode := q.Get("raw") == "1" || strings.EqualFold(q.Get("raw"), "true") ||
+				q.Get("noAst") == "1" || strings.EqualFold(q.Get("noAst"), "true")
+			var (
+				res *app.FileReadResult
+				err error
+			)
+			if rawMode {
+				res, err = s.svc.OpenScoreRaw(p)
+			} else {
+				res, err = s.svc.OpenScore(r.Context(), p)
+			}
 			if err != nil {
 				code := 500
 				if errors.Is(err, workspace.ErrPathEscape) {
@@ -268,17 +473,64 @@ func (s *HTTPServer) routes() {
 			}
 			writeJSON(w, 200, res)
 		case http.MethodPut, http.MethodPost:
-			var body struct {
-				Path    string `json:"path"`
-				Content string `json:"content"`
-				Reason  string `json:"reason"`
+			const maxSaveBody = 32 << 20
+			rawBody, rerr := io.ReadAll(io.LimitReader(r.Body, maxSaveBody+1))
+			if rerr != nil {
+				writeErr(w, 400, rerr)
+				return
 			}
-			if err := json.NewDecoder(io.LimitReader(r.Body, 32<<20)).Decode(&body); err != nil {
+			if int64(len(rawBody)) > maxSaveBody {
+				writeErr(w, http.StatusRequestEntityTooLarge, fmt.Errorf("保存请求体超过 32 MiB 上限"))
+				return
+			}
+			var body struct {
+				Path           string `json:"path"`
+				Content        string `json:"content"`
+				Reason         string `json:"reason"`
+				ExpectedSHA256 string `json:"expectedSha256"`
+				WorkspaceRoot  string `json:"workspaceRoot"`
+				Force          bool   `json:"force"`
+			}
+			if err := json.Unmarshal(rawBody, &body); err != nil {
 				writeErr(w, 400, err)
 				return
 			}
-			sha, err := s.svc.SaveScore(body.Path, body.Content, body.Reason)
+			expSHA := body.ExpectedSHA256
+			if expSHA == "" {
+				if im := strings.TrimSpace(r.Header.Get("If-Match")); im != "" && im != "*" {
+					im = strings.TrimPrefix(im, "W/")
+					expSHA = strings.Trim(im, `"`)
+				}
+			}
+			if body.Force {
+				expSHA = ""
+			}
+			sha, err := s.svc.SaveScoreChecked(body.Path, body.Content, expSHA, body.WorkspaceRoot, body.Reason)
 			if err != nil {
+				var ce *workspace.ConflictError
+				if errors.As(err, &ce) {
+					mtime := ""
+					if resolved, rerr := s.svc.Store.SafePath(body.Path); rerr == nil {
+						if st, serr := os.Stat(resolved); serr == nil {
+							mtime = st.ModTime().UTC().Format(time.RFC3339)
+						}
+					}
+					writeJSON(w, http.StatusConflict, map[string]any{
+						"error":          ce.Error(),
+						"code":           "conflict",
+						"expectedSha256": ce.ExpectedSHA,
+						"currentSha256":  ce.CurrentSHA,
+						"mtime":          mtime,
+					})
+					return
+				}
+				if errors.Is(err, app.ErrWorkspaceMismatch) {
+					writeJSON(w, http.StatusConflict, map[string]any{
+						"error": err.Error(),
+						"code":  "workspace_mismatch",
+					})
+					return
+				}
 				code := 500
 				if errors.Is(err, workspace.ErrPathEscape) {
 					code = 403
@@ -310,7 +562,13 @@ func (s *HTTPServer) routes() {
 		}
 		res, err := s.svc.CreateScore(r.Context(), body.Path, body.Spec)
 		if err != nil {
-			writeErr(w, 400, err)
+			code := 400
+			if errors.Is(err, workspace.ErrAlreadyExists) {
+				code = http.StatusConflict
+			} else if errors.Is(err, workspace.ErrPathEscape) {
+				code = http.StatusForbidden
+			}
+			writeErr(w, code, err)
 			return
 		}
 		writeJSON(w, 200, res)
@@ -327,15 +585,20 @@ func (s *HTTPServer) routes() {
 			return
 		}
 		var body struct {
-			Path string                `json:"path"`
-			Meta workspace.ProjectMeta `json:"meta"`
+			Path          string                `json:"path"`
+			Meta          workspace.ProjectMeta `json:"meta"`
+			WorkspaceRoot string                `json:"workspaceRoot"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeErr(w, 400, err)
 			return
 		}
-		if err := s.svc.SaveMeta(body.Path, &body.Meta); err != nil {
-			writeErr(w, 400, err)
+		if err := s.svc.SaveMetaChecked(body.Path, &body.Meta, body.WorkspaceRoot); err != nil {
+			code := 400
+			if errors.Is(err, app.ErrWorkspaceMismatch) {
+				code = http.StatusConflict
+			}
+			writeErr(w, code, err)
 			return
 		}
 		writeJSON(w, 200, map[string]bool{"ok": true})
@@ -456,8 +719,18 @@ func (s *HTTPServer) routes() {
 					fname = base + "_jianpu.html"
 				}
 			}
+			if ctype == "application/zip" && !strings.EqualFold(filepath.Ext(fname), ".zip") {
+				fname = strings.TrimSuffix(fname, filepath.Ext(fname)) + ".zip"
+			}
 			w.Header().Set("Content-Type", ctype)
-			w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filepath.Base(fname)))
+			cleanName := filepath.Base(fname)
+			asciiFallback := strings.Map(func(r rune) rune {
+				if r >= 0x20 && r < 0x7F && r != '"' && r != '\\' {
+					return r
+				}
+				return '_'
+			}, cleanName)
+			w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, asciiFallback, url.PathEscape(cleanName)))
 			_, _ = w.Write(data)
 			return
 		}
@@ -470,53 +743,117 @@ func (s *HTTPServer) routes() {
 	}))
 
 	s.mux.HandleFunc("/api/v1/import", s.requireAuth(func(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
-		if err := r.ParseMultipartForm(64 << 20); err != nil {
-			writeErr(w, 400, err)
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		f, hdr, err := r.FormFile("file")
-		if err != nil {
-			writeErr(w, 400, err)
-			return
-		}
-		defer f.Close()
-		parts := r.FormValue("parts")
-		targetRel := r.FormValue("targetPath")
 		tmpDir, err := os.MkdirTemp("", "tymp-up-*")
 		if err != nil {
 			writeErr(w, 500, err)
 			return
 		}
 		defer os.RemoveAll(tmpDir)
-		upPath := filepath.Join(tmpDir, filepath.Base(hdr.Filename))
-		outF, err := os.Create(upPath)
-		if err != nil {
-			writeErr(w, 500, err)
+
+		var rawName, parts, targetRel string
+		var upPath string
+		var copied int64
+
+		const maxUploadBytes int64 = 64 << 20
+		copyBounded := func(dstPath string, src io.Reader) (int64, int, error) {
+			outF, err := os.Create(dstPath)
+			if err != nil {
+				return 0, 500, err
+			}
+			n, copyErr := io.Copy(outF, io.LimitReader(src, maxUploadBytes+1))
+			closeErr := outF.Close()
+			if copyErr != nil {
+				_ = os.Remove(dstPath)
+				var mbe *http.MaxBytesError
+				if errors.As(copyErr, &mbe) {
+					return n, http.StatusRequestEntityTooLarge, fmt.Errorf("上传文件超过 64 MiB 上限，已拒绝导入")
+				}
+				return n, 400, fmt.Errorf("读取上传内容失败: %w", copyErr)
+			}
+			if closeErr != nil {
+				_ = os.Remove(dstPath)
+				return n, 500, closeErr
+			}
+			if n > maxUploadBytes {
+				_ = os.Remove(dstPath)
+				return n, http.StatusRequestEntityTooLarge, fmt.Errorf("上传文件超过 64 MiB 上限，已拒绝导入（不会保存截断文件）")
+			}
+			return n, 200, nil
+		}
+
+		ct := strings.ToLower(r.Header.Get("Content-Type"))
+		if strings.HasPrefix(ct, "multipart/form-data") {
+			// Allow small multipart boundary/header overhead while enforcing exact 64 MiB file limit below
+			r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes+(4<<20))
+			if err := r.ParseMultipartForm(8 << 20); err != nil {
+				var mbe *http.MaxBytesError
+				if errors.As(err, &mbe) {
+					writeErr(w, http.StatusRequestEntityTooLarge, fmt.Errorf("上传文件超过 64 MiB 上限，已拒绝导入"))
+					return
+				}
+				writeErr(w, 400, fmt.Errorf("解析上传表单失败: %w", err))
+				return
+			}
+			defer func() {
+				if r.MultipartForm != nil {
+					_ = r.MultipartForm.RemoveAll()
+				}
+			}()
+			f, hdr, err := r.FormFile("file")
+			if err != nil {
+				writeErr(w, 400, fmt.Errorf("未找到上传文件字段: %w", err))
+				return
+			}
+			defer f.Close()
+			rawName = filepath.Base(hdr.Filename)
+			parts = r.FormValue("parts")
+			targetRel = r.FormValue("targetPath")
+			upPath = filepath.Join(tmpDir, rawName)
+			var status int
+			copied, status, err = copyBounded(upPath, f)
+			if err != nil {
+				writeErr(w, status, err)
+				return
+			}
+		} else {
+			// Raw binary upload mode (avoids WebView2 FormData(File) body truncation!)
+			if dec, err := url.QueryUnescape(r.Header.Get("X-Filename")); err == nil && dec != "" {
+				rawName = filepath.Base(dec)
+			} else if qn := r.URL.Query().Get("filename"); qn != "" {
+				rawName = filepath.Base(qn)
+			} else {
+				rawName = "imported.tymp"
+			}
+			parts = r.Header.Get("X-Parts")
+			if dec, err := url.QueryUnescape(r.Header.Get("X-Target-Path")); err == nil {
+				targetRel = dec
+			}
+			upPath = filepath.Join(tmpDir, rawName)
+			var status int
+			copied, status, err = copyBounded(upPath, r.Body)
+			if err != nil {
+				writeErr(w, status, err)
+				return
+			}
+		}
+
+		if copied == 0 {
+			writeErr(w, 400, fmt.Errorf("上传文件内容为空（0 字节），已拒绝保存以免覆盖乐谱"))
 			return
 		}
-		_, _ = io.Copy(outF, f)
-		outF.Close()
 
 		ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 		defer cancel()
-		tympText, logStr, err := s.svc.Converter.ImportToTymp(ctx, upPath, parts)
+		imp, err := s.svc.ImportLocalFile(ctx, upPath, targetRel, parts)
 		if err != nil {
 			writeErr(w, 500, err)
 			return
 		}
-		if targetRel == "" {
-			targetRel = strings.TrimSuffix(filepath.Base(hdr.Filename), filepath.Ext(hdr.Filename)) + ".tymp"
-		}
-		if _, err := s.svc.SaveScore(targetRel, tympText, "import"); err != nil {
-			writeErr(w, 400, err)
-			return
-		}
-		res, err := s.svc.OpenScore(ctx, targetRel)
-		if err != nil {
-			writeErr(w, 500, err)
-			return
-		}
-		writeJSON(w, 200, map[string]any{"file": res, "log": logStr})
+		writeJSON(w, 200, imp)
 	}))
 
 	// SoundFont streaming (MS Basic.sf3 with Range/ETag)
@@ -584,6 +921,27 @@ func (s *HTTPServer) routes() {
 		})
 	}))
 
+	s.mux.HandleFunc("/api/v1/ai/models", s.requireAuth(func(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		refresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
+		models, defModel, lastModel, err := s.svc.AI.ListModels(r.Context(), refresh)
+		resp := map[string]any{
+			"models":        models,
+			"defaultModel":  defModel,
+			"lastUsedModel": lastModel,
+		}
+		if models == nil {
+			resp["models"] = []ai.ModelInfo{}
+		}
+		if err != nil {
+			resp["error"] = err.Error()
+		}
+		writeJSON(w, 200, resp)
+	}))
+
 	s.mux.HandleFunc("/api/v1/ai/elevate", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
 		var body struct {
 			Secret     string `json:"secret"`
@@ -647,10 +1005,21 @@ func (s *HTTPServer) routes() {
 		case "accept":
 			p, err := s.svc.AI.AcceptProposal(id, sess.ID)
 			if err != nil {
-				writeErr(w, 404, err)
+				code := 500
+				if errors.Is(err, ai.ErrTurnNotFound) {
+					code = http.StatusNotFound
+				} else if errors.Is(err, ai.ErrProposalConflict) || errors.Is(err, ai.ErrWorkspaceMismatch) || errors.Is(err, ai.ErrProposalNotPending) {
+					code = http.StatusConflict
+				}
+				writeErr(w, code, err)
 				return
 			}
-			s.svc.Broadcast(app.Event{Topic: "file_changed", Data: map[string]string{"path": p.FilePath, "source": "ai-accept"}})
+			s.svc.Broadcast(app.Event{Topic: "file_changed", Data: map[string]string{
+				"path":          p.FilePath,
+				"source":        "ai-accept",
+				"sha256":        p.AfterSHA256,
+				"workspaceRoot": p.WorkspaceRoot,
+			}})
 			writeJSON(w, 200, p)
 		case "reject":
 			p, err := s.svc.AI.RejectProposal(id, sess.ID)
@@ -670,7 +1039,11 @@ func (s *HTTPServer) routes() {
 		if len(parts) == 2 && parts[1] == "rollback" {
 			tr, err := s.svc.AI.RollbackTurn(parts[0], sess.ID)
 			if err != nil {
-				writeErr(w, 404, err)
+				code := 404
+				if errors.Is(err, ai.ErrWorkspaceMismatch) {
+					code = http.StatusConflict
+				}
+				writeErr(w, code, err)
 				return
 			}
 			s.svc.Broadcast(app.Event{Topic: "file_changed", Data: map[string]string{"path": tr.FilePath, "source": "ai-rollback"}})
@@ -699,6 +1072,21 @@ func (s *HTTPServer) routes() {
 			r2 := r.Clone(r.Context())
 			r2.URL.Path = "/"
 			fserv.ServeHTTP(w, r2)
+		})
+	} else {
+		// Headless API-only mode (tymp-server): provide a compact JSON service descriptor at GET /
+		s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"service":    "tymp-server",
+				"apiVersion": APIVersion,
+				"version":    "1.0.0",
+				"headless":   true,
+				"ping":       "/api/v1/ping",
+			})
 		})
 	}
 }

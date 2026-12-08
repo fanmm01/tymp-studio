@@ -42,17 +42,36 @@ const TympDiag *tymp_diag_data(int *out_n) {
 void tymp_write_json_str(FILE *fp, const char *s) {
     fputc('"', fp);
     if (s) {
-        for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        const unsigned char *p = (const unsigned char *)s;
+        while (*p) {
             unsigned char c = *p;
-            if (c == '"') fputs("\\\"", fp);
-            else if (c == '\\') fputs("\\\\", fp);
-            else if (c == '\b') fputs("\\b", fp);
-            else if (c == '\f') fputs("\\f", fp);
-            else if (c == '\n') fputs("\\n", fp);
-            else if (c == '\r') fputs("\\r", fp);
-            else if (c == '\t') fputs("\\t", fp);
-            else if (c < 0x20) fprintf(fp, "\\u%04x", (unsigned)c);
-            else fputc((int)c, fp);
+            if (c == '"') { fputs("\\\"", fp); p++; }
+            else if (c == '\\') { fputs("\\\\", fp); p++; }
+            else if (c == '\b') { fputs("\\b", fp); p++; }
+            else if (c == '\f') { fputs("\\f", fp); p++; }
+            else if (c == '\n') { fputs("\\n", fp); p++; }
+            else if (c == '\r') { fputs("\\r", fp); p++; }
+            else if (c == '\t') { fputs("\\t", fp); p++; }
+            else if (c < 0x20) { fprintf(fp, "\\u%04x", (unsigned)c); p++; }
+            else if (c < 0x80) { fputc((int)c, fp); p++; }
+            else if (c >= 0xC2 && c <= 0xDF &&
+                     (p[1] & 0xC0) == 0x80) {
+                fputc((int)p[0], fp); fputc((int)p[1], fp); p += 2;
+            } else if (c >= 0xE0 && c <= 0xEF &&
+                       (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 &&
+                       !(c == 0xE0 && p[1] < 0xA0) &&
+                       !(c == 0xED && p[1] >= 0xA0)) {
+                fputc((int)p[0], fp); fputc((int)p[1], fp); fputc((int)p[2], fp); p += 3;
+            } else if (c >= 0xF0 && c <= 0xF4 &&
+                       (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80 &&
+                       !(c == 0xF0 && p[1] < 0x90) &&
+                       !(c == 0xF4 && p[1] >= 0x90)) {
+                fputc((int)p[0], fp); fputc((int)p[1], fp); fputc((int)p[2], fp); fputc((int)p[3], fp); p += 4;
+            } else {
+                /* 清洗被 strncpy 截断或非 UTF-8 的残缺字节，保证 JSON 100% 合法 */
+                fputs("\\uFFFD", fp);
+                p++;
+            }
         }
     }
     fputc('"', fp);
@@ -453,11 +472,57 @@ int resolve_octave(char prev_step, int prev_oct, char step, int *oct, int shift)
 
 /* ---------------------------------------------------------------- 组头元数据 */
 
+static int parse_timesig_syntax(const char *tok, int *out_n, int *out_d) {
+    if (!tok || !isdigit((unsigned char)tok[0])) return 0;
+    const char *p = tok;
+    int n = 0;
+    while (isdigit((unsigned char)*p)) {
+        n = n * 10 + (*p - '0');
+        if (n > 64) return 0;
+        p++;
+    }
+    if (*p != '/' || n < 1) return 0;
+    p++;
+    if (!isdigit((unsigned char)*p)) return 0;
+    int d = 0;
+    while (isdigit((unsigned char)*p)) {
+        d = d * 10 + (*p - '0');
+        if (d > 32) return 0;
+        p++;
+    }
+    if (*p != '\0' && *p != ' ' && *p != '\t' && *p != '}') return 0;
+    if (d != 1 && d != 2 && d != 4 && d != 8 && d != 16 && d != 32) return 0;
+    if (out_n) *out_n = n;
+    if (out_d) *out_d = d;
+    return 1;
+}
+
+/* 严格拍号校验: 仅匹配完整的 <1..64>/<den> (den 为 1/2/4/8/16/32) 且在 1/16 网格上为整数列
+ * ((16 * n) % d == 0)，避免截断 5/32 (=2.5列) 及误把机动行 '=' 替换写法当拍号。 */
+int parse_timesig_strict(const char *tok, int *out_n, int *out_d) {
+    int n = 0, d = 0;
+    if (!parse_timesig_syntax(tok, &n, &d)) return 0;
+    if ((16 * n) % d != 0) return 0;
+    if (out_n) *out_n = n;
+    if (out_d) *out_d = d;
+    return 1;
+}
+
+/* 识别语法合法但在 1/16 网格下非整数列的拍号(如奇数分子 /32: 5/32 -> 2.5 列)，供报错诊断用 */
+int parse_timesig_is_frac(const char *tok, int *out_n, int *out_d) {
+    int n = 0, d = 0;
+    if (!parse_timesig_syntax(tok, &n, &d)) return 0;
+    if ((16 * n) % d == 0) return 0;
+    if (out_n) *out_n = n;
+    if (out_d) *out_d = d;
+    return 1;
+}
+
 void parse_timesig(const char *tok, GroupState *g) {
     int n = 0, d = 0;
-    if (sscanf(tok, "%d/%d", &n, &d) == 2 && n > 0 && d > 0) {
+    if (parse_timesig_strict(tok, &n, &d)) {
         g->beats = n; g->beat_type = d;
-        g->accu = (d > 0 && 16 % d == 0) ? 16 / d : 4;
+        g->accu = (d > 0 && 16 % d == 0) ? 16 / d : 1;
         if (g->accu < 1) g->accu = 1;
     }
 }
@@ -1260,6 +1325,7 @@ int chord_bass_resolve(const Chord *c, const GroupState *gs, char *step, int *al
 /* 精确时值差分组 ID 生成器(跨文件唯一) */
 static int g_grp_seq = 0;
 int next_grp_id(void) { return ++g_grp_seq; }
+void reset_grp_id(void) { g_grp_seq = 0; }
 
 /* 标记展开写音符:带 mark_anchor 标记(物化锚点模拟用) */
 void voice_push_mark(Voice *v, Note nt) {

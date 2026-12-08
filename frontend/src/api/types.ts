@@ -92,6 +92,7 @@ export interface AstVoice {
   isMelody: boolean;
   isHarmony: boolean;
   isAccomp: boolean;
+  isEmpty?: boolean;
   program: number;
   kind: number; // 0=pitched, 1=unpitched, 2=drumkit
   unpitched: number;
@@ -229,6 +230,18 @@ export interface AuthStatus {
   elevatedUntil: string;
 }
 
+export interface AiModelInfo {
+  id: string;
+  name: string;
+}
+
+export interface AiModelsResponse {
+  models: AiModelInfo[];
+  defaultModel: string;
+  lastUsedModel: string;
+  error?: string;
+}
+
 export interface SystemInfo {
   version: string;
   mode: 'desktop' | 'web';
@@ -243,7 +256,15 @@ export interface SystemInfo {
     hasSvpC: boolean;
   };
   soundFont: { name: string; path: string; size: number; found: boolean };
-  ai: { hasAgy: boolean; agyPath: string; allowAiFullAccess: boolean; activeTurnId?: string };
+  ai: {
+    hasAgy: boolean;
+    agyPath: string;
+    allowAiFullAccess: boolean;
+    activeTurnId?: string;
+    defaultModel?: string;
+    lastUsedModel?: string;
+    models?: AiModelInfo[];
+  };
   sv2BridgeDir: string;
 }
 
@@ -253,12 +274,16 @@ export interface FileReadResult {
   sha256: string;
   meta: ProjectMeta;
   ast: AstResponse;
+  parseError?: string;
 }
 
 export interface PatchProposal {
   id: string;
   turnId: string;
+  workspaceRoot?: string;
   filePath: string;
+  baseSha256?: string;
+  afterSha256?: string;
   explanation: string;
   originalText: string;
   proposedText: string;
@@ -273,6 +298,8 @@ export interface TurnRecord {
   conversationId?: string;
   filePath: string;
   permission: PermissionMode;
+  requestedModel?: string;
+  model?: string;
   prompt: string;
   startedAt: string;
   finishedAt?: string;
@@ -289,6 +316,7 @@ export interface AiStreamEvent {
   type: 'started' | 'thought' | 'delta' | 'tool_call' | 'tool_result' | 'proposal' | 'turn_applied' | 'done' | 'error';
   turnId: string;
   conversationId?: string;
+  model?: string;
   text?: string;
   toolName?: string;
   toolArgs?: unknown;

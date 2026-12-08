@@ -7,9 +7,11 @@
  * ==========================================================================*/
 #include "tympImpl.h"
 #include <ctype.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include <time.h>
 #ifdef _WIN32
+#include <direct.h>
 #include <fcntl.h>
 #include <io.h>
 #endif
@@ -199,7 +201,83 @@ static int off_of(const TimeSeg *segs, int nsegs, int col) {
     int start = 0;
     for (int i = 0; i < nsegs; i++)
         if (col >= segs[i].start_col) start = segs[i].start_col;
-    return (col - start) % mc;
+    int rel = col - start;
+    if (rel < 0) rel = 0;
+    return rel % mc;
+}
+
+/* 组内中途换拍事件(|7/8、|3/4、组头裸 7/8 等) */
+typedef struct {
+    int work;
+    int group_idx;
+    int col;
+    int beats;
+    int beat_type;
+    int line;
+    int seq;
+} MeterEv;
+
+static MeterEv *g_meters = NULL;
+static int      g_nmeters = 0, g_metercap = 0;
+static int      g_cur_group_idx = 0;
+static TimeSeg *g_cur_segs = NULL;
+static int      g_ncur_segs = 0;
+
+static void meter_push(int work, int group_idx, int col, int beats, int beat_type, int line) {
+    if (col < 0 || beats <= 0 || beat_type <= 0) return;
+    if (g_nmeters >= g_metercap) {
+        g_metercap = g_metercap ? g_metercap * 2 : 32;
+        g_meters = (MeterEv *)realloc(g_meters, (size_t)g_metercap * sizeof(MeterEv));
+    }
+    MeterEv *m = &g_meters[g_nmeters];
+    m->work = work;
+    m->group_idx = group_idx;
+    m->col = col;
+    m->beats = beats;
+    m->beat_type = beat_type;
+    m->line = line;
+    m->seq = g_nmeters;
+    g_nmeters++;
+}
+
+static int meter_ev_cmp(const void *a, const void *b) {
+    const MeterEv *x = (const MeterEv *)a;
+    const MeterEv *y = (const MeterEv *)b;
+    if (x->col != y->col) return x->col - y->col;
+    return x->seq - y->seq;
+}
+
+static int mcols_from_meter(int beats, int beat_type) {
+    int bt = beat_type > 0 ? beat_type : 4;
+    int mc = (16 * beats) / bt;
+    return mc > 0 ? mc : 1;
+}
+
+static int accu_from_beat_type(int beat_type) {
+    if (beat_type > 0 && 16 % beat_type == 0) {
+        int a = 16 / beat_type;
+        return a > 0 ? a : 1;
+    }
+    return 1;
+}
+
+static int group_avail_cols(int col, const GroupState *gs) {
+    if (g_ncur_segs > 0 && g_cur_segs)
+        return avail_cols_at(g_cur_segs, g_ncur_segs, col);
+    int mcols = mcols_from_meter(gs->beats > 0 ? gs->beats : 4,
+                                 gs->beat_type > 0 ? gs->beat_type : 4);
+    int r = mcols - (col >= 0 ? col % mcols : 0);
+    return r > 0 ? r : mcols;
+}
+
+static int group_beat_type_at(int col, const GroupState *gs) {
+    if (g_ncur_segs > 0 && g_cur_segs) {
+        int bt = g_cur_segs[0].beat_type;
+        for (int i = 0; i < g_ncur_segs; i++)
+            if (col >= g_cur_segs[i].start_col) bt = g_cur_segs[i].beat_type;
+        if (bt > 0) return bt;
+    }
+    return gs->beat_type > 0 ? gs->beat_type : 4;
 }
 
 /* 精确时值换算:tick@D(K = D/60)。dur_den>1 的音按「组身份 grp_id +
@@ -1019,11 +1097,8 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
         }
         int span;
         if (!has_next) {
-            /* 行尾事件:延续到小节末(musicxml2tymp 生成的行不含收尾占位;
-             * 小节内时值总和守恒,不跨小节,不影响既有 .tymp 输入) */
-            int mcols = 16 * gs->beats / gs->beat_type;
-            if (mcols <= 0) mcols = 16;
-            span = mcols - it->col % mcols;
+            /* 行尾事件:延续到小节末(含中途换拍边界) */
+            span = group_avail_cols(it->col, gs);
         } else {
             span = next_col - it->col;
             if (span <= 0) span = 1;
@@ -1371,9 +1446,7 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                     next_ev = nx->col; break;
                 }
                 if (next_ev < 0) {
-                    int mcols = 16 * gs->beats / gs->beat_type;
-                    if (mcols <= 0) mcols = 16;
-                    next_ev = c0 + mcols - c0 % mcols;
+                    next_ev = c0 + group_avail_cols(c0, gs);
                 }
                 int ext = next_ev - win_end;
                 if (ext > 0 && v->n > 0 && !v->notes[v->n - 1].is_rest) {
@@ -1398,8 +1471,9 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
             } else if (it->degree == 400) {       /* [..] 等分(支持 0 休止 / 后缀 / {..} 柱式) */
                 int n = it->alter > 0 ? it->alter : 1;
                 int beats = 1 + it->shift;
-                int per_beat_cols = (gs->beat_type > 0 && 16 % gs->beat_type == 0)
-                                    ? 16 / gs->beat_type : 4;
+                int bt_cur = group_beat_type_at(it->col, gs);
+                int per_beat_cols = (bt_cur > 0 && 16 % bt_cur == 0)
+                                    ? 16 / bt_cur : 4;
                 int cols = beats * per_beat_cols;
                 int per_tick = cols * (g_divisions / 4) / n;
                 int rem_t = cols * (g_divisions / 4) % n;
@@ -2884,6 +2958,16 @@ static void scan_row_directions(const char *s, GroupState *gs, int work, int sco
     scan_hairpins(s, work, scope, part_row);
 }
 
+static void report_frac_meter_diag(int line, int col, int mn, int md) {
+    if (g_collect_diag) {
+        char msg[192];
+        snprintf(msg, sizeof(msg),
+                 "拍号 %d/%d 每小节为 %.1f 列，当前 1/16 网格仅支持整数列拍号（如偶数分子 /32 或改用 /16），已忽略并保持原拍号",
+                 mn, md, (16.0 * (double)mn) / (double)(md > 0 ? md : 1));
+        tymp_diag_push(2, line, col, "METER_UNSUPPORTED_FRAC", msg);
+    }
+}
+
 static void parse_chords_row(const char *music, int len, GroupState *gs) {
     int i = 0;
     while (i < len) {
@@ -2893,8 +2977,15 @@ static void parse_chords_row(const char *music, int len, GroupState *gs) {
         while (j < len && music[j] != ' ') j++;
         char buf[64]; int n = j - i; if (n > 63) n = 63;
         memcpy(buf, music + i, n); buf[n] = '\0';
-        if (buf[0] == '|' || buf[0] == '\\') {   /* 方向标记(孤立 | 不构成和弦) */
-            record_direction(i, buf, gs);
+        if (buf[0] == '|' || buf[0] == '\\') {   /* 方向标记或 |7/8 中途换拍(孤立 | 不构成和弦) */
+            int mn = 0, md = 0;
+            if (buf[0] == '|' && parse_timesig_strict(buf + 1, &mn, &md)) {
+                meter_push(g_cur_work_dir, g_cur_group_idx, i, mn, md, g_diag_line);
+            } else if (buf[0] == '|' && parse_timesig_is_frac(buf + 1, &mn, &md)) {
+                report_frac_meter_diag(g_diag_line, i, mn, md);
+            } else {
+                record_direction(i, buf, gs);
+            }
             i = j;
             continue;
         }
@@ -2937,7 +3028,12 @@ static void parse_group_head_row(const char *head, const char *music, GroupState
             if (p[1] == '=' || (p[1] == '1' && p[2] == '=') || p[1] == '@' || p[1] == '-') {
                 parse_keyspec(p, gs);
             } else if (isdigit((unsigned char)p[1])) {
-                parse_timesig(p + 1, gs);
+                int fn = 0, fd = 0;
+                if (parse_timesig_is_frac(p + 1, &fn, &fd)) {
+                    report_frac_meter_diag(g_diag_line, 0, fn, fd);
+                } else {
+                    parse_timesig(p + 1, gs);
+                }
             } else if (p[1] == 'v' && p[2] == 'b' && isdigit((unsigned char)p[3])) {
                 parse_tempo_mark(p, gs);
             } else {
@@ -2977,9 +3073,29 @@ static void parse_group_head_row(const char *head, const char *music, GroupState
             while (i < len && (music[i] == ' ' || music[i] == '\t')) i++;
             if (i >= len) break;
             if (music[i] == '|') {
-                record_direction_ex(i, music + i, gs, work, 1, -1);
+                int mn = 0, md = 0;
+                if (parse_timesig_strict(music + i + 1, &mn, &md)) {
+                    meter_push(work, g_cur_group_idx, i, mn, md, g_diag_line);
+                } else if (parse_timesig_is_frac(music + i + 1, &mn, &md)) {
+                    report_frac_meter_diag(g_diag_line, i, mn, md);
+                } else {
+                    record_direction_ex(i, music + i, gs, work, 1, -1);
+                }
                 while (i < len && music[i] != ' ' && music[i] != '\t') i++;
                 continue;
+            }
+            if (isdigit((unsigned char)music[i])) {
+                /* rule.txt §1.1a: 组头行拍号允许省略 '|' (如 《天堂漫游舞.txt》 第4行 3/4 / 4/4) */
+                int mn = 0, md = 0;
+                if (parse_timesig_strict(music + i, &mn, &md)) {
+                    meter_push(work, g_cur_group_idx, i, mn, md, g_diag_line);
+                    while (i < len && music[i] != ' ' && music[i] != '\t') i++;
+                    continue;
+                } else if (parse_timesig_is_frac(music + i, &mn, &md)) {
+                    report_frac_meter_diag(g_diag_line, i, mn, md);
+                    while (i < len && music[i] != ' ' && music[i] != '\t') i++;
+                    continue;
+                }
             }
             if (music[i] == '{') {
                 int j = i + 1;
@@ -3038,6 +3154,21 @@ static void parse_group_tail_row(const Row *tail, GroupState *gs, int work) {
     }
     if (tail->music && tail->music[0]) {
         scan_defs_in_text(tail->music, 0, gs, NULL);
+        {
+            const char *tm = tail->music;
+            int tlen = (int)strlen(tm), ti = 0;
+            while (ti < tlen) {
+                while (ti < tlen && (tm[ti] == ' ' || tm[ti] == '\t')) ti++;
+                if (ti >= tlen) break;
+                int mn = 0, md = 0;
+                if (tm[ti] == '|' && parse_timesig_strict(tm + ti + 1, &mn, &md)) {
+                    meter_push(work, g_cur_group_idx, ti, mn, md, tail->lineno);
+                } else if (tm[ti] == '|' && parse_timesig_is_frac(tm + ti + 1, &mn, &md)) {
+                    report_frac_meter_diag(tail->lineno, ti, mn, md);
+                }
+                while (ti < tlen && tm[ti] != ' ' && tm[ti] != '\t') ti++;
+            }
+        }
         scan_row_directions(tail->music, gs, work, 0, -1);
     }
 }
@@ -3321,8 +3452,6 @@ static void apply_harmony_hash_bracket(const char *music, const ItemList *its,
                                        const Voice *mel, Voice *harm, const GroupState *gs) {
     if (!music || !harm) return;
     int len = (int)strlen(music);
-    int mcols = 16 * gs->beats / (gs->beat_type ? gs->beat_type : 4);
-    if (mcols <= 0) mcols = 16;
     for (int i = 0; i < len; i++) {
         char c = music[i];
         if (c == '#' && !(i + 1 < len && music[i + 1] >= 'A' && music[i + 1] <= 'G') && mel) {
@@ -3363,7 +3492,7 @@ static void apply_harmony_hash_bracket(const char *music, const ItemList *its,
             int next_c = -1;
             for (int k = 0; k < its->n; k++)
                 if (its->it[k].col > i && item_is_music_event(its->it[k].kind)) { next_c = its->it[k].col; break; }
-            int rdur = (next_c > i) ? (next_c - i) : (mcols - i % mcols);
+            int rdur = (next_c > i) ? (next_c - i) : group_avail_cols(i, gs);
             if (rdur > 0) {
                 Note rnt; memset(&rnt, 0, sizeof(rnt));
                 rnt.col = i; rnt.dur = rdur; rnt.is_rest = 1;
@@ -3470,15 +3599,16 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
 
     /* ---- 组织结构:每组 = 组头行 + 若干内容行 + 组尾行(延迟解析以取得组速度) ---- */
     typedef struct {
-        Row *head; Row *tail;
-        Row *body[8192];
-        int  body_accomp[8192]; /* 1 = 位于组内 #timestamp: 之后的伴奏区(rule.md §1.4) */
-        int  nbody; int idx; int work;
-        int  accomp_split_line;
+        Row  *head; Row *tail;
+        Row **body;
+        int  *body_accomp; /* 1 = 位于组内 #timestamp: 之后的伴奏区(rule.md §1.4) */
+        int   nbody; int bcap; int idx; int work;
+        int   accomp_split_line;
     } Group;
-    Group *groups = (Group *)calloc((size_t)nlines + 1, sizeof(Group));
+    int gcap = 16;
+    Group *groups = (Group *)calloc((size_t)gcap, sizeof(Group));
     int ngroups = 0;
-    Group *cg = NULL;
+    int cg_idx = -1;
     int in_accomp_zone = 0;
     int cur_work = 0;
     /* 动态作品元信息数组(解除原 8 个作品硬上限) */
@@ -3488,20 +3618,23 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
     strncpy(work_titles[0], title, 255);
     strncpy(work_authors[0], author, 255);
     g_ndirs = 0; g_last_dyn_level = 5; g_cur_work_dir = 0;
+    g_nmeters = 0; g_cur_group_idx = 0;
+    free(g_cur_segs); g_cur_segs = NULL; g_ncur_segs = 0;
     for (int i = 0; i < nlines; i++) {
         Row *r = &rows[i];
         const char *h = r->head;
         if (strstr(lines[i], "#timestamp")) {
             r->role = ROW_TIMESTAMP;
-            if (cg) {
+            if (cg_idx >= 0) {
+                Group *cg = &groups[cg_idx];
                 r->group_idx = cg->idx;
                 if (!in_accomp_zone) cg->accomp_split_line = r->lineno;
                 in_accomp_zone = 1;
             }
             continue;
         }
-        /* 新作品标题行:仅在组外(!cg)检测 " by ",避免组内英文歌词误拆作品 */
-        if (!cg && r->lineno > 2 && lines[i][0] != ' ' && lines[i][0] != '\t' && strstr(lines[i], " by ")) {
+        /* 新作品标题行:仅在组外(cg_idx < 0)检测 " by ",避免组内英文歌词误拆作品 */
+        if (cg_idx < 0 && r->lineno > 2 && lines[i][0] != ' ' && lines[i][0] != '\t' && strstr(lines[i], " by ")) {
             cur_work++;
             if (cur_work >= work_cap) {
                 int oldc = work_cap; work_cap *= 2;
@@ -3528,22 +3661,46 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
             break;
         }
         if (ghead) {
-            cg = &groups[ngroups];
-            cg->head = r; cg->tail = NULL; cg->nbody = 0; cg->idx = ngroups; cg->work = cur_work;
-            cg->accomp_split_line = 0;
+            if (ngroups >= gcap) {
+                int oldc = gcap;
+                int newc = gcap * 2;
+                Group *ng = (Group *)realloc(groups, (size_t)newc * sizeof(Group));
+                if (!ng) continue;
+                groups = ng;
+                memset(groups + oldc, 0, (size_t)(newc - oldc) * sizeof(Group));
+                gcap = newc;
+            }
+            cg_idx = ngroups;
+            Group *cg = &groups[cg_idx];
+            memset(cg, 0, sizeof(*cg));
+            cg->head = r; cg->idx = ngroups; cg->work = cur_work;
             r->role = ROW_GROUP_HEAD; r->group_idx = ngroups;
             ngroups++;
             in_accomp_zone = 0;
             continue;
         }
         if (gtail) {
-            if (cg) { cg->tail = r; r->group_idx = cg->idx; }
+            if (cg_idx >= 0) {
+                groups[cg_idx].tail = r;
+                r->group_idx = groups[cg_idx].idx;
+            }
             r->role = ROW_GROUP_TAIL;
-            cg = NULL;
+            cg_idx = -1;
             in_accomp_zone = 0;
             continue;
         }
-        if (cg && cg->nbody < 8192) {
+        if (cg_idx >= 0) {
+            Group *cg = &groups[cg_idx];
+            if (cg->nbody >= cg->bcap) {
+                int new_bcap = cg->bcap ? cg->bcap * 2 : 32;
+                Row **nb_arr = (Row **)realloc(cg->body, (size_t)new_bcap * sizeof(Row *));
+                if (!nb_arr) continue;
+                cg->body = nb_arr;
+                int *na_arr = (int *)realloc(cg->body_accomp, (size_t)new_bcap * sizeof(int));
+                if (!na_arr) continue;
+                cg->body_accomp = na_arr;
+                cg->bcap = new_bcap;
+            }
             r->group_idx = cg->idx;
             cg->body[cg->nbody] = r;
             cg->body_accomp[cg->nbody] = in_accomp_zone;
@@ -3593,8 +3750,18 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
             work_ch_start[cur_wch] = ctx.gs.nchords;
         }
         g_cur_work_dir = g->work;
+        g_cur_group_idx = gi;
         g_diag_line = g->head->lineno;
+        int prev_head_beats = ctx.gs.beats, prev_head_bt = ctx.gs.beat_type;
+        int prev_head_fifths = ctx.gs.fifths, prev_head_minor = ctx.gs.is_minor;
+        double prev_head_tempo = ctx.gs.tempo;
+        int prev_head_tv = ctx.gs.tempo_valid;
         parse_group_head_row(g->head->head, g->head->music, &ctx.gs, g->work);
+        int head_meta_changed = (ctx.gs.beats != prev_head_beats ||
+                                 ctx.gs.beat_type != prev_head_bt ||
+                                 ctx.gs.fifths != prev_head_fifths ||
+                                 ctx.gs.is_minor != prev_head_minor ||
+                                 (ctx.gs.tempo_valid && (!prev_head_tv || ctx.gs.tempo != prev_head_tempo)));
         if (!has_gs_first) { gs_first = ctx.gs; has_gs_first = 1; }
 
         int nb = g->nbody;
@@ -3686,6 +3853,84 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
                 if (item_is_music_event(its[i].it[k].kind)) { he = 1; break; }
             }
             isnum[i] = he;
+        }
+
+        /* 机动行宽松兼容 |7/8: 仅当下方声部行在 [col, end) 无 '=' 替换符时视为中途改拍号 */
+        for (int a = 0; a < nb; a++) {
+            if (isnum[a]) continue;
+            int ar = g->body[a]->role;
+            if (ar == ROW_CHORD || ar == ROW_LYRIC || ar == ROW_TIMESTAMP) continue;
+            int below = -1;
+            for (int j = a + 1; j < nb; j++) {
+                if (isnum[j] && g->body_accomp[j] == g->body_accomp[a]) { below = j; break; }
+                if (g->body[j]->role == ROW_CHORD || g->body[j]->role == ROW_TIMESTAMP) break;
+            }
+            for (int k = 0; k < its[a].n; k++) {
+                Item *it = &its[a].it[k];
+                if (it->kind != IT_SEG_PIPE || !it->text) continue;
+                int mn = 0, md = 0;
+                int is_ok = parse_timesig_strict(it->text, &mn, &md);
+                int is_fr = !is_ok && parse_timesig_is_frac(it->text, &mn, &md);
+                if (!is_ok && !is_fr) continue;
+                int has_eq = 0;
+                if (below >= 0) {
+                    for (int q = 0; q < its[below].n; q++) {
+                        const Item *bi = &its[below].it[q];
+                        if (bi->kind == IT_EQ && bi->col < it->end && bi->end > it->col) {
+                            has_eq = 1; break;
+                        }
+                    }
+                }
+                if (!has_eq) {
+                    if (is_ok) {
+                        meter_push(g->work, gi, it->col, mn, md, g->body[a]->lineno);
+                    } else {
+                        report_frac_meter_diag(g->body[a]->lineno, it->col, mn, md);
+                    }
+                    it->kind = IT_IGNORE;
+                    it->degree = 0;
+                }
+            }
+        }
+
+        /* 为本组构建临时时间轴段预览(供 row_to_voice 行尾延伸与 [..] 等分精确对齐 |7/8) */
+        free(g_cur_segs); g_cur_segs = NULL; g_ncur_segs = 0;
+        {
+            int gm_cnt = 0;
+            for (int mi = 0; mi < g_nmeters; mi++)
+                if (g_meters[mi].work == g->work && g_meters[mi].group_idx == gi) gm_cnt++;
+            if (gm_cnt > 0) {
+                MeterEv *gm = (MeterEv *)malloc((size_t)gm_cnt * sizeof(MeterEv));
+                int gk = 0;
+                for (int mi = 0; mi < g_nmeters; mi++)
+                    if (g_meters[mi].work == g->work && g_meters[mi].group_idx == gi)
+                        gm[gk++] = g_meters[mi];
+                qsort(gm, (size_t)gm_cnt, sizeof(MeterEv), meter_ev_cmp);
+                g_cur_segs = (TimeSeg *)calloc((size_t)(gm_cnt + 1), sizeof(TimeSeg));
+                int base_b = ctx.gs.beats > 0 ? ctx.gs.beats : 4;
+                int base_bt = ctx.gs.beat_type > 0 ? ctx.gs.beat_type : 4;
+                g_cur_segs[0].start_col = 0;
+                g_cur_segs[0].beats = base_b;
+                g_cur_segs[0].beat_type = base_bt;
+                g_cur_segs[0].mcols = mcols_from_meter(base_b, base_bt);
+                g_cur_segs[0].accu = accu_from_beat_type(base_bt);
+                g_ncur_segs = 1;
+                for (int mi = 0; mi < gm_cnt; mi++) {
+                    TimeSeg *last = &g_cur_segs[g_ncur_segs - 1];
+                    int mc = mcols_from_meter(gm[mi].beats, gm[mi].beat_type);
+                    int ac = accu_from_beat_type(gm[mi].beat_type);
+                    if (gm[mi].col == last->start_col) {
+                        last->beats = gm[mi].beats; last->beat_type = gm[mi].beat_type;
+                        last->mcols = mc; last->accu = ac;
+                    } else if (gm[mi].beats != last->beats || gm[mi].beat_type != last->beat_type) {
+                        TimeSeg *nx = &g_cur_segs[g_ncur_segs++];
+                        nx->start_col = gm[mi].col;
+                        nx->beats = gm[mi].beats; nx->beat_type = gm[mi].beat_type;
+                        nx->mcols = mc; nx->accu = ac;
+                    }
+                }
+                free(gm);
+            }
         }
 
         /* | 段 → 同列 = 段的替换内容;「省略中间段的长等号段」(附录 B-1) */
@@ -4069,36 +4314,108 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
             free(its[i].it);
         }
         free(its); free(isnum); free(vof);
+        free(g_cur_segs); g_cur_segs = NULL; g_ncur_segs = 0;
 
-        /* 时间轴段记录(按作品独立判断首段与状态变化,动态扩容) */
+        /* 时间轴段记录(按作品独立判断首段、跨组变化与组内中途 |7/8 换拍,动态扩容) */
         int seg_start = INT_MAX;
         for (int s2 = 0; s2 < nvrec; s2++)
             if (vrecs[s2].group_idx == gi) {
                 Voice *sv = &ctx.voices[vrecs[s2].vidx];
                 if (sv->n > 0 && sv->notes[0].col < seg_start) seg_start = sv->notes[0].col;
             }
+        int gm_cnt = 0;
+        for (int mi = 0; mi < g_nmeters; mi++)
+            if (g_meters[mi].work == g->work && g_meters[mi].group_idx == gi) gm_cnt++;
         int prev_same_work = (nsegs > 0 && segs[nsegs - 1].work == g->work);
-        if (!prev_same_work ||
+        int base_diff = (!prev_same_work ||
             ctx.gs.beats != segs[nsegs - 1].beats ||
             ctx.gs.beat_type != segs[nsegs - 1].beat_type ||
             ctx.gs.fifths != segs[nsegs - 1].fifths ||
             ctx.gs.is_minor != segs[nsegs - 1].is_minor ||
-            (ctx.gs.tempo_valid && ctx.gs.tempo != segs[nsegs - 1].tempo)) {
+            (ctx.gs.tempo_valid && ctx.gs.tempo != segs[nsegs - 1].tempo));
+        /* 空续组若自身无组头元数据变化且无音符，不压入 start_col=0 的虚假重复段 */
+        if (base_diff && (!prev_same_work || seg_start != INT_MAX || head_meta_changed)) {
             if (nsegs >= segcap) {
                 segcap = segcap ? segcap * 2 : 64;
                 segs = (TimeSeg *)realloc(segs, (size_t)segcap * sizeof(TimeSeg));
             }
             TimeSeg *ts = &segs[nsegs++];
-            ts->start_col = (seg_start == INT_MAX) ? 0 : seg_start;
-            ts->mcols = 16 * ctx.gs.beats / (ctx.gs.beat_type ? ctx.gs.beat_type : 4);
-            if (ts->mcols <= 0) ts->mcols = 16;
-            ts->beats = ctx.gs.beats; ts->beat_type = ctx.gs.beat_type;
+            /* 作品首段强制锚定 start_col=0，防止弱起前导空格令全曲小节线偏移 */
+            if (!prev_same_work) {
+                ts->start_col = 0;
+            } else {
+                int sc = (seg_start == INT_MAX) ? segs[nsegs - 2].start_col : seg_start;
+                if (sc < segs[nsegs - 2].start_col) sc = segs[nsegs - 2].start_col;
+                ts->start_col = sc;
+            }
+            ts->beats = ctx.gs.beats > 0 ? ctx.gs.beats : 4;
+            ts->beat_type = ctx.gs.beat_type > 0 ? ctx.gs.beat_type : 4;
+            ts->mcols = mcols_from_meter(ts->beats, ts->beat_type);
             ts->fifths = ctx.gs.fifths; ts->is_minor = ctx.gs.is_minor;
             ts->tempo = ctx.gs.tempo; ts->tempo_valid = ctx.gs.tempo_valid;
             ts->seg_group = gi;
             ts->work = g->work;
-            ts->accu = ctx.gs.accu > 0 ? ctx.gs.accu : 4;
+            ts->accu = accu_from_beat_type(ts->beat_type);
             ts->measure_base = 0;
+        }
+        if (gm_cnt > 0 && nsegs > 0 && segs[nsegs - 1].work == g->work) {
+            MeterEv *gm = (MeterEv *)malloc((size_t)gm_cnt * sizeof(MeterEv));
+            int gk = 0;
+            for (int mi = 0; mi < g_nmeters; mi++)
+                if (g_meters[mi].work == g->work && g_meters[mi].group_idx == gi)
+                    gm[gk++] = g_meters[mi];
+            qsort(gm, (size_t)gm_cnt, sizeof(MeterEv), meter_ev_cmp);
+            for (int mi = 0; mi < gm_cnt; mi++) {
+                /* 合并同列多个换拍记号(以最后出现者为准) */
+                if (mi + 1 < gm_cnt && gm[mi + 1].col == gm[mi].col) continue;
+                int nb_m = gm[mi].beats, nd_m = gm[mi].beat_type;
+                if (g_collect_diag && (16 * nb_m) % nd_m != 0) {
+                    char msg[160];
+                    snprintf(msg, sizeof(msg), "|%d/%d 每小节列数非整数(16*%d/%d)，已按 %d 列取整",
+                             nb_m, nd_m, nb_m, nd_m, mcols_from_meter(nb_m, nd_m));
+                    tymp_diag_push(1, gm[mi].line, gm[mi].col, "METER_FRAC_COLS", msg);
+                }
+                TimeSeg *prev = &segs[nsegs - 1];
+                int mc = mcols_from_meter(nb_m, nd_m);
+                int ac = accu_from_beat_type(nd_m);
+                if (gm[mi].col <= prev->start_col) {
+                    prev->beats = nb_m;
+                    prev->beat_type = nd_m;
+                    prev->mcols = mc;
+                    prev->accu = ac;
+                } else if (nb_m != prev->beats || nd_m != prev->beat_type) {
+                    int rel = gm[mi].col - prev->start_col;
+                    if (g_collect_diag && prev->mcols > 0 && (rel % prev->mcols) != 0) {
+                        char msg[180];
+                        snprintf(msg, sizeof(msg), "|%d/%d 未落在上一拍号(%d/%d)小节线上(偏移 +%d 列)，前一小节将截断补休止",
+                                 nb_m, nd_m, prev->beats, prev->beat_type, rel % prev->mcols);
+                        tymp_diag_push(1, gm[mi].line, gm[mi].col, "METER_OFF_BARLINE", msg);
+                    }
+                    TimeSeg snapshot = *prev;
+                    if (nsegs >= segcap) {
+                        segcap = segcap ? segcap * 2 : 64;
+                        segs = (TimeSeg *)realloc(segs, (size_t)segcap * sizeof(TimeSeg));
+                    }
+                    TimeSeg *ts = &segs[nsegs++];
+                    ts->start_col = gm[mi].col;
+                    ts->mcols = mc;
+                    ts->beats = nb_m;
+                    ts->beat_type = nd_m;
+                    ts->fifths = snapshot.fifths;
+                    ts->is_minor = snapshot.is_minor;
+                    ts->tempo = snapshot.tempo;
+                    ts->tempo_valid = 0; /* 中途换拍不重复输出冗余 <metronome> */
+                    ts->seg_group = gi;
+                    ts->work = g->work;
+                    ts->accu = ac;
+                    ts->measure_base = 0;
+                }
+            }
+            /* 将组尾最终拍号延续到后续空续组 */
+            ctx.gs.beats = segs[nsegs - 1].beats;
+            ctx.gs.beat_type = segs[nsegs - 1].beat_type;
+            ctx.gs.accu = segs[nsegs - 1].accu;
+            free(gm);
         }
     }
     if (cur_wch >= 0 && cur_wch < nworks) work_ch_end[cur_wch] = ctx.gs.nchords;
@@ -4123,6 +4440,10 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
             ginfo[gi].head_line = groups[gi].head ? groups[gi].head->lineno : 0;
             ginfo[gi].tail_line = groups[gi].tail ? groups[gi].tail->lineno : 0;
             ginfo[gi].accomp_split_line = groups[gi].accomp_split_line;
+        }
+        for (int gi = 0; gi < ngroups; gi++) {
+            free(groups[gi].body);
+            free(groups[gi].body_accomp);
         }
         free(groups);
         TympParsedView view;
@@ -4163,6 +4484,8 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
         free(segs); free(work_ch_start); free(work_ch_end);
         free(work_titles); free(work_authors); free(vrecs);
         free(g_dirs); g_dirs = NULL; g_ndirs = g_dircap = 0;
+        free(g_meters); g_meters = NULL; g_nmeters = g_metercap = 0;
+        free(g_cur_segs); g_cur_segs = NULL; g_ncur_segs = 0;
         for (int i = 0; i < nlines; i++) { free(rows[i].head); free(rows[i].music); }
         free(rows);
         for (int i = 0; i < ctx.nvoices; i++) {
@@ -4179,6 +4502,10 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
         free(lines);
         g_collect_diag = 0;
         return hrc;
+    }
+    for (int gi = 0; gi < ngroups; gi++) {
+        free(groups[gi].body);
+        free(groups[gi].body_accomp);
     }
     free(groups);
 
@@ -4835,7 +5162,8 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
         fprintf(wfp, "  <identification><creator type=\"composer\">"); write_xml_escaped(wfp, wa, 0); fprintf(wfp, "</creator></identification>\n");
         fprintf(wfp, "  <part-list>\n");
         int chan = 0;
-        char used_ids[2048][64]; int nused_ids = 0;
+        char (*used_ids)[64] = (char (*)[64])calloc(2048, 64);
+        int nused_ids = 0;
         for (int i = 0; i < nvrec; i++) {
             if (vrecs[i].work != w) continue;
             Voice *v = &ctx.voices[vrecs[i].vidx];
@@ -4846,7 +5174,7 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
                 char tmp_id[64]; snprintf(tmp_id, sizeof(tmp_id), "P%.62s", pid);
                 strcpy(pid, tmp_id);
             }
-            {   /* ID 独一化:与本作品内已用 id 去重 */
+            if (used_ids) {   /* ID 独一化:与本作品内已用 id 去重 */
                 int dup = 1;
                 while (dup) {
                     dup = 0;
@@ -4891,6 +5219,7 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
             }
             fprintf(wfp, "    </score-part>\n");
         }
+        free(used_ids);
         fprintf(wfp, "  </part-list>\n");
 
     int pi = 0;
@@ -4923,8 +5252,24 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
                 tgs.is_minor = wsegs_tmp[seg_idx].is_minor;
                 tgs.tempo = wsegs_tmp[seg_idx].tempo;
                 tgs.tempo_valid = wsegs_tmp[seg_idx].tempo_valid;
-                write_attributes_voice(wfp, &tgs, v);
-                if (tgs.tempo_valid || m == 0) {
+                const TimeSeg *pseg = (seg_idx > 0) ? &wsegs_tmp[seg_idx - 1] : NULL;
+                if (m == 0 || !pseg) {
+                    write_attributes_voice(wfp, &tgs, v);
+                } else {
+                    int key_chg = (tgs.fifths != pseg->fifths || tgs.is_minor != pseg->is_minor);
+                    int time_chg = (tgs.beats != pseg->beats || tgs.beat_type != pseg->beat_type);
+                    if (key_chg || time_chg) {
+                        fprintf(wfp, "      <attributes>\n");
+                        if (key_chg)
+                            fprintf(wfp, "        <key><fifths>%d</fifths><mode>%s</mode></key>\n",
+                                    tgs.fifths, tgs.is_minor ? "minor" : "major");
+                        if (time_chg)
+                            fprintf(wfp, "        <time><beats>%d</beats><beat-type>%d</beat-type></time>\n",
+                                    tgs.beats, tgs.beat_type);
+                        fprintf(wfp, "      </attributes>\n");
+                    }
+                }
+                if (m == 0 || (tgs.tempo_valid && (!pseg || tgs.tempo != pseg->tempo))) {
                     double bpm = tgs.tempo > 0 ? tgs.tempo : 120.0;
                     fprintf(wfp, "      <direction>\n        <direction-type>"
                                 "<metronome><beat-unit>quarter</beat-unit><per-minute>%.0f</per-minute></metronome>"
@@ -5100,10 +5445,17 @@ int tymp_emit_json_ast_stream(const TympParsedView *view, FILE *out) {
             view->parse_ms, view->head_width);
     for (int w = 0; w < view->nworks; w++) {
         if (w) fputc(',', out);
-        int mc = 16;
+        TimeSeg *ws = (TimeSeg *)malloc((size_t)(view->nsegs > 0 ? view->nsegs : 1) * sizeof(TimeSeg));
+        int nws = 0;
         for (int s = 0; s < view->nsegs; s++)
-            if (view->segs[s].work == w) { mc = view->segs[s].mcols > 0 ? view->segs[s].mcols : 16; break; }
-        int max_m = (wmax[w] + mc - 1) / mc;
+            if (view->segs[s].work == w) ws[nws++] = view->segs[s];
+        int max_m = 1;
+        if (wmax[w] > 0) {
+            max_m = measure_of(ws, nws, wmax[w] - 1) + 1;
+        }
+        if (nws > 0 && ws[nws - 1].measure_base + 1 > max_m)
+            max_m = ws[nws - 1].measure_base + 1;
+        free(ws);
         if (max_m < 1) max_m = 1;
         fprintf(out, "{\"index\":%d,\"title\":", w);
         tymp_write_json_str(out, view->work_titles[w]);
@@ -5160,7 +5512,7 @@ int tymp_emit_json_ast_stream(const TympParsedView *view, FILE *out) {
         tymp_write_json_str(out, v->name_en ? v->name_en : "");
         fputs(",\"nameZh\":", out);
         tymp_write_json_str(out, v->name_zh ? v->name_zh : "");
-        fprintf(out, ",\"line\":%d,\"groupIdx\":%d,\"workIdx\":%d,\"isMelody\":%s,\"isHarmony\":%s,\"isAccomp\":%s,"
+        fprintf(out, ",\"line\":%d,\"groupIdx\":%d,\"workIdx\":%d,\"isMelody\":%s,\"isHarmony\":%s,\"isAccomp\":%s,\"isEmpty\":false,"
                      "\"program\":%d,\"kind\":%d,\"unpitched\":%d,\"clef\":\"%s\",\"transpose\":%d,\"octaveBase\":%d",
                 v->src_line, v->group_idx, v->work_idx,
                 v->is_melody ? "true" : "false", v->is_harmony ? "true" : "false",
@@ -5223,6 +5575,173 @@ int tymp_emit_json_ast_stream(const TympParsedView *view, FILE *out) {
             fputs("]}", out);
         }
         fputs("]}", out);
+    }
+
+    /* 仅向 IDE JSON-AST 输出已声明但尚未填音符的空声部槽位（不改动 ctx->voices，
+     * 从而保持 MusicXML 与纯 C99 tymp2svp 导出语义 100% 不变） */
+    {
+        int emitted_any = (ctx->nvoices > 0);
+        int slot_seq = 0;
+        unsigned char *is_slot = view->nlines > 0 ? (unsigned char *)calloc((size_t)view->nlines, 1) : NULL;
+        for (int i = 0; i < ctx->nvoices; i++) {
+            int sl = ctx->voices[i].src_line;
+            for (int ri = 0; ri < view->nlines; ri++) {
+                if (view->rows[ri].lineno == sl && is_slot) { is_slot[ri] = 2; break; }
+            }
+        }
+        /* 先标记所有属于空声部槽的行索引，便于准确挂载 auxAboveLines */
+        for (int g = 0; g < view->ngroups && is_slot; g++) {
+            const TympGroupInfo *gi = &view->groups[g];
+            int h_lo = gi->head_line;
+            int h_hi = gi->tail_line > h_lo ? gi->tail_line : (view->nlines > 0 ? view->rows[view->nlines - 1].lineno + 1 : 0);
+            for (int ri = 0; ri < view->nlines; ri++) {
+                const Row *r = &view->rows[ri];
+                if (r->lineno <= h_lo || r->lineno >= h_hi) continue;
+                if (is_slot[ri] || r->role != ROW_BLANK) continue;
+                const char *h = r->head ? r->head : "";
+                const char *m = r->music ? r->music : "";
+                const char *ht = h;
+                while (*ht == ' ' || *ht == '\t') ht++;
+                int in_acc = (gi->accomp_split_line > 0 && r->lineno > gi->accomp_split_line);
+                char iid[64] = {0}, iname[128] = {0};
+                int iprog = 0;
+                parse_instrument_head(h, m, iid, sizeof(iid), iname, sizeof(iname), &iprog);
+                if (iid[0]) {
+                    is_slot[ri] = 1;
+                } else if (!in_acc && ht[0] == '[') {
+                    is_slot[ri] = 1;
+                } else if (!in_acc) {
+                    int has_lv = (strstr(h, "LV") != NULL || strstr(h, "Melody") != NULL ||
+                                  strstr(h, "melody") != NULL || parse_head_octave(h) > 0);
+                    int next_is_lyr = (ri + 1 < view->nlines &&
+                                       view->rows[ri + 1].lineno < h_hi &&
+                                       view->rows[ri + 1].role == ROW_LYRIC &&
+                                       (ri == 0 || !is_slot[ri - 1]));
+                    if (has_lv || next_is_lyr) is_slot[ri] = 1;
+                }
+            }
+        }
+        for (int g = 0; g < view->ngroups && is_slot; g++) {
+            const TympGroupInfo *gi = &view->groups[g];
+            int h_lo = gi->head_line;
+            int h_hi = gi->tail_line > h_lo ? gi->tail_line : (view->nlines > 0 ? view->rows[view->nlines - 1].lineno + 1 : 0);
+            int mel_oct = 4;
+            int slot_harm = 0;
+            for (int ri = 0; ri < view->nlines; ri++) {
+                if (is_slot[ri] != 1) continue;
+                const Row *r = &view->rows[ri];
+                if (r->lineno <= h_lo || r->lineno >= h_hi) continue;
+                const char *h = r->head ? r->head : "";
+                const char *m = r->music ? r->music : "";
+                const char *ht = h;
+                while (*ht == ' ' || *ht == '\t') ht++;
+                int in_acc = (gi->accomp_split_line > 0 && r->lineno > gi->accomp_split_line);
+                char iid[64] = {0}, iname[128] = {0};
+                int iprog = 0;
+                parse_instrument_head(h, m, iid, sizeof(iid), iname, sizeof(iname), &iprog);
+
+                int s_mel = 0, s_harm = 0, s_acc = 0;
+                char vid[64] = {0}, pid[16] = {0}, ven[128] = {0}, vzh[128] = {0};
+                int prog = 1, kind = INS_PITCHED, unp = 0;
+                int hoct = parse_head_octave(h);
+                int oct_base = hoct > 0 ? hoct : 4;
+
+                if (iid[0]) {
+                    s_acc = 1;
+                    strncpy(vid, iid, sizeof(vid) - 1);
+                    strncpy(ven, iname[0] ? iname : iid, sizeof(ven) - 1);
+                    prog = iprog > 0 ? iprog : 1;
+                    const InstrumentPrototype *pr = lookup_instrument_proto(iid, iname);
+                    if (pr) {
+                        kind = pr->kind; unp = pr->unpitched;
+                        if (pr->base_id) strncpy(pid, pr->base_id, sizeof(pid) - 1);
+                        if (pr->chinese) strncpy(vzh, pr->chinese, sizeof(vzh) - 1);
+                        if (iprog <= 0 && pr->gm_program > 0) prog = pr->gm_program;
+                        if (!iname[0] && pr->base_name) strncpy(ven, pr->base_name, sizeof(ven) - 1);
+                    }
+                    if (!iname[0] && !vzh[0]) {
+                        for (int vi = 0; vi < ctx->nvoices; vi++) {
+                            if (ctx->voices[vi].id && !strcmp(ctx->voices[vi].id, vid)) {
+                                if (ctx->voices[vi].name_en) strncpy(ven, ctx->voices[vi].name_en, sizeof(ven) - 1);
+                                if (ctx->voices[vi].name_zh) strncpy(vzh, ctx->voices[vi].name_zh, sizeof(vzh) - 1);
+                                strncpy(pid, ctx->voices[vi].proto_id, sizeof(pid) - 1);
+                                prog = ctx->voices[vi].program > 0 ? ctx->voices[vi].program : prog;
+                                kind = ctx->voices[vi].kind; unp = ctx->voices[vi].unpitched;
+                                break;
+                            }
+                        }
+                    }
+                } else if (!in_acc && ht[0] == '[') {
+                    s_harm = 1;
+                    slot_harm++;
+                    snprintf(vid, sizeof(vid), "H%d", slot_harm);
+                    snprintf(ven, sizeof(ven), "Harmony %d", slot_harm);
+                    snprintf(vzh, sizeof(vzh), "和声 %d", slot_harm);
+                    if (hoct <= 0) oct_base = mel_oct;
+                } else {
+                    s_mel = 1;
+                    strcpy(vid, "P0");
+                    strcpy(ven, "Melody");
+                    strcpy(vzh, "主唱");
+                    mel_oct = oct_base;
+                }
+
+                Voice tmpv;
+                memset(&tmpv, 0, sizeof(tmpv));
+                strncpy(tmpv.proto_id, pid, sizeof(tmpv.proto_id) - 1);
+                tmpv.name_en = ven;
+                tmpv.program = prog;
+                tmpv.kind = kind;
+                int tr_d = 0, tr_c = 0;
+                proto_transpose(pid, &tr_d, &tr_c);
+                const char *clef = (kind != INS_PITCHED) ? "percussion" : (voice_uses_bass_clef(&tmpv) ? "F" : "G");
+
+                int aux_up[8], n_au = 0;
+                for (int k = ri - 1; k >= 0 && n_au < 4; k--) {
+                    const Row *ar = &view->rows[k];
+                    if (ar->lineno <= h_lo) break;
+                    if (gi->accomp_split_line > 0 && in_acc && ar->lineno <= gi->accomp_split_line) break;
+                    if (is_slot[k] || ar->role != ROW_BLANK) break;
+                    /* 若上面还有紧邻槽位，则跳过属于上一槽位的下机动行（仅保留最近一行给当前槽） */
+                    if (k > 0 && is_slot[k - 1] && n_au > 0) break;
+                    aux_up[n_au++] = ar->lineno;
+                }
+                int lyr_dn[4], n_ld = 0;
+                if (!s_acc) {
+                    for (int k = ri + 1; k < view->nlines && n_ld < 4; k++) {
+                        const Row *lr = &view->rows[k];
+                        if (lr->lineno >= h_hi) break;
+                        if (gi->accomp_split_line > 0 && lr->lineno >= gi->accomp_split_line) break;
+                        if (is_slot[k]) break;
+                        if (lr->role == ROW_LYRIC) { lyr_dn[n_ld++] = lr->lineno; break; }
+                        if (lr->role != ROW_BLANK) break;
+                    }
+                }
+
+                slot_seq++;
+                if (emitted_any) fputc(',', out);
+                emitted_any = 1;
+                fprintf(out, "{\"index\":%d,\"id\":", -slot_seq);
+                tymp_write_json_str(out, vid);
+                fputs(",\"protoId\":", out);
+                tymp_write_json_str(out, pid);
+                fputs(",\"nameEn\":", out);
+                tymp_write_json_str(out, ven);
+                fputs(",\"nameZh\":", out);
+                tymp_write_json_str(out, vzh);
+                fprintf(out, ",\"line\":%d,\"groupIdx\":%d,\"workIdx\":%d,\"isMelody\":%s,\"isHarmony\":%s,\"isAccomp\":%s,\"isEmpty\":true,"
+                             "\"program\":%d,\"kind\":%d,\"unpitched\":%d,\"clef\":\"%s\",\"transpose\":%d,\"octaveBase\":%d",
+                        r->lineno, gi->index, gi->work,
+                        s_mel ? "true" : "false", s_harm ? "true" : "false", s_acc ? "true" : "false",
+                        prog, kind, unp, clef, tr_c, oct_base);
+                fputs(",\"auxAboveLines\":[", out);
+                for (int a = 0; a < n_au; a++) fprintf(out, "%s%d", a ? "," : "", aux_up[a]);
+                fputs("],\"auxBelowLines\":[],\"lyricLines\":[", out);
+                for (int a = 0; a < n_ld; a++) fprintf(out, "%s%d", a ? "," : "", lyr_dn[a]);
+                fputs("],\"notes\":[]}", out);
+            }
+        }
+        free(is_slot);
     }
 
     fputs("],\"chords\":[", out);
@@ -5338,6 +5857,34 @@ void tymp_emit_instruments_json(FILE *out) {
     fputs("]}\n", out);
 }
 
+void tymp_set_nodump(int nodump) {
+    g_nodump = nodump ? 1 : 0;
+}
+
+void tymp_reset_parser_globals(void) {
+    g_fp = NULL;
+    g_divisions = 60;
+    g_nodump = 0;
+    g_fifths = 0;
+    g_unpitched_part = 0;
+    g_display_step = 'F';
+    g_display_octave = 4;
+    g_note_instrument = NULL;
+    g_up_cnt = 0;
+    g_dn_cnt = 0;
+    g_verbose = 0;
+    free(g_dirs); g_dirs = NULL; g_ndirs = 0; g_dircap = 0;
+    g_cur_work_dir = 0;
+    g_last_dyn_level = 5;
+    free(g_meters); g_meters = NULL; g_nmeters = 0; g_metercap = 0;
+    g_cur_group_idx = 0;
+    free(g_cur_segs); g_cur_segs = NULL; g_ncur_segs = 0;
+    tymp_diag_clear();
+    g_diag_line = 0;
+    g_collect_diag = 0;
+    reset_grp_id();
+}
+
 #ifndef TYMP_LIB_MODE
 static int hook_emit_ast_cb(const TympParsedView *view, void *ud) {
     return tymp_emit_json_ast_stream(view, (FILE *)ud);
@@ -5357,7 +5904,11 @@ static int make_opt_path(const char *src, const char *ext, char *out, size_t sz)
     memcpy(out, src, dirlen);
     memcpy(out + dirlen, "opt/", 4);
     out[dirlen + 4] = '\0';
-    mkdir(out);
+#ifdef _WIN32
+    _mkdir(out);
+#else
+    mkdir(out, 0755);
+#endif
     char *p = out + dirlen + 4;
     strcpy(p, base);
     char *dot = strrchr(p, '.');

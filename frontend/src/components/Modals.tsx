@@ -10,18 +10,35 @@ import {
   ShieldAlert,
   X,
 } from 'lucide-react';
-import { api } from '../api/client';
+import { api, type ApiError } from '../api/client';
 import type { Sv2Instance, Sv2PushPlan } from '../api/types';
+import { ServerPairModal } from './ServerPairModal';
 import { useStudioStore } from '../store/studioStore';
+
+const VALID_BEAT_TYPES = new Set([1, 2, 4, 8, 16, 32]);
+
+function validateMeterPair(beats: number, beatType: number): string | null {
+  if (!Number.isInteger(beats) || beats < 1 || beats > 64) {
+    return '拍号分子必须是 1–64 的整数';
+  }
+  if (!VALID_BEAT_TYPES.has(beatType)) {
+    return '拍号分母仅支持 1 / 2 / 4 / 8 / 16 / 32';
+  }
+  if ((16 * beats) % beatType !== 0) {
+    return `拍号 ${beats}/${beatType} 每小节为 ${(16 * beats) / beatType} 列，无法对齐 1/16 整数列网格（如 6/32=3 列合法，5/32 非法）`;
+  }
+  return null;
+}
 
 const ModalShell: React.FC<{
   title: React.ReactNode;
   onClose: () => void;
   width?: number;
+  zIndex?: number;
   footer?: React.ReactNode;
   children: React.ReactNode;
-}> = ({ title, onClose, width = 620, footer, children }) => (
-  <div className="modal-backdrop" onMouseDown={onClose}>
+}> = ({ title, onClose, width = 620, zIndex, footer, children }) => (
+  <div className="modal-backdrop" style={zIndex ? { zIndex } : undefined} onMouseDown={onClose}>
     <div className="modal-card" style={{ width: `min(${width}px, 96vw)` }} onMouseDown={(e) => e.stopPropagation()}>
       <div className="modal-header">
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>{title}</span>
@@ -95,6 +112,7 @@ const NewScoreModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   const instruments = useStudioStore((s) => s.instruments);
   const refreshFiles = useStudioStore((s) => s.refreshFiles);
   const openFile = useStudioStore((s) => s.openFile);
+  const guardUnsavedChanges = useStudioStore((s) => s.guardUnsavedChanges);
   const showToast = useStudioStore((s) => s.showToast);
 
   const [fileName, setFileName] = useState('new_song.tymp');
@@ -110,6 +128,7 @@ const NewScoreModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   const [selectedIds, setSelectedIds] = useState<string[]>(['PNO', 'AGTR']);
   const [filter, setFilter] = useState('');
   const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
 
   const protos = instruments?.prototypes ?? [];
   const filtered = protos.filter((p) => {
@@ -118,9 +137,22 @@ const NewScoreModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   });
 
   const create = async () => {
+    setErr('');
+    const trimmed = fileName.trim();
+    if (!trimmed) {
+      setErr('请输入文件名');
+      return;
+    }
+    const meterErr = validateMeterPair(beats, beatType);
+    if (meterErr) {
+      setErr(meterErr);
+      return;
+    }
+    const proceed = await guardUnsavedChanges('新建乐谱');
+    if (!proceed) return;
     setBusy(true);
     try {
-      const target = fileName.endsWith('.tymp') || fileName.endsWith('.txt') ? fileName : fileName + '.tymp';
+      const target = trimmed.endsWith('.tymp') || trimmed.endsWith('.txt') ? trimmed : trimmed + '.tymp';
       const chosen = selectedIds
         .map((id) => protos.find((p) => p.id === id))
         .filter((p): p is NonNullable<typeof p> => Boolean(p))
@@ -144,11 +176,19 @@ const NewScoreModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
         instruments: chosen.length ? chosen : [{ id: 'PNO', name: 'Acoustic Grand Piano', program: 1, octave: 4 }],
       });
       await refreshFiles();
-      await openFile(target);
+      await openFile(target, { force: true });
       showToast(`已创建 ${target}`, 'success');
       onClose();
     } catch (e) {
-      showToast(`创建失败: ${e instanceof Error ? e.message : String(e)}`, 'danger');
+      const apiErr = e as Partial<ApiError> | null;
+      const msg =
+        apiErr?.status === 409
+          ? `同名乐谱 "${trimmed.endsWith('.tymp') || trimmed.endsWith('.txt') ? trimmed : trimmed + '.tymp'}" 已存在，已拒绝覆盖原稿，请更换文件名。`
+          : e instanceof Error
+          ? e.message
+          : String(e);
+      setErr(msg);
+      showToast(`创建失败: ${msg}`, 'danger');
     } finally {
       setBusy(false);
     }
@@ -167,10 +207,29 @@ const NewScoreModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
         </>
       }
     >
+      {err && (
+        <div
+          data-testid="new-score-error"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            padding: '7px 10px',
+            borderRadius: 6,
+            border: '1px solid var(--danger)',
+            background: 'rgba(239, 68, 68, 0.12)',
+            color: 'var(--danger)',
+            fontSize: 12,
+          }}
+        >
+          <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+          <span>{err}</span>
+        </div>
+      )}
       <div className="grid-3">
         <div className="field">
           <label>文件名</label>
-          <input value={fileName} onChange={(e) => setFileName(e.target.value)} />
+          <input value={fileName} onChange={(e) => { setFileName(e.target.value); setErr(''); }} />
         </div>
         <div className="field">
           <label>曲名 Title</label>
@@ -193,9 +252,9 @@ const NewScoreModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
         <div className="field">
           <label>拍号 Meter</label>
           <div style={{ display: 'flex', gap: 4 }}>
-            <input type="number" min={1} max={12} value={beats} onChange={(e) => setBeats(+e.target.value || 4)} style={{ width: '50%' }} />
-            <select value={beatType} onChange={(e) => setBeatType(+e.target.value)} style={{ width: '50%' }}>
-              {[2, 4, 8, 16].map((b) => <option key={b} value={b}>{b}</option>)}
+            <input type="number" min={1} max={64} value={beats} onChange={(e) => { setBeats(+e.target.value || 4); setErr(''); }} style={{ width: '50%' }} />
+            <select value={beatType} onChange={(e) => { setBeatType(+e.target.value); setErr(''); }} style={{ width: '50%' }}>
+              {[1, 2, 4, 8, 16, 32].map((b) => <option key={b} value={b}>{b}</option>)}
             </select>
           </div>
         </div>
@@ -280,16 +339,29 @@ const ExportModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   const [chordPickBottom, setChordPickBottom] = useState(false);
   const [busy, setBusy] = useState(false);
   const [log, setLog] = useState('');
+  const works = ast?.works ?? [];
+  const isMultiWork = works.length > 1;
+  const [workSel, setWorkSel] = useState<'all' | number>('all');
+
+  useEffect(() => {
+    if (workSel !== 'all' && workSel >= works.length) {
+      setWorkSel('all');
+    }
+  }, [works.length, workSel]);
 
   const curFmt = FORMATS.find((f) => f.id === format) ?? FORMATS[0];
   const baseName = (filePath.split('/').pop() || 'score').replace(/\.[^.]+$/, '');
+  const singleFileAllWorks = format === 'tymp' || format === 'expanded';
+  const exportAsZip = isMultiWork && workSel === 'all' && !singleFileAllWorks;
+  const resolvedWorkIdx = typeof workSel === 'number' && workSel >= 0 && workSel < works.length ? workSel : 0;
 
   const buildReq = () => ({
     format,
     noLyrics,
     mirrorDynamics,
+    ...(exportAsZip ? { allWorks: true } : { workIdx: resolvedWorkIdx, allWorks: false }),
     svpOpts: {
-      workIdx: 0,
+      workIdx: resolvedWorkIdx,
       vocalsOnly,
       tracks: selectedTracks.length ? selectedTracks : undefined,
       autoExpr,
@@ -297,7 +369,7 @@ const ExportModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
       orphanLyric,
       chordPickBottom,
     },
-    jianpuOpts: { workIdx: 0, measuresPerRow: 4, showChords: true, showLyrics: true },
+    jianpuOpts: { workIdx: resolvedWorkIdx, measuresPerRow: 4, showChords: true, showLyrics: true },
   });
 
   const run = async (download: boolean) => {
@@ -305,8 +377,9 @@ const ExportModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
     setLog('');
     try {
       if (download) {
-        await api.exportDownload(filePath, content, buildReq(), baseName + curFmt.ext);
-        showToast(`已下载 ${baseName + curFmt.ext}`, 'success');
+        const fallback = exportAsZip ? baseName + '.zip' : baseName + curFmt.ext;
+        const actual = await api.exportDownload(filePath, content, buildReq(), fallback);
+        if (actual) showToast(`已下载 ${actual}`, 'success');
       } else {
         const res = await api.exportToWorkspace(filePath, content, buildReq());
         setLog(res.log || `已写入 ${res.outPath}`);
@@ -334,11 +407,35 @@ const ExportModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
             保存到服务端工作区
           </button>
           <button className="btn btn-primary" onClick={() => void run(true)} disabled={busy}>
-            <Download size={13} /> {busy ? '导出中…' : `下载 ${curFmt.ext}`}
+            <Download size={13} /> {busy ? '导出中…' : exportAsZip ? '下载 .zip' : `下载 ${curFmt.ext}`}
           </button>
         </>
       }
     >
+      {isMultiWork && (
+        <div
+          className="field"
+          style={{
+            padding: '8px 10px',
+            borderRadius: 7,
+            background: 'var(--bg-panel-alt)',
+            border: '1px solid var(--border-subtle)',
+          }}
+        >
+          <label>导出作品范围（当前文件包含 {works.length} 首作品）</label>
+          <select
+            value={workSel === 'all' ? 'all' : String(workSel)}
+            onChange={(e) => setWorkSel(e.target.value === 'all' ? 'all' : Number(e.target.value))}
+          >
+            <option value="all">全部作品打包 (.zip · 共 {works.length} 首)</option>
+            {works.map((w, i) => (
+              <option key={w.index ?? i} value={String(i)}>
+                仅导出第 {i + 1} 首：{w.title || '未命名作品'}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
         {FORMATS.map((f) => {
           const disabled = Boolean(f.needMs4 && !system?.capabilities.hasMuseScore4);
@@ -405,7 +502,7 @@ const ExportModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
           </div>
           {!vocalsOnly && (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
-              {(ast?.voices ?? []).map((v) => {
+              {(ast?.voices ?? []).filter((v) => !v.isEmpty && v.index >= 0).map((v) => {
                 const on = selectedTracks.includes(v.index);
                 return (
                   <button
@@ -626,18 +723,32 @@ const Sv2PushModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
 /* ── 5. tympTools Modals (Remeter & Add Track/Group) ────────────────────── */
 const RemeterModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   const content = useStudioStore((s) => s.content);
-  const setContentRaw = useStudioStore((s) => s.setContentRaw);
+  const ast = useStudioStore((s) => s.ast);
+  const applyToolResult = useStudioStore((s) => s.applyToolResult);
   const showToast = useStudioStore((s) => s.showToast);
+  const groups = ast?.groups ?? [];
   const [group, setGroup] = useState(1);
   const [meter, setMeter] = useState('3/4');
   const [busy, setBusy] = useState(false);
 
   const apply = async () => {
+    const trimmed = meter.trim();
+    const mm = /^(\d+)\/(\d+)$/.exec(trimmed);
+    if (!mm) {
+      showToast('拍号格式应为 分子/分母（如 3/4、7/8）', 'warn');
+      return;
+    }
+    const meterErr = validateMeterPair(Number(mm[1]), Number(mm[2]));
+    if (meterErr) {
+      showToast(meterErr, 'warn');
+      return;
+    }
     setBusy(true);
     try {
-      const res = await api.runTool(content, 'remeter', ['-g', String(group), '-m', meter]);
-      setContentRaw(res.content, `重排拍号 ${meter}`);
-      showToast(res.log || `已重排 Group #${group} 为 ${meter}`, 'success');
+      // tympTools remeter <file> <group_1based> <num/den>
+      const res = await api.runTool(content, 'remeter', [String(group), trimmed]);
+      applyToolResult(res.content, res.ast, `重排第 ${group} 组拍号 → ${trimmed}`);
+      showToast(res.log || `已重排 Group #${group} 为 ${trimmed}`, 'success');
       onClose();
     } catch (e) {
       showToast(e instanceof Error ? e.message : String(e), 'danger');
@@ -649,54 +760,131 @@ const RemeterModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   return (
     <ModalShell
       title="tympTools · 重排拍号与标尺 (remeter)"
-      width={420}
+      width={430}
       onClose={onClose}
       footer={
         <>
           <button className="btn" onClick={onClose}>取消</button>
-          <button className="btn btn-primary" onClick={() => void apply()} disabled={busy}>
+          <button className="btn btn-primary" onClick={() => void apply()} disabled={busy || groups.length === 0}>
             {busy ? '处理中…' : '执行并压入 Undo'}
           </button>
         </>
       }
     >
-      <div className="grid-2">
-        <div className="field">
-          <label>段落序号 (1-based)</label>
-          <input type="number" min={1} value={group} onChange={(e) => setGroup(+e.target.value || 1)} />
+      {groups.length === 0 ? (
+        <div style={{ fontSize: 12, color: 'var(--warn)' }}>
+          当前文件尚无任何乐谱组，请先通过「+ 组/声部 → 追加新段落组」创建首组。
         </div>
-        <div className="field">
-          <label>目标拍号</label>
-          <select value={meter} onChange={(e) => setMeter(e.target.value)}>
-            {['4/4', '3/4', '2/4', '6/8', '2/2', '5/4', '7/8'].map((m) => (
-              <option key={m} value={m}>{m}</option>
-            ))}
-          </select>
+      ) : (
+        <div className="grid-2">
+          <div className="field">
+            <label>目标段落组 (1-based)</label>
+            <select value={group} onChange={(e) => setGroup(+e.target.value || 1)}>
+              {groups.map((g, i) => (
+                <option key={g.index} value={i + 1}>
+                  Group #{i + 1} (L{g.headLine}–L{g.tailLine})
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="field">
+            <label>目标拍号</label>
+            <select value={meter} onChange={(e) => setMeter(e.target.value)}>
+              {['4/4', '3/4', '2/4', '6/8', '2/2', '3/8', '9/8', '5/4', '7/8'].map((m) => (
+                <option key={m} value={m}>{m}</option>
+              ))}
+            </select>
+          </div>
         </div>
-      </div>
+      )}
     </ModalShell>
   );
 };
 
 const AddTrackModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   const content = useStudioStore((s) => s.content);
-  const setContentRaw = useStudioStore((s) => s.setContentRaw);
+  const ast = useStudioStore((s) => s.ast);
+  const caret = useStudioStore((s) => s.caret);
+  const instruments = useStudioStore((s) => s.instruments);
+  const applyToolResult = useStudioStore((s) => s.applyToolResult);
   const showToast = useStudioStore((s) => s.showToast);
-  const [subcmd, setSubcmd] = useState<'add-accomp' | 'add-harmony' | 'add-group'>('add-accomp');
+
+  const groups = ast?.groups ?? [];
+  const defaultGroupIdx = useMemo(() => {
+    const found = groups.findIndex((g) => caret.line >= g.headLine && caret.line <= g.tailLine);
+    return found >= 0 ? found : 0;
+  }, [groups, caret.line]);
+
+  const [subcmd, setSubcmd] = useState<'add-group' | 'add-accomp' | 'add-harmony'>(
+    groups.length === 0 ? 'add-group' : 'add-group'
+  );
+  const [groupIdx, setGroupIdx] = useState(defaultGroupIdx);
+  const [atLine, setAtLine] = useState(1);
   const [instId, setInstId] = useState('STR');
   const [instName, setInstName] = useState('String Ensemble 1');
   const [octave, setOctave] = useState(4);
+  const [isMelody, setIsMelody] = useState(false);
+  // add-group options
+  const [grpMeter, setGrpMeter] = useState('');
+  const [grpHarm, setGrpHarm] = useState('');
+  const [grpAccomp, setGrpAccomp] = useState('');
   const [busy, setBusy] = useState(false);
+
+  // Auto-compute sensible insertion line whenever target group or subcmd changes
+  useEffect(() => {
+    const g = groups[groupIdx];
+    const lineCount = content ? content.split('\n').length : 1;
+    if (!g) {
+      setAtLine(Math.max(1, lineCount));
+      return;
+    }
+    if (subcmd === 'add-accomp') {
+      setAtLine(g.tailLine > 0 ? g.tailLine : lineCount);
+    } else if (subcmd === 'add-harmony') {
+      setAtLine(g.accompSplitLine > 0 ? g.accompSplitLine : (g.tailLine > 0 ? g.tailLine : lineCount));
+    }
+  }, [subcmd, groupIdx, groups, content]);
 
   const apply = async () => {
     setBusy(true);
     try {
-      const args =
-        subcmd === 'add-accomp'
-          ? ['-id', instId, '-name', instName, '-oct', String(octave)]
-          : [];
+      let args: string[] = [];
+      if (subcmd === 'add-group') {
+        if (grpMeter) args.push('-t', grpMeter);
+        if (grpHarm !== '') args.push('-harm', String(Math.max(0, parseInt(grpHarm, 10) || 0)));
+        if (grpAccomp !== '') args.push('-accomp', String(Math.max(0, parseInt(grpAccomp, 10) || 0)));
+      } else if (subcmd === 'add-accomp') {
+        // tympTools add-accomp <file> <at_line_1based> [-id ID] [-name Name] [-oct N]
+        args = [
+          String(Math.max(1, atLine)),
+          '-id', instId.trim() || 'INST',
+          '-name', instName.trim() || instId.trim() || 'Instrument',
+          '-oct', String(octave),
+        ];
+      } else {
+        // tympTools add-harmony <file> <at_line_1based> [-melody] [-oct N]
+        args = [String(Math.max(1, atLine))];
+        if (isMelody) args.push('-melody');
+        args.push('-oct', String(octave));
+      }
+
       const res = await api.runTool(content, subcmd, args);
-      setContentRaw(res.content, `tympTools ${subcmd}`);
+      let nextCaret = caret;
+      let expandG: number | undefined;
+
+      if (subcmd === 'add-group' && res.ast.groups?.length) {
+        const lastG = res.ast.groups[res.ast.groups.length - 1];
+        expandG = lastG.index;
+        const gVoices = (res.ast.voices ?? []).filter((v) => v.groupIdx === lastG.index).sort((a, b) => a.line - b.line);
+        const mel = gVoices.find((v) => v.isMelody) ?? gVoices[0];
+        nextCaret = { line: mel ? mel.line : lastG.headLine, col: 0 };
+      } else if (subcmd === 'add-accomp' || subcmd === 'add-harmony') {
+        // 3-row slot inserts blank, voiceLine, blank/lyrics -> voice sits at atLine + 1
+        expandG = groups[groupIdx]?.index;
+        nextCaret = { line: atLine + 1, col: 0 };
+      }
+
+      applyToolResult(res.content, res.ast, `tympTools ${subcmd}`, nextCaret, expandG);
       showToast(res.log || `已执行 ${subcmd}（自动同步 @lN 行号引用）`, 'success');
       onClose();
     } catch (e) {
@@ -708,13 +896,17 @@ const AddTrackModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
 
   return (
     <ModalShell
-      title="tympTools · 新增声部 / 段落（自动重编号 @lN）"
-      width={460}
+      title="新增段落组 / 声部（tympTools · 自动重编号 @lN）"
+      width={500}
       onClose={onClose}
       footer={
         <>
           <button className="btn" onClick={onClose}>取消</button>
-          <button className="btn btn-primary" onClick={() => void apply()} disabled={busy}>
+          <button
+            className="btn btn-primary"
+            onClick={() => void apply()}
+            disabled={busy || (subcmd !== 'add-group' && groups.length === 0)}
+          >
             {busy ? '处理中…' : '插入并压入 Undo'}
           </button>
         </>
@@ -723,26 +915,117 @@ const AddTrackModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
       <div className="field">
         <label>操作类型</label>
         <select value={subcmd} onChange={(e) => setSubcmd(e.target.value as typeof subcmd)}>
+          <option value="add-group">追加新段落组 / 音组 (add-group · 含主唱/和声/伴奏)</option>
+          <option value="add-harmony">新增和声 / 主唱旋律声部 (add-harmony)</option>
           <option value="add-accomp">新增伴奏声部 (add-accomp)</option>
-          <option value="add-harmony">新增和声声部 (add-harmony)</option>
-          <option value="add-group">追加新段落组 (add-group)</option>
         </select>
       </div>
-      {subcmd === 'add-accomp' && (
-        <div className="grid-3">
+
+      {subcmd === 'add-group' && (
+        <>
+          <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+            在文件末尾追加一个新的完整乐谱组（留空则自动继承上一组的拍号、列宽、和声数与伴奏乐器）。
+          </div>
+          <div className="grid-3">
+            <div className="field">
+              <label>拍号（留空继承）</label>
+              <select value={grpMeter} onChange={(e) => setGrpMeter(e.target.value)}>
+                <option value="">自动继承</option>
+                {['4/4', '3/4', '2/4', '6/8', '2/2', '3/8', '9/8', '5/4', '7/8'].map((m) => (
+                  <option key={m} value={m}>{m}</option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label>和声轨数（留空继承）</label>
+              <input type="number" min={0} max={8} placeholder="自动" value={grpHarm} onChange={(e) => setGrpHarm(e.target.value)} />
+            </div>
+            <div className="field">
+              <label>伴奏轨数（留空继承）</label>
+              <input type="number" min={0} max={16} placeholder="自动" value={grpAccomp} onChange={(e) => setGrpAccomp(e.target.value)} />
+            </div>
+          </div>
+        </>
+      )}
+
+      {subcmd !== 'add-group' && groups.length === 0 && (
+        <div style={{ fontSize: 12, color: 'var(--warn)' }}>
+          当前文件还没有乐谱组，请先选择「追加新段落组 (add-group)」。
+        </div>
+      )}
+
+      {subcmd !== 'add-group' && groups.length > 0 && (
+        <div className="grid-2">
           <div className="field">
-            <label>乐器 ID</label>
-            <input value={instId} onChange={(e) => setInstId(e.target.value)} />
+            <label>插入到段落组</label>
+            <select value={groupIdx} onChange={(e) => setGroupIdx(+e.target.value || 0)}>
+              {groups.map((g, i) => (
+                <option key={g.index} value={i}>
+                  Group #{i + 1} (L{g.headLine}–L{g.tailLine})
+                </option>
+              ))}
+            </select>
           </div>
           <div className="field">
-            <label>GM 乐器名</label>
-            <input value={instName} onChange={(e) => setInstName(e.target.value)} />
+            <label>插入物理行号 (1-based)</label>
+            <input type="number" min={1} value={atLine} onChange={(e) => setAtLine(Math.max(1, +e.target.value || 1))} />
           </div>
+        </div>
+      )}
+
+      {subcmd === 'add-harmony' && groups.length > 0 && (
+        <div className="grid-2" style={{ alignItems: 'end' }}>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, paddingBottom: 7 }}>
+            <input type="checkbox" checked={isMelody} onChange={(e) => setIsMelody(e.target.checked)} />
+            作为主唱 / 旋律行 (<code>-melody</code>)
+          </label>
           <div className="field">
-            <label>基准八度</label>
+            <label>基准八度 (&gt;N)</label>
             <input type="number" min={1} max={7} value={octave} onChange={(e) => setOctave(+e.target.value || 4)} />
           </div>
         </div>
+      )}
+
+      {subcmd === 'add-accomp' && groups.length > 0 && (
+        <>
+          {instruments?.prototypes && instruments.prototypes.length > 0 && (
+            <div className="field">
+              <label>快速选择乐器原型（来自 instruments.h）</label>
+              <select
+                value=""
+                onChange={(e) => {
+                  const p = instruments.prototypes.find((x) => x.id === e.target.value);
+                  if (p) {
+                    setInstId(p.id);
+                    setInstName(p.name);
+                    setOctave(p.clef === 'F' ? 3 : 4);
+                  }
+                }}
+              >
+                <option value="">-- 点击套用预设乐器 --</option>
+                {instruments.prototypes.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.id} · {p.chinese} ({p.name})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+          <div className="grid-3">
+            <div className="field">
+              <label>乐器 ID</label>
+              <input value={instId} onChange={(e) => setInstId(e.target.value)} />
+            </div>
+            <div className="field">
+              <label>GM 乐器名</label>
+              <input value={instName} onChange={(e) => setInstName(e.target.value)} />
+            </div>
+            <div className="field">
+              <label>基准八度 (&gt;N)</label>
+              <input type="number" min={1} max={7} value={octave} onChange={(e) => setOctave(+e.target.value || 4)} />
+            </div>
+          </div>
+        </>
       )}
     </ModalShell>
   );
@@ -848,7 +1131,7 @@ const CommandPalette: React.FC<{ onClose: () => void }> = ({ onClose }) => {
 
   return (
     <div className="modal-backdrop" onMouseDown={onClose} style={{ alignItems: 'start', paddingTop: '12vh' }}>
-      <div className="modal-card" style={{ width: 520 }} onMouseDown={(e) => e.stopPropagation()}>
+      <div className="modal-card" style={{ width: 'min(520px, 94vw)' }} onMouseDown={(e) => e.stopPropagation()}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '10px 14px', borderBottom: '1px solid var(--border-subtle)' }}>
           <Search size={15} color="var(--text-muted)" />
           <input
@@ -888,18 +1171,26 @@ const CommandPalette: React.FC<{ onClose: () => void }> = ({ onClose }) => {
 const KeymapHelpModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   const rows: [string, string][] = [
     ['左键任意空白格', '虚拟光标直达（不污染文件；键入时按需补空格）'],
-    ['Tab', '智能跳到下一整拍（自动适配当前段拍号与 accu）'],
-    ['Shift + Tab', '智能跳到下半拍（可在工具栏切为 Back-Tab 退一拍）'],
-    ['Alt + ← / →', '逐拍左/右移动；Ctrl + ← / → 逐小节移动'],
-    ['Backspace', 'EDIT 模式下若与上一拍间全为空格，一键退回上一拍'],
+    ['Ctrl + 单击 / 拖拽', '离散加选 / 再次点击反选（支持跨行与批量编辑）'],
+    ['Shift + 单击 / 拖拽 / 方向键', '从锚点创建单行或跨行矩形块选区（Ctrl+Shift 追加块选）'],
+    ['Ctrl + A', '三段渐进全选：当前行 → 当前组 → 当前作品全部展开声部'],
+    ['Esc', '优先清空选区；无选区时退出 AUX-INS 模式'],
+    ['Space（空格）', 'EDIT 下插入空格将右侧字符右推 1 列并前进 1 记谱单位；AUX-INS 下前进 1 格'],
+    ['Shift + Space / Ctrl+Alt+Space / F5', '播放 / 暂停实时试听（自动按当前光标所在作品播放）'],
+    ['Tab', '跳到下一整拍（4/4 = 四分音符 4 列；3/8·6/8·7/8·9/8·12/8 = 八分音符 2 列）'],
+    ['Shift + Tab', '默认跳拍组（二/四/不规则拍 = 2 拍；3n 拍 = 3 拍，不规则小节末自动截齐）'],
+    ['|7/8（组头/和弦/组尾/无=机动行）', '中途改拍号（自动更新小节线、标尺徽章、MusicXML 与 .svp）'],
+    ['单击歌词条', '从单击位置起直接逐字内联编辑歌词（支持 IME、*l|"..." 行外记号保护）'],
+    ['Alt + ← / →', '逐拍左/右移动；Ctrl + ← / → 逐小节移动（配 Shift 扩选）'],
+    ['Backspace / Delete', '有选区时批量清为空格；无选区退格在全空白拍内智能退回上一拍'],
     ['Insert', '切换 EDIT 记谱模式 ↔ AUX-INS 机动行/歌词插入模式'],
-    [". ' * + - ~ (AUX-INS)", '向最近空机动行写入升降八度/变音，满行自动插行并重编号 @lN'],
-    ['Backspace / Del (AUX-INS)', '弹出最上方机动符号（若为自动新建空行则自动折叠）'],
+    [". ' * + - ~ (AUX-INS)", '向最近空机动行写入符号（有选区时一键批量施加），满行自动插行并重编号 @lN'],
+    ['Backspace / Del (AUX-INS)', '弹出最上方机动符号（支持多选区批量弹出；自动空行自动折叠）'],
     ['" / L / 中文输入法 (AUX-INS)', '在音符正下方弹出单音歌词气泡 LyricPill（EDIT 模式按 Ctrl+L）'],
-    ['Alt + ↑ / ↓', '快捷升/降八度（自动写 \' 或 . 并播放新音高）'],
-    ['Ctrl + Space', '呼出智能补全（和弦/顺阶/标记模板/吉他指板/指令/@lN）'],
+    ['Alt + ↑ / ↓', '快捷升/降八度（支持多选区批量升降，自动写 \' 或 . 并试听）'],
+    ['Ctrl + Space', '呼出智能补全（含 |7/8 拍号、和弦、顺阶、标记模板、吉他指板、@lN）'],
     ['Alt + P (补全窗内)', '即时试听当前高亮和弦'],
-    ['Ctrl + C / V', '连同联动机动行一起复制/粘贴（Ctrl+Shift+V 仅粘贴数字）'],
+    ['Ctrl + C / X / V', '连同联动机动行一起复制/剪切/粘贴（支持多行矩形；Ctrl+Shift+V 仅数字）'],
     ['Ctrl + Shift + O', '切换 八度阶梯 / 七声音阶轮廓 / 十二半音轮廓'],
     ['Alt + A', '切换 附加行 自动折叠 / 全部展开 / 紧凑角标'],
     ['Ctrl + \\', '打开/关闭 .tymp 原始文本分屏对照'],
@@ -924,19 +1215,138 @@ const KeymapHelpModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   );
 };
 
+const UnsavedGuardModal: React.FC = () => {
+  const unsavedPrompt = useStudioStore((s) => s.unsavedPrompt);
+  const resolveUnsavedPrompt = useStudioStore((s) => s.resolveUnsavedPrompt);
+  if (!unsavedPrompt) return null;
+
+  return (
+    <ModalShell
+      title={<><AlertTriangle size={15} color="var(--warn)" /> 未保存的修改</>}
+      width={440}
+      zIndex={1100}
+      onClose={() => resolveUnsavedPrompt('cancel')}
+      footer={
+        <>
+          <button className="btn" data-testid="unsaved-cancel" onClick={() => resolveUnsavedPrompt('cancel')}>
+            取消
+          </button>
+          <button
+            className="btn btn-ghost-border"
+            data-testid="unsaved-discard"
+            style={{ color: 'var(--danger)', borderColor: 'var(--danger)' }}
+            onClick={() => resolveUnsavedPrompt('discard')}
+          >
+            放弃改动
+          </button>
+          <button className="btn btn-primary" data-testid="unsaved-save" onClick={() => resolveUnsavedPrompt('save')}>
+            保存并继续
+          </button>
+        </>
+      }
+    >
+      <div style={{ fontSize: 13, lineHeight: 1.6 }} data-testid="unsaved-guard-modal">
+        当前乐谱 <code style={{ fontFamily: 'var(--font-mono)' }}>{unsavedPrompt.filePath || '未命名'}</code> 有尚未保存的编辑。
+        在执行「<strong>{unsavedPrompt.actionLabel}</strong>」之前，希望如何处理？
+      </div>
+    </ModalShell>
+  );
+};
+
+const SaveConflictModal: React.FC = () => {
+  const saveConflict = useStudioStore((s) => s.saveConflict);
+  const resolveSaveConflict = useStudioStore((s) => s.resolveSaveConflict);
+  const [busy, setBusy] = useState(false);
+  if (!saveConflict) return null;
+
+  const choose = async (choice: 'reload' | 'overwrite' | 'cancel') => {
+    setBusy(true);
+    try {
+      await resolveSaveConflict(choice);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <ModalShell
+      title={<><ShieldAlert size={15} color="var(--danger)" /> 保存版本冲突 (409)</>}
+      width={490}
+      zIndex={1200}
+      onClose={() => !busy && void choose('cancel')}
+      footer={
+        <>
+          <button className="btn" data-testid="conflict-cancel" disabled={busy} onClick={() => void choose('cancel')}>
+            取消
+          </button>
+          <button
+            className="btn btn-ghost-border"
+            data-testid="conflict-reload"
+            disabled={busy}
+            onClick={() => void choose('reload')}
+          >
+            重新加载磁盘版本
+          </button>
+          <button
+            className="btn btn-primary"
+            data-testid="conflict-overwrite"
+            style={{ background: 'var(--danger)', borderColor: 'var(--danger)' }}
+            disabled={busy}
+            onClick={() => void choose('overwrite')}
+          >
+            {busy ? '处理中…' : '强制覆盖磁盘（保留快照）'}
+          </button>
+        </>
+      }
+    >
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 10, fontSize: 12.5, lineHeight: 1.6 }} data-testid="save-conflict-modal">
+        <div>
+          文件 <code style={{ fontFamily: 'var(--font-mono)' }}>{saveConflict.filePath}</code> 在上次读取后已被其他标签页或外部程序修改。
+          为避免静默覆盖他人改动，本次保存已中止。
+        </div>
+        {saveConflict.message && (
+          <div style={{ color: 'var(--text-secondary)', fontSize: 11.5 }}>{saveConflict.message}</div>
+        )}
+        {(saveConflict.expectedSha256 || saveConflict.currentSha256) && (
+          <div
+            style={{
+              fontFamily: 'var(--font-mono)',
+              fontSize: 11,
+              padding: '7px 10px',
+              borderRadius: 6,
+              background: 'var(--bg-panel-alt)',
+              border: '1px solid var(--border-subtle)',
+            }}
+          >
+            <div>本地基线 SHA-256: {saveConflict.expectedSha256 ? saveConflict.expectedSha256.slice(0, 16) : '(无)'}</div>
+            <div>磁盘当前 SHA-256: {saveConflict.currentSha256 ? saveConflict.currentSha256.slice(0, 16) : '(无)'}</div>
+          </div>
+        )}
+      </div>
+    </ModalShell>
+  );
+};
+
 export const StudioModals: React.FC = () => {
   const modal = useStudioStore((s) => s.modal);
   const setModal = useStudioStore((s) => s.setModal);
+  const unsavedPrompt = useStudioStore((s) => s.unsavedPrompt);
+  const saveConflict = useStudioStore((s) => s.saveConflict);
   const close = () => setModal(null);
 
-  if (!modal) return null;
-  if (modal === 'new-score') return <NewScoreModal onClose={close} />;
-  if (modal === 'export') return <ExportModal onClose={close} />;
-  if (modal === 'sv2-push') return <Sv2PushModal onClose={close} />;
-  if (modal === 'remeter') return <RemeterModal onClose={close} />;
-  if (modal === 'add-track') return <AddTrackModal onClose={close} />;
-  if (modal === 'elevate') return <ElevateModal onClose={close} />;
-  if (modal === 'palette') return <CommandPalette onClose={close} />;
-  if (modal === 'keymap') return <KeymapHelpModal onClose={close} />;
-  return null;
+  return (
+    <>
+      {modal === 'new-score' && <NewScoreModal onClose={close} />}
+      {modal === 'export' && <ExportModal onClose={close} />}
+      {modal === 'sv2-push' && <Sv2PushModal onClose={close} />}
+      {modal === 'remeter' && <RemeterModal onClose={close} />}
+      {modal === 'add-track' && <AddTrackModal onClose={close} />}
+      {modal === 'elevate' && <ElevateModal onClose={close} />}
+      {modal === 'palette' && <CommandPalette onClose={close} />}
+      {modal === 'keymap' && <KeymapHelpModal onClose={close} />}
+      {modal === 'server-pair' && <ServerPairModal onClose={close} />}
+      {unsavedPrompt && <UnsavedGuardModal />}
+      {saveConflict && <SaveConflictModal />}
+    </>
+  );
 };

@@ -98,7 +98,7 @@ export const BottomDrawer: React.FC = () => {
       {/* 1. MIXER */}
       {bottomTab === 'mixer' && (
         <div className="mixer-grid">
-          {(ast?.voices ?? []).map((v) => {
+          {(ast?.voices ?? []).filter((v) => !v.isEmpty && v.index >= 0).map((v) => {
             const ch = meta.mixer?.[String(v.index)] ?? { volume: 0.85, pan: 0, mute: false, solo: false };
             const label = v.isMelody ? '主唱 Melody' : v.isHarmony ? `和声 ${v.id}` : v.nameZh || v.nameEn || v.id;
             return (

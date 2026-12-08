@@ -1,6 +1,7 @@
 import { create } from 'zustand';
-import { api } from '../api/client';
+import { api, type ApiError } from '../api/client';
 import type {
+  AiModelInfo,
   AiStreamEvent,
   AstResponse,
   AuthStatus,
@@ -19,6 +20,8 @@ import type {
 } from '../api/types';
 import type { VoiceClipboardBundle } from '../editor/auxTransaction';
 import type { ShiftTabPreset } from '../editor/beatNavigation';
+import { normalizeSelections, type SelectionRange } from '../editor/selectionModel';
+export type { SelectionRange };
 import {
   applyTransactionText,
   type AppliedUndo,
@@ -27,16 +30,11 @@ import {
 } from '../editor/documentModel';
 import { audioEngine } from '../audio/AudioEngine';
 
-export interface SelectionRange {
-  line: number;
-  colStart: number;
-  colEnd: number;
-}
-
 export interface ChatMessage {
   id: string;
   role: 'user' | 'ai';
   turnId?: string;
+  model?: string;
   text: string;
   thoughts: string[];
   tools: string[];
@@ -57,7 +55,23 @@ export type ModalKind =
   | 'add-track'
   | 'palette'
   | 'keymap'
-  | 'elevate';
+  | 'elevate'
+  | 'server-pair';
+
+export interface UnsavedPromptState {
+  actionLabel: string;
+  filePath: string;
+  resolve: (choice: 'save' | 'discard' | 'cancel') => void;
+}
+
+export interface SaveConflictState {
+  filePath: string;
+  expectedSha256: string;
+  currentSha256: string;
+  reason: string;
+  message: string;
+  resolve?: (saved: boolean) => void;
+}
 
 interface StudioState {
   // Boot & auth
@@ -82,10 +96,14 @@ interface StudioState {
   undoStack: AppliedUndo[];
   redoStack: AppliedUndo[];
   autoCreatedAuxLines: number[];
+  collapsedGroups: number[];
+  gridFocusNonce: number;
 
   // Editor state
   caret: Caret;
   selection: SelectionRange | null;
+  selections: SelectionRange[];
+  selectionAnchor: Caret | null;
   editMode: EditMode;
   pitchMode: PitchMode;
   auxMode: AuxMode;
@@ -119,6 +137,11 @@ interface StudioState {
   // AI state
   permissionMode: PermissionMode;
   aiModel: string;
+  aiModels: AiModelInfo[];
+  aiDefaultModel: string;
+  aiLastUsedModel: string;
+  aiModelsLoading: boolean;
+  aiModelsError: string;
   aiEffort: string;
   sv2AutoPush: boolean;
   activeTurnId: string | null;
@@ -128,6 +151,10 @@ interface StudioState {
   activeDiffProposalId: string | null;
   activeDiffTurnId: string | null;
 
+  // Dialog guards (unsaved changes & optimistic-lock save conflicts)
+  unsavedPrompt: UnsavedPromptState | null;
+  saveConflict: SaveConflictState | null;
+
   // Toast
   toast: { id: number; text: string; kind: 'info' | 'warn' | 'success' | 'danger' } | null;
 
@@ -135,14 +162,29 @@ interface StudioState {
   boot: () => Promise<void>;
   refreshAuth: () => Promise<void>;
   refreshFiles: () => Promise<void>;
-  openFile: (path: string) => Promise<void>;
-  saveCurrentFile: (reason?: string) => Promise<void>;
+  guardUnsavedChanges: (actionLabel: string) => Promise<boolean>;
+  resolveUnsavedPrompt: (choice: 'save' | 'discard' | 'cancel') => void;
+  resolveSaveConflict: (choice: 'reload' | 'overwrite' | 'cancel') => Promise<void>;
+  clearActiveDocument: () => void;
+  flushPendingMeta: (opts?: { keepalive?: boolean }) => Promise<void>;
+  handleWorkspaceChangedExternal: (newRoot: string) => Promise<void>;
+  openFile: (path: string, opts?: { force?: boolean }) => Promise<boolean>;
+  loadOpenedResult: (res: { path: string; content: string; sha256: string; meta: ProjectMeta; ast: AstResponse; parseError?: string }) => void;
+  switchWorkspaceDesktop: () => Promise<void>;
+  saveCurrentFile: (reason?: string, opts?: { force?: boolean }) => Promise<boolean>;
   setContentRaw: (next: string, label?: string, nextCaret?: Caret) => void;
+  applyToolResult: (next: string, ast: AstResponse, label: string, nextCaret?: Caret, expandGroupIdx?: number) => void;
   commitTransaction: (tx: Transaction) => Promise<AstResponse | null>;
+  toggleGroupCollapsed: (groupIdx: number) => void;
+  expandGroup: (groupIdx: number) => void;
+  requestGridFocus: () => void;
   undo: () => void;
   redo: () => void;
   setCaret: (c: Caret) => void;
   setSelection: (s: SelectionRange | null) => void;
+  setSelections: (rs: SelectionRange[], anchor?: Caret | null) => void;
+  clearSelections: () => void;
+  setSelectionAnchor: (a: Caret | null) => void;
   setEditMode: (m: EditMode) => void;
   toggleEditMode: () => void;
   setPitchMode: (m: PitchMode) => void;
@@ -180,6 +222,7 @@ interface StudioState {
   // AI actions
   setPermissionMode: (m: PermissionMode) => void;
   setAiModel: (m: string) => void;
+  loadAiModels: (refresh?: boolean) => Promise<void>;
   setAiEffort: (e: string) => void;
   setSv2AutoPush: (v: boolean) => void;
   sendAiPrompt: (prompt: string, selectionNote?: string) => Promise<void>;
@@ -193,18 +236,112 @@ interface StudioState {
   applyExternalReload: (path: string, source: string) => Promise<void>;
 }
 
-let parseTimer: number | null = null;
+let parseTimer: ReturnType<typeof setTimeout> | null = null;
 let parseSeq = 0;
-let metaTimer: number | null = null;
+let docGeneration = 0;
+let saveSeq = 0;
+let lastAckedSaveSeq = 0;
+let openSeq = 0;
 let toastSeq = 0;
-let toastTimer: number | null = null;
+let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
-function persistMetaDebounced(path: string, meta: ProjectMeta) {
-  if (!path) return;
-  if (metaTimer) clearTimeout(metaTimer);
-  metaTimer = window.setTimeout(() => {
-    void api.saveMeta(path, meta).catch(() => {});
-  }, 450);
+interface PendingMetaEntry {
+  timer: ReturnType<typeof setTimeout> | null;
+  workspaceRoot: string;
+  path: string;
+  meta: ProjectMeta;
+  inFlight: boolean;
+  dirtyAgain: boolean;
+}
+
+const pendingMetaMap = new Map<string, PendingMetaEntry>();
+
+function metaKey(workspaceRoot: string, path: string): string {
+  return `${workspaceRoot}\0${path}`;
+}
+
+function cancelPendingParse() {
+  parseSeq++;
+  if (parseTimer !== null) {
+    clearTimeout(parseTimer);
+    parseTimer = null;
+  }
+}
+
+async function sendPendingMetaEntry(
+  key: string,
+  opts?: { keepalive?: boolean },
+  onError?: (path: string, msg: string) => void
+): Promise<void> {
+  const entry = pendingMetaMap.get(key);
+  if (!entry) return;
+  if (entry.timer !== null) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
+  if (entry.inFlight) {
+    entry.dirtyAgain = true;
+    return;
+  }
+  entry.inFlight = true;
+  entry.dirtyAgain = false;
+  const snapshotMeta = entry.meta;
+  const { workspaceRoot, path } = entry;
+  try {
+    await api.saveMeta(path, snapshotMeta, {
+      workspaceRoot: workspaceRoot || undefined,
+      keepalive: opts?.keepalive,
+    });
+    const cur = pendingMetaMap.get(key);
+    if (!cur) return;
+    cur.inFlight = false;
+    if (cur.dirtyAgain || cur.meta !== snapshotMeta) {
+      await sendPendingMetaEntry(key, opts, onError);
+    } else {
+      pendingMetaMap.delete(key);
+    }
+  } catch (e) {
+    const cur = pendingMetaMap.get(key);
+    if (cur) {
+      // Keep entry in map so it retries on next save / switch instead of silently dropping!
+      cur.inFlight = false;
+      cur.dirtyAgain = true;
+    }
+    const ae = e as ApiError;
+    if (ae?.status !== 409) {
+      onError?.(path, e instanceof Error ? e.message : String(e));
+    } else {
+      pendingMetaMap.delete(key);
+    }
+  }
+}
+
+/** Exposed strictly for deterministic unit tests to reset module-scoped timers/counters. */
+export function __resetStoreInternalTimersForTest() {
+  cancelPendingParse();
+  for (const entry of pendingMetaMap.values()) {
+    if (entry.timer !== null) clearTimeout(entry.timer);
+  }
+  pendingMetaMap.clear();
+  docGeneration = 0;
+  saveSeq = 0;
+  lastAckedSaveSeq = 0;
+  openSeq = 0;
+}
+
+const LEGACY_FAKE_AI_MODELS = new Set(['flash', 'flash_lite', 'pro']);
+function loadSavedAiModel(): string {
+  if (typeof localStorage === 'undefined') return '';
+  try {
+    const raw = (localStorage.getItem('tymp-ai-model') || '').trim();
+    if (!raw || LEGACY_FAKE_AI_MODELS.has(raw)) {
+      if (raw) localStorage.removeItem('tymp-ai-model');
+      return '';
+    }
+    return raw;
+  } catch {
+    return '';
+  }
 }
 
 const savedTheme = (typeof localStorage !== 'undefined' && localStorage.getItem('tymp-theme')) === 'light' ? 'light' : 'dark';
@@ -213,22 +350,97 @@ if (typeof document !== 'undefined') {
 }
 
 export const useStudioStore = create<StudioState>((set, get) => {
+  const persistMetaDebounced = (path: string, meta: ProjectMeta) => {
+    if (!path) return;
+    const wsRoot = get().system?.workspaceRoot ?? '';
+    const key = metaKey(wsRoot, path);
+    const prev = pendingMetaMap.get(key);
+    if (prev?.timer !== null && prev?.timer !== undefined) {
+      clearTimeout(prev.timer);
+    }
+    const entry: PendingMetaEntry = {
+      timer: null,
+      workspaceRoot: wsRoot,
+      path,
+      meta,
+      inFlight: prev?.inFlight ?? false,
+      dirtyAgain: prev?.inFlight ? true : false,
+    };
+    entry.timer = setTimeout(() => {
+      entry.timer = null;
+      void sendPendingMetaEntry(key, undefined, (p, msg) => {
+        get().showToast(`侧车元数据保存失败 (${p}): ${msg}（切谱或保存时将重试）`, 'warn');
+      });
+    }, 450);
+    pendingMetaMap.set(key, entry);
+  };
+
+  const flushAllPendingMeta = async (opts?: { keepalive?: boolean; workspaceRoot?: string }) => {
+    const keys = [...pendingMetaMap.keys()].filter((k) => {
+      if (!opts?.workspaceRoot) return true;
+      return pendingMetaMap.get(k)?.workspaceRoot === opts.workspaceRoot;
+    });
+    await Promise.all(
+      keys.map((k) =>
+        sendPendingMetaEntry(k, { keepalive: opts?.keepalive }, (p, msg) => {
+          if (!opts?.keepalive) {
+            get().showToast(`侧车元数据保存失败 (${p}): ${msg}`, 'warn');
+          }
+        })
+      )
+    );
+  };
+
   const scheduleParse = (content: string) => {
-    if (parseTimer) clearTimeout(parseTimer);
+    if (parseTimer !== null) {
+      clearTimeout(parseTimer);
+      parseTimer = null;
+    }
     const seq = ++parseSeq;
+    const gen = docGeneration;
+    const targetPath = get().filePath;
     set({ parseLoading: true });
-    parseTimer = window.setTimeout(async () => {
+    // Adaptive debounce: fast 24ms for normal scores, 150ms for multi-MB mega-scores
+    const delay = content.length > 500_000 ? 150 : 24;
+    parseTimer = setTimeout(async () => {
+      parseTimer = null;
       try {
         const ast = await api.parseAST(content, false);
-        if (seq === parseSeq) {
+        const cur = get();
+        // Guard against stale AST from a previously opened file or superseded edit (#8)
+        if (seq === parseSeq && docGeneration === gen && cur.filePath === targetPath && cur.content === content) {
           set({ ast, parseError: '', parseLoading: false });
         }
       } catch (e) {
-        if (seq === parseSeq) {
+        const cur = get();
+        if (seq === parseSeq && docGeneration === gen && cur.filePath === targetPath && cur.content === content) {
           set({ parseError: e instanceof Error ? e.message : String(e), parseLoading: false });
         }
       }
-    }, 24);
+    }, delay);
+  };
+
+  const computeInitialCollapsed = (ast: AstResponse | null): number[] => {
+    if (!ast || (ast.groups?.length ?? 0) <= 2) return [];
+    const out: number[] = [];
+    for (const g of ast.groups) {
+      const gv = (ast.voices ?? []).filter((v) => v.groupIdx === g.index);
+      const hasAnyNote = gv.some((v) => !v.isEmpty && v.notes.length > 0);
+      // Keep the very first group of each work expanded; fold purely empty continuation groups
+      const isFirstInWork = ast.groups.find((x) => x.work === g.work)?.index === g.index;
+      if (!hasAnyNote && !isFirstInWork) out.push(g.index);
+    }
+    return out;
+  };
+
+  const pickInitialVoice = (ast: AstResponse | null) => {
+    const vs = [...(ast?.voices ?? [])].sort((a, b) => a.line - b.line);
+    return (
+      vs.find((v) => v.isMelody && !v.isEmpty) ??
+      vs.find((v) => v.isMelody) ??
+      vs.find((v) => !v.isEmpty) ??
+      vs[0]
+    );
   };
 
   return {
@@ -251,13 +463,17 @@ export const useStudioStore = create<StudioState>((set, get) => {
     undoStack: [],
     redoStack: [],
     autoCreatedAuxLines: [],
+    collapsedGroups: [],
+    gridFocusNonce: 0,
 
     caret: { line: 1, col: 0 },
     selection: null,
+    selections: [],
+    selectionAnchor: null,
     editMode: 'edit',
     pitchMode: 'octave-band',
     auxMode: 'auto',
-    shiftTabPreset: 'half-beat',
+    shiftTabPreset: 'beat-group',
     lyricGapStrategy: 'draft-sidecar',
     globalOctaveLock: false,
     showGhostNotes: true,
@@ -283,7 +499,12 @@ export const useStudioStore = create<StudioState>((set, get) => {
     abSource: 'A',
 
     permissionMode: 'patch-review',
-    aiModel: 'flash',
+    aiModel: loadSavedAiModel(),
+    aiModels: [],
+    aiDefaultModel: '',
+    aiLastUsedModel: '',
+    aiModelsLoading: false,
+    aiModelsError: '',
     aiEffort: 'medium',
     sv2AutoPush: false,
     activeTurnId: null,
@@ -293,13 +514,16 @@ export const useStudioStore = create<StudioState>((set, get) => {
     activeDiffProposalId: null,
     activeDiffTurnId: null,
 
+    unsavedPrompt: null,
+    saveConflict: null,
+
     toast: null,
 
     showToast: (text, kind = 'info') => {
       const id = ++toastSeq;
       set({ toast: { id, text, kind } });
       if (toastTimer) clearTimeout(toastTimer);
-      toastTimer = window.setTimeout(() => {
+      toastTimer = setTimeout(() => {
         if (get().toast?.id === id) set({ toast: null });
       }, 2800);
     },
@@ -317,14 +541,22 @@ export const useStudioStore = create<StudioState>((set, get) => {
           api.instruments(),
           api.listFiles(''),
         ]);
-        set({ system, instruments, files, booted: true });
+        set({
+          system,
+          instruments,
+          files,
+          booted: true,
+          aiDefaultModel: system.ai?.defaultModel ?? '',
+          aiLastUsedModel: system.ai?.lastUsedModel ?? '',
+          aiModels: system.ai?.models?.length ? system.ai.models : [],
+        });
 
         // Auto-open first score file in workspace
         const first =
           files.find((f) => !f.isDir && f.name.endsWith('.tymp') && !f.name.startsWith('_')) ??
           files.find((f) => !f.isDir && f.isScore);
         if (first) {
-          await get().openFile(first.path);
+          await get().openFile(first.path, { force: true });
         }
       } catch (e) {
         set({ booted: true });
@@ -346,52 +578,277 @@ export const useStudioStore = create<StudioState>((set, get) => {
       }
     },
 
-    openFile: async (path) => {
-      try {
-        audioEngine.stop(true);
-        const res = await api.openFile(path);
-        const meta: ProjectMeta = res.meta ?? { version: 1 };
-        const firstVoice = res.ast?.voices?.[0];
-        const pitchMode = meta.pitchMode ?? get().pitchMode;
-        const auxMode = meta.auxMode ?? get().auxMode;
-        audioEngine.setMixer(meta.mixer ?? {});
+    flushPendingMeta: async (opts) => {
+      await flushAllPendingMeta(opts);
+    },
+
+    guardUnsavedChanges: async (actionLabel) => {
+      const st = get();
+      if (!st.dirty || !st.filePath) return true;
+      // Avoid stacking two unsaved prompts simultaneously
+      if (st.unsavedPrompt) return false;
+      const choice = await new Promise<'save' | 'discard' | 'cancel'>((resolve) => {
         set({
-          filePath: res.path,
-          content: res.content,
-          savedContent: res.content,
-          savedSha: res.sha256,
-          dirty: false,
-          meta,
-          ast: res.ast,
-          parseError: '',
-          undoStack: [],
-          redoStack: [],
-          autoCreatedAuxLines: [],
-          caret: { line: firstVoice ? firstVoice.line : 1, col: 0 },
-          selection: null,
-          pitchMode,
-          auxMode,
-          playing: false,
-          playCol: 0,
-          playSec: 0,
-          activeDiffProposalId: null,
-          activeDiffTurnId: null,
+          unsavedPrompt: {
+            actionLabel,
+            filePath: st.filePath,
+            resolve,
+          },
         });
-      } catch (e) {
-        get().showToast(`打开失败: ${e instanceof Error ? e.message : String(e)}`, 'danger');
+      });
+      if (choice === 'cancel') return false;
+      if (choice === 'save') {
+        return get().saveCurrentFile('before-switch');
+      }
+      return true;
+    },
+
+    resolveUnsavedPrompt: (choice) => {
+      const p = get().unsavedPrompt;
+      if (!p) return;
+      set({ unsavedPrompt: null });
+      p.resolve(choice);
+    },
+
+    resolveSaveConflict: async (choice) => {
+      const c = get().saveConflict;
+      if (!c) return;
+      set({ saveConflict: null });
+      if (choice === 'overwrite') {
+        const ok = await get().saveCurrentFile(c.reason || 'force-overwrite', { force: true });
+        c.resolve?.(ok);
+      } else if (choice === 'reload') {
+        await get().openFile(c.filePath, { force: true });
+        get().showToast(`已从磁盘重新加载 ${c.filePath}`, 'info');
+        c.resolve?.(false);
+      } else {
+        c.resolve?.(false);
       }
     },
 
-    saveCurrentFile: async (reason = 'manual') => {
-      const { filePath, content, dirty } = get();
-      if (!filePath) return;
+    clearActiveDocument: () => {
+      docGeneration++;
+      openSeq++;
+      lastAckedSaveSeq = saveSeq;
+      cancelPendingParse();
+      audioEngine.stop(false);
+      audioEngine.setMixer({});
+      set({
+        filePath: '',
+        content: '',
+        savedContent: '',
+        savedSha: '',
+        dirty: false,
+        meta: { version: 1 },
+        ast: null,
+        parseError: '',
+        parseLoading: false,
+        undoStack: [],
+        redoStack: [],
+        autoCreatedAuxLines: [],
+        collapsedGroups: [],
+        caret: { line: 1, col: 0 },
+        selection: null,
+        selections: [],
+        selectionAnchor: null,
+        playing: false,
+        playCol: 0,
+        playSec: 0,
+        proposals: [],
+        turns: [],
+        activeDiffProposalId: null,
+        activeDiffTurnId: null,
+        saveConflict: null,
+      });
+    },
+
+    handleWorkspaceChangedExternal: async (newRoot) => {
+      const curRoot = get().system?.workspaceRoot ?? '';
+      if (curRoot && newRoot && curRoot.toLowerCase() === newRoot.toLowerCase()) {
+        await get().refreshFiles();
+        return;
+      }
+      // Drop stale timers targeting old workspace that is no longer active on backend
+      get().clearActiveDocument();
       try {
-        // Lossless text-first invariant: send exact unmodified content buffer
-        const res = await api.saveFile(filePath, content, reason);
-        set({ savedContent: content, savedSha: res.sha256, dirty: false });
-        get().showToast(dirty ? `已保存 ${filePath}` : `${filePath} 无改动`, 'success');
+        const [system, files] = await Promise.all([api.systemInfo(), api.listFiles('')]);
+        set({ system, files });
+        const first =
+          files.find((f) => !f.isDir && f.isScore && f.size > 0 && !f.name.startsWith('_')) ??
+          files.find((f) => !f.isDir && f.isScore);
+        if (first) await get().openFile(first.path, { force: true });
+      } catch {
+        // ignore transient refresh failure
+      }
+    },
+
+    loadOpenedResult: (res) => {
+      docGeneration++;
+      lastAckedSaveSeq = saveSeq;
+      cancelPendingParse();
+      audioEngine.stop(true);
+      const meta: ProjectMeta = res.meta ?? { version: 1 };
+      const safeAst: AstResponse = {
+        version: res.ast?.version ?? 1,
+        parseMs: res.ast?.parseMs ?? 0,
+        headWidth: res.ast?.headWidth ?? 64,
+        works: res.ast?.works ?? [],
+        timeSegs: res.ast?.timeSegs ?? [],
+        groups: res.ast?.groups ?? [],
+        rows: res.ast?.rows ?? [],
+        voices: res.ast?.voices ?? [],
+        chords: res.ast?.chords ?? [],
+        marks: res.ast?.marks ?? [],
+        directions: res.ast?.directions ?? [],
+        diagnostics: res.ast?.diagnostics ?? [],
+      };
+      const firstVoice = pickInitialVoice(safeAst);
+      const pitchMode = meta.pitchMode ?? get().pitchMode;
+      const auxMode = meta.auxMode ?? get().auxMode;
+      audioEngine.setMixer(meta.mixer ?? {});
+      set((s) => ({
+        filePath: res.path,
+        content: res.content,
+        savedContent: res.content,
+        savedSha: res.sha256,
+        dirty: false,
+        meta,
+        ast: safeAst,
+        parseError: res.parseError ?? '',
+        parseLoading: false,
+        undoStack: [],
+        redoStack: [],
+        autoCreatedAuxLines: [],
+        collapsedGroups: computeInitialCollapsed(safeAst),
+        caret: { line: firstVoice ? firstVoice.line : (safeAst.groups[0]?.headLine ?? 1), col: 0 },
+        selection: null,
+        selections: [],
+        selectionAnchor: null,
+        pitchMode,
+        auxMode,
+        playing: false,
+        playCol: 0,
+        playSec: 0,
+        activeDiffProposalId: null,
+        activeDiffTurnId: null,
+        gridFocusNonce: s.gridFocusNonce + 1,
+      }));
+      if (res.parseError) {
+        get().showToast(`C 核心解析告警: ${res.parseError}`, 'danger');
+      } else if (res.content.length === 0) {
+        get().showToast(`提示：${res.path} 当前为空文件（0 字节），可点击「+ 组/声部」新建段落组`, 'warn');
+      }
+    },
+
+    openFile: async (path, opts) => {
+      if (!opts?.force) {
+        const ok = await get().guardUnsavedChanges(`打开 ${path}`);
+        if (!ok) return false;
+      }
+      // Flush any pending sidecar metadata (lyricDrafts / mixer) before switching (#11)
+      await flushAllPendingMeta();
+      const myOpen = ++openSeq;
+      const startWs = get().system?.workspaceRoot ?? '';
+      try {
+        const res = await api.openFile(path);
+        // Ignore stale openFile response if another open or workspace switch superseded it
+        if (myOpen !== openSeq || (get().system?.workspaceRoot ?? '') !== startWs) {
+          return false;
+        }
+        get().loadOpenedResult(res);
+        return true;
       } catch (e) {
+        if (myOpen === openSeq) {
+          get().showToast(`打开失败: ${e instanceof Error ? e.message : String(e)}`, 'danger');
+        }
+        return false;
+      }
+    },
+
+    switchWorkspaceDesktop: async () => {
+      const ok = await get().guardUnsavedChanges('切换工作区');
+      if (!ok) return;
+      // Flush sidecar metadata to the PREVIOUS workspace before backend switches its root (#11)
+      await flushAllPendingMeta();
+      try {
+        const dir = await api.pickWorkspaceDirDesktop();
+        if (!dir) return;
+        // Immediately reset active document, history, AI proposals, and pending requests (#4)
+        get().clearActiveDocument();
+        const [system, files] = await Promise.all([api.systemInfo(), api.listFiles('')]);
+        set({ system, files });
+        const first =
+          files.find((f) => !f.isDir && f.isScore && f.size > 0 && !f.name.startsWith('_')) ??
+          files.find((f) => !f.isDir && f.isScore);
+        if (first) {
+          get().showToast(`已切换工作区: ${dir}`, 'success');
+          await get().openFile(first.path, { force: true });
+        } else {
+          get().showToast(`已切换至空工作区: ${dir}（可新建或导入乐谱）`, 'info');
+        }
+      } catch (e) {
+        get().showToast(`切换工作区失败: ${e instanceof Error ? e.message : String(e)}`, 'danger');
+      }
+    },
+
+    saveCurrentFile: async (reason = 'manual', opts) => {
+      const st = get();
+      const { filePath, content, dirty, savedSha } = st;
+      if (!filePath) return false;
+      const reqGen = docGeneration;
+      const reqPath = filePath;
+      const reqContent = content;
+      const reqWs = st.system?.workspaceRoot ?? '';
+      const mySeq = ++saveSeq;
+      try {
+        // Lossless text-first invariant: send exact unmodified content buffer + CAS expectedSha256 (#2, #9)
+        const res = await api.saveFile(reqPath, reqContent, reason, {
+          expectedSha256: opts?.force ? undefined : savedSha || undefined,
+          workspaceRoot: reqWs || undefined,
+          force: opts?.force,
+        });
+        const cur = get();
+        // Reject stale save responses if user switched file/workspace or a newer save already resolved (#2)
+        if (docGeneration !== reqGen || cur.filePath !== reqPath || mySeq <= lastAckedSaveSeq) {
+          return true;
+        }
+        lastAckedSaveSeq = mySeq;
+        const stillDirty = cur.content !== reqContent;
+        set({
+          savedContent: reqContent,
+          savedSha: res.sha256,
+          dirty: stillDirty,
+        });
+        // Opportunistically retry/flush any pending sidecar metadata for the current file
+        const mk = metaKey(reqWs, reqPath);
+        if (pendingMetaMap.has(mk)) {
+          void sendPendingMetaEntry(mk);
+        }
+        if (stillDirty) {
+          get().showToast(`已保存较早版本 ${reqPath}，当前仍有未保存改动`, 'info');
+        } else {
+          get().showToast(dirty ? `已保存 ${reqPath}` : `${reqPath} 无改动`, 'success');
+        }
+        return true;
+      } catch (e) {
+        const ae = e as ApiError;
+        const cur = get();
+        if (ae?.status === 409 && ae.code === 'conflict' && docGeneration === reqGen && cur.filePath === reqPath) {
+          return new Promise<boolean>((resolve) => {
+            set({
+              saveConflict: {
+                filePath: reqPath,
+                expectedSha256: savedSha,
+                currentSha256: ae.currentSha256 ?? '',
+                reason,
+                message: ae.message || '磁盘文件已被其他标签页或外部程序修改',
+                resolve,
+              },
+            });
+          });
+        }
         get().showToast(`保存失败: ${e instanceof Error ? e.message : String(e)}`, 'danger');
+        return false;
       }
     },
 
@@ -415,6 +872,46 @@ export const useStudioStore = create<StudioState>((set, get) => {
       });
       scheduleParse(next);
     },
+
+    applyToolResult: (next, ast, label, nextCaret, expandGroupIdx) => {
+      const st = get();
+      const entry: AppliedUndo = {
+        label,
+        beforeText: st.content,
+        afterText: next,
+        prevCaret: st.caret,
+        nextCaret: nextCaret ?? st.caret,
+      };
+      const collapsedGroups =
+        expandGroupIdx !== undefined
+          ? st.collapsedGroups.filter((g) => g !== expandGroupIdx)
+          : st.collapsedGroups;
+      set({
+        content: next,
+        dirty: next !== st.savedContent,
+        ast,
+        parseError: '',
+        undoStack: [...st.undoStack.slice(-199), entry],
+        redoStack: [],
+        caret: nextCaret ?? st.caret,
+        collapsedGroups,
+        gridFocusNonce: st.gridFocusNonce + 1,
+      });
+    },
+
+    toggleGroupCollapsed: (groupIdx) =>
+      set((s) => ({
+        collapsedGroups: s.collapsedGroups.includes(groupIdx)
+          ? s.collapsedGroups.filter((g) => g !== groupIdx)
+          : [...s.collapsedGroups, groupIdx],
+      })),
+
+    expandGroup: (groupIdx) =>
+      set((s) => ({
+        collapsedGroups: s.collapsedGroups.filter((g) => g !== groupIdx),
+      })),
+
+    requestGridFocus: () => set((s) => ({ gridFocusNonce: s.gridFocusNonce + 1 })),
 
     commitTransaction: async (tx) => {
       const st = get();
@@ -441,18 +938,22 @@ export const useStudioStore = create<StudioState>((set, get) => {
       if (tx.toast) st.showToast(tx.toast, 'info');
 
       const seq = ++parseSeq;
-      if (parseTimer) {
+      const gen = docGeneration;
+      const targetPath = st.filePath;
+      if (parseTimer !== null) {
         clearTimeout(parseTimer);
         parseTimer = null;
       }
       try {
         const ast = await api.parseAST(next, false);
-        if (seq === parseSeq) {
+        const cur = get();
+        if (seq === parseSeq && docGeneration === gen && cur.filePath === targetPath && cur.content === next) {
           set({ ast, parseError: '', parseLoading: false });
         }
         return ast;
       } catch (e) {
-        if (seq === parseSeq) {
+        const cur = get();
+        if (seq === parseSeq && docGeneration === gen && cur.filePath === targetPath && cur.content === next) {
           set({ parseError: e instanceof Error ? e.message : String(e), parseLoading: false });
         }
         return null;
@@ -490,7 +991,20 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     setCaret: (caret) => set({ caret }),
-    setSelection: (selection) => set({ selection }),
+    setSelection: (selection) => {
+      const norm = selection ? normalizeSelections([selection]) : [];
+      set({ selection: norm[norm.length - 1] ?? null, selections: norm });
+    },
+    setSelections: (rs, anchor) => {
+      const norm = normalizeSelections(rs);
+      set((s) => ({
+        selections: norm,
+        selection: norm[norm.length - 1] ?? null,
+        selectionAnchor: anchor !== undefined ? anchor : s.selectionAnchor,
+      }));
+    },
+    clearSelections: () => set({ selection: null, selections: [] }),
+    setSelectionAnchor: (selectionAnchor) => set({ selectionAnchor }),
     setEditMode: (editMode) => {
       set({ editMode });
       get().showToast(
@@ -566,7 +1080,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
     toggleLeft: () => set((s) => ({ showLeft: !s.showLeft })),
     setBottomTab: (bottomTab) => set((s) => ({ bottomTab: s.bottomTab === bottomTab ? null : bottomTab })),
     setRightTab: (rightTab) => set((s) => ({ rightTab: s.rightTab === rightTab ? null : rightTab })),
-    setModal: (modal) => set({ modal }),
+    setModal: (modal) =>
+      set((s) => ({
+        modal,
+        gridFocusNonce: modal === null ? s.gridFocusNonce + 1 : s.gridFocusNonce,
+      })),
 
     // Transport
     togglePlay: (fromCol) => {
@@ -585,10 +1103,18 @@ export const useStudioStore = create<StudioState>((set, get) => {
         metronome: st.metronome,
       });
       const start = fromCol !== undefined ? fromCol : st.playCol > 0 ? st.playCol : st.caret.col;
+      const caretVoice = st.ast.voices.find((v) => v.line === st.caret.line);
+      const caretGroup = st.ast.groups.find((g) => st.caret.line >= g.headLine && st.caret.line <= g.tailLine);
+      const workIdx = caretVoice?.workIdx ?? caretGroup?.work ?? 0;
       set({ playing: true, playCol: start, abSource: 'A' });
-      audioEngine.play(st.ast, start, (col, sec, playing) => {
-        set({ playCol: col, playSec: sec, playing });
-      });
+      audioEngine.play(
+        st.ast,
+        start,
+        (col, sec, playing) => {
+          set({ playCol: col, playSec: sec, playing });
+        },
+        workIdx
+      );
     },
     stopPlay: () => {
       audioEngine.stop(false);
@@ -646,7 +1172,39 @@ export const useStudioStore = create<StudioState>((set, get) => {
       }
       set({ permissionMode: m });
     },
-    setAiModel: (aiModel) => set({ aiModel }),
+    setAiModel: (aiModel) => {
+      const clean = LEGACY_FAKE_AI_MODELS.has(aiModel.trim()) ? '' : aiModel.trim();
+      if (typeof localStorage !== 'undefined') {
+        try {
+          if (clean) localStorage.setItem('tymp-ai-model', clean);
+          else localStorage.removeItem('tymp-ai-model');
+        } catch {
+          // ignore storage quota errors
+        }
+      }
+      set({ aiModel: clean });
+    },
+    loadAiModels: async (refresh = false) => {
+      const st = get();
+      if (st.aiModelsLoading) return;
+      if (!refresh && st.aiModels.length > 0) return;
+      set({ aiModelsLoading: true, aiModelsError: '' });
+      try {
+        const res = await api.aiModels(refresh);
+        set((s) => ({
+          aiModels: Array.isArray(res.models) ? res.models : s.aiModels,
+          aiDefaultModel: res.defaultModel ?? s.aiDefaultModel,
+          aiLastUsedModel: res.lastUsedModel || s.aiLastUsedModel,
+          aiModelsError: res.error || '',
+          aiModelsLoading: false,
+        }));
+      } catch (e) {
+        set({
+          aiModelsError: e instanceof Error ? e.message : String(e),
+          aiModelsLoading: false,
+        });
+      }
+    },
     setAiEffort: (aiEffort) => set({ aiEffort }),
     setSv2AutoPush: (sv2AutoPush) => set({ sv2AutoPush }),
 
@@ -682,6 +1240,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
           id: 'a-' + res.turnId,
           role: 'ai',
           turnId: res.turnId,
+          model: st.aiModel || st.aiDefaultModel || undefined,
           text: '',
           thoughts: [],
           tools: [],
@@ -722,6 +1281,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
     handleAiEvent: (ev) => {
       set((s) => {
+        const evModel = (ev.model || ev.turn?.model || '').trim();
         const messages = [...s.messages];
         let idx = messages.findIndex((m) => m.role === 'ai' && m.turnId === ev.turnId);
         if (idx < 0 && ev.type !== 'proposal' && ev.type !== 'turn_applied') {
@@ -729,6 +1289,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
             id: 'a-' + ev.turnId,
             role: 'ai',
             turnId: ev.turnId,
+            model: evModel || undefined,
             text: '',
             thoughts: [],
             tools: [],
@@ -739,6 +1300,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         }
         if (idx >= 0) {
           const m = { ...messages[idx] };
+          if (evModel) m.model = evModel;
           if (ev.type === 'thought' && ev.text) m.thoughts = [...m.thoughts, ev.text];
           else if (ev.type === 'delta' && ev.text) m.text += ev.text;
           else if (ev.type === 'tool_call' && ev.toolName) m.tools = [...m.tools, ev.toolName];
@@ -778,15 +1340,24 @@ export const useStudioStore = create<StudioState>((set, get) => {
           persistMetaDebounced(s.filePath, meta);
         }
 
-        return { messages, proposals, turns, activeDiffProposalId, activeDiffTurnId, activeTurnId, meta };
+        const aiLastUsedModel = evModel || s.aiLastUsedModel;
+        return { messages, proposals, turns, activeDiffProposalId, activeDiffTurnId, activeTurnId, meta, aiLastUsedModel };
       });
     },
 
     acceptProposal: async (id) => {
+      const before = get();
+      const targetProp = before.proposals.find((x) => x.id === id);
+      if (targetProp && targetProp.filePath === before.filePath && before.dirty) {
+        get().showToast('当前谱面有未保存的人工编辑，请先保存或撤销后再审批该 AI 补丁', 'warn');
+        return;
+      }
+      const reqGen = docGeneration;
       try {
         const p = await api.aiAcceptProposal(id);
         const st = get();
-        if (p.filePath === st.filePath) {
+        if (p.filePath === st.filePath && docGeneration === reqGen) {
+          cancelPendingParse();
           const entry: AppliedUndo = {
             label: `AI 补丁: ${p.explanation.slice(0, 24)}`,
             beforeText: st.content,
@@ -797,10 +1368,16 @@ export const useStudioStore = create<StudioState>((set, get) => {
           set({
             content: p.proposedText,
             savedContent: p.proposedText,
+            savedSha: p.afterSha256 || st.savedSha,
             dirty: false,
             undoStack: [...st.undoStack.slice(-199), entry],
             redoStack: [],
             ast: p.previewAst ?? st.ast,
+            activeDiffProposalId: st.activeDiffProposalId === id ? null : st.activeDiffProposalId,
+            proposals: st.proposals.map((x) => (x.id === id ? { ...x, status: 'accepted' } : x)),
+          });
+        } else {
+          set({
             activeDiffProposalId: st.activeDiffProposalId === id ? null : st.activeDiffProposalId,
             proposals: st.proposals.map((x) => (x.id === id ? { ...x, status: 'accepted' } : x)),
           });
@@ -854,15 +1431,26 @@ export const useStudioStore = create<StudioState>((set, get) => {
         void st.refreshFiles();
         return;
       }
+      if (st.dirty) {
+        st.showToast(`磁盘文件 ${path} 已被外部 (${source}) 更新；已保留当前未保存改动`, 'warn');
+        return;
+      }
+      const reqGen = docGeneration;
       try {
         const res = await api.openFile(path);
-        if (res.content === st.content) return;
+        const cur = get();
+        if (docGeneration !== reqGen || cur.filePath !== path || cur.dirty) return;
+        if (res.content === cur.content) {
+          if (res.sha256 && res.sha256 !== cur.savedSha) set({ savedSha: res.sha256 });
+          return;
+        }
+        cancelPendingParse();
         const entry: AppliedUndo = {
           label: `热重载 (${source})`,
-          beforeText: st.content,
+          beforeText: cur.content,
           afterText: res.content,
-          prevCaret: st.caret,
-          nextCaret: st.caret,
+          prevCaret: cur.caret,
+          nextCaret: cur.caret,
         };
         set({
           content: res.content,
@@ -870,10 +1458,10 @@ export const useStudioStore = create<StudioState>((set, get) => {
           savedSha: res.sha256,
           dirty: false,
           ast: res.ast,
-          undoStack: [...st.undoStack.slice(-199), entry],
+          undoStack: [...cur.undoStack.slice(-199), entry],
           redoStack: [],
         });
-        st.showToast(`AI (${source}) 已更新乐谱，已压入 Undo 栈 (Ctrl+Z 可撤)`, 'success');
+        cur.showToast(`AI (${source}) 已更新乐谱，已压入 Undo 栈 (Ctrl+Z 可撤)`, 'success');
       } catch {
         // ignore transient errors
       }

@@ -172,7 +172,14 @@ static char *build_timestamp_line(int chaBef, int num, int beat_cols, int grid_c
 
 static int parse_meter_arg(const char *s, int *num, int *den) {
     int a = 0, b = 0;
-    if (sscanf(s, "%d/%d", &a, &b) != 2 || a <= 0 || b <= 0) return 0;
+    char extra = 0;
+    if (!s || sscanf(s, "%d/%d%c", &a, &b, &extra) != 2 || a < 1 || a > 64) return 0;
+    if (b != 1 && b != 2 && b != 4 && b != 8 && b != 16 && b != 32) return 0;
+    if ((16 * a) % b != 0) {
+        fprintf(stderr, "错误: 拍号 %d/%d 每小节非整数列(16*%d/%d)，当前 1/16 网格仅支持整数列拍号（如偶数分子 /32 或改用 /16）\n",
+                a, b, a, b);
+        return 0;
+    }
     *num = a; *den = b;
     return 1;
 }
@@ -388,9 +395,9 @@ static int cmd_add_group(int argc, char **argv) {
         char abuf[80];
         if (j < n_acc) snprintf(abuf, sizeof(abuf), "(-%s-", acc_ids[j]);
         else snprintf(abuf, sizeof(abuf), "(-INST%d-", j + 1);
+        lb_push(&lb, make_padded_line("", chaBef, ""));
         lb_push(&lb, make_padded_line(abuf, chaBef, ""));
-        lb_push(&lb, make_padded_line(abuf, chaBef, ""));
-        lb_push(&lb, make_padded_line(abuf, chaBef, ""));
+        lb_push(&lb, make_padded_line("", chaBef, ""));
         if (j != 0 && j % 5 == 0)
             lb_push(&lb, build_timestamp_line(chaBef, num, beat_cols, grid_cols));
     }
@@ -678,7 +685,7 @@ static void print_usage(void) {
         "  tympTools add-harmony <文件> <插入行号(1基)> [-melody] [-oct N] [-rows 1|3] [-o 输出]\n");
 }
 
-int main(int argc, char **argv) {
+int tymp_tool_run(int argc, char **argv) {
     if (argc < 2) { print_usage(); return 1; }
     if (!strcmp(argv[1], "add-group"))   return cmd_add_group(argc, argv);
     if (!strcmp(argv[1], "remeter"))     return cmd_remeter(argc, argv);
@@ -687,3 +694,9 @@ int main(int argc, char **argv) {
     print_usage();
     return 1;
 }
+
+#ifndef TYMP_LIB_MODE
+int main(int argc, char **argv) {
+    return tymp_tool_run(argc, argv);
+}
+#endif /* TYMP_LIB_MODE */

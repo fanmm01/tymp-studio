@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   FileMusic,
   Folder,
+  FolderOpen,
   Hash,
   History,
   Layers,
@@ -12,7 +13,7 @@ import {
   Upload,
   Volume2,
 } from 'lucide-react';
-import { api } from '../api/client';
+import { api, isWailsDesktop } from '../api/client';
 import type { SnapshotInfo } from '../api/types';
 import { audioEngine } from '../audio/AudioEngine';
 import { detectHeadWidth, splitDocLines } from '../editor/documentModel';
@@ -55,12 +56,18 @@ export const LeftSidebar: React.FC<{ onPickImport: () => void }> = ({ onPickImpo
   const filePath = useStudioStore((s) => s.filePath);
   const content = useStudioStore((s) => s.content);
   const ast = useStudioStore((s) => s.ast);
+  const system = useStudioStore((s) => s.system);
   const caret = useStudioStore((s) => s.caret);
 
   const setLeftTab = useStudioStore((s) => s.setLeftTab);
   const refreshFiles = useStudioStore((s) => s.refreshFiles);
   const openFile = useStudioStore((s) => s.openFile);
+  const guardUnsavedChanges = useStudioStore((s) => s.guardUnsavedChanges);
+  const clearActiveDocument = useStudioStore((s) => s.clearActiveDocument);
+  const switchWorkspaceDesktop = useStudioStore((s) => s.switchWorkspaceDesktop);
   const setCaret = useStudioStore((s) => s.setCaret);
+  const expandGroup = useStudioStore((s) => s.expandGroup);
+  const requestGridFocus = useStudioStore((s) => s.requestGridFocus);
   const setModal = useStudioStore((s) => s.setModal);
   const commitTransaction = useStudioStore((s) => s.commitTransaction);
   const showToast = useStudioStore((s) => s.showToast);
@@ -109,15 +116,27 @@ export const LeftSidebar: React.FC<{ onPickImport: () => void }> = ({ onPickImpo
       <div className="panel-scroll">
         {leftTab === 'files' && (
           <div>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
-              <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase' }}>
-                Workspace
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
+              <span
+                style={{ fontSize: 11, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                title={system?.workspaceRoot || 'Workspace'}
+              >
+                {system?.workspaceRoot ? system.workspaceRoot.split(/[/\\]/).pop() || 'Workspace' : 'Workspace'}
               </span>
               <div style={{ display: 'flex', gap: 2 }}>
-                <button className="btn btn-icon btn-sm" onClick={() => setModal('new-score')} title="新建">
+                {isWailsDesktop() && (
+                  <button
+                    className="btn btn-icon btn-sm"
+                    onClick={() => void switchWorkspaceDesktop()}
+                    title="打开本地文件夹（切换工作区根目录，原地编辑无需复制）"
+                  >
+                    <FolderOpen size={12} />
+                  </button>
+                )}
+                <button className="btn btn-icon btn-sm" onClick={() => setModal('new-score')} title="新建乐谱">
                   <Plus size={12} />
                 </button>
-                <button className="btn btn-icon btn-sm" onClick={onPickImport} title="导入文件">
+                <button className="btn btn-icon btn-sm" onClick={onPickImport} title="导入文件到当前工作区">
                   <Upload size={12} />
                 </button>
                 <button className="btn btn-icon btn-sm" onClick={() => void refreshFiles()} title="刷新">
@@ -136,6 +155,9 @@ export const LeftSidebar: React.FC<{ onPickImport: () => void }> = ({ onPickImpo
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
                   {f.isDir ? <Folder size={13} /> : <FileMusic size={13} color={f.isScore ? 'var(--accent)' : undefined} />}
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{f.name}</span>
+                  {!f.isDir && f.size === 0 && (
+                    <span className="badge badge-warn" style={{ fontSize: 9, padding: '0 3px' }}>空</span>
+                  )}
                 </span>
                 {!f.isDir && (
                   <button
@@ -146,6 +168,7 @@ export const LeftSidebar: React.FC<{ onPickImport: () => void }> = ({ onPickImpo
                       e.stopPropagation();
                       if (!confirm(`确定删除 ${f.name}？`)) return;
                       await api.deleteFile(f.path);
+                      if (f.path === filePath) clearActiveDocument();
                       await refreshFiles();
                       showToast(`已删除 ${f.name}`, 'info');
                     }}
@@ -179,9 +202,14 @@ export const LeftSidebar: React.FC<{ onPickImport: () => void }> = ({ onPickImpo
                         className="tree-item"
                         style={{ justifyContent: 'space-between', fontSize: 11 }}
                         onClick={async () => {
-                          if (!confirm(`恢复快照 ${sp.id}？当前未保存改动将被替换。`)) return;
+                          if (useStudioStore.getState().dirty) {
+                            const ok = await guardUnsavedChanges(`恢复快照 ${sp.id}`);
+                            if (!ok) return;
+                          } else if (!confirm(`确定恢复快照 ${sp.id}？`)) {
+                            return;
+                          }
                           await api.restoreSnapshot(filePath, sp.id);
-                          await openFile(filePath);
+                          await openFile(filePath, { force: true });
                           showToast('已恢复历史快照', 'success');
                         }}
                       >
@@ -214,18 +242,23 @@ export const LeftSidebar: React.FC<{ onPickImport: () => void }> = ({ onPickImpo
                   {w.title || `Work #${w.index + 1}`}{' '}
                   <span style={{ color: 'var(--text-muted)', fontWeight: 400 }}>({w.maxMeasure} 小节)</span>
                 </div>
-                {ast.voices
+                {[...ast.voices]
                   .filter((v) => v.workIdx === w.index)
+                  .sort((a, b) => a.line - b.line)
                   .map((v) => (
                     <div
                       key={`${v.index}-${v.line}`}
                       className={`tree-item ${caret.line === v.line ? 'active' : ''}`}
-                      onClick={() => setCaret({ line: v.line, col: caret.col })}
-                      style={{ justifyContent: 'space-between' }}
+                      style={{ justifyContent: 'space-between', opacity: v.isEmpty ? 0.72 : 1 }}
+                      onClick={() => {
+                        expandGroup(v.groupIdx);
+                        setCaret({ line: v.line, col: caret.col });
+                        requestGridFocus();
+                      }}
                     >
                       <span>{v.isMelody ? '主唱' : v.isHarmony ? `和声 ${v.id}` : v.nameZh || v.nameEn || v.id}</span>
-                      <span className="badge badge-info">
-                        L{v.line} · {v.notes.filter((n) => !n.isRest).length}
+                      <span className={`badge ${v.isEmpty ? 'badge-warn' : 'badge-info'}`}>
+                        L{v.line} · {v.isEmpty ? '空' : v.notes.filter((n) => !n.isRest).length}
                       </span>
                     </div>
                   ))}

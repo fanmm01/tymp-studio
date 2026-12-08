@@ -288,3 +288,161 @@ export function splitIncomingLyric(input: string): string[] {
   const res = tokenizeRange(trimmed, 0, trimmed.length, 0, 0);
   return res.map((t) => t.text);
 }
+
+export interface RenderedLyricSlot {
+  slot: number;
+  col: number;
+  leftX: number;
+  rightX: number;
+}
+
+export interface InlineLyricMapping {
+  mode: 'control' | 'bare';
+  segmentIdx: number;
+  segmentStartSlot: number;
+  contentStart: number;
+  contentEnd: number;
+  editableText: string;
+  caretOffset: number;
+  clickedSlot: number;
+  missingLeadingSlots: number;
+}
+
+function clampInt(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, Math.round(v)));
+}
+
+/**
+ * Maps a single-click X pixel on a voice's Canvas lyric strip to the exact JS character
+ * offset inside the raw lyric string (or inside the clicked `*l|"..."` control segment),
+ * so single-click inline lyric editing starts right where the user clicked.
+ */
+export function mapClickToLyricOffset(
+  music: string,
+  clickX: number,
+  slots: readonly RenderedLyricSlot[]
+): InlineLyricMapping {
+  const tokLine = tokenizeLyricLine(music);
+  const segs = tokLine.segments;
+  const tokens = tokLine.tokens;
+  const sortedSlots = [...slots].sort((a, b) => a.leftX - b.leftX);
+
+  const firstSlotOfSeg = (segIdx: number): number => {
+    const first = tokens.find((t) => t.segmentIdx === segIdx);
+    if (first) return first.slot;
+    let count = 0;
+    for (const t of tokens) {
+      if (t.segmentIdx < segIdx) count++;
+    }
+    return count;
+  };
+
+  const makeResult = (
+    segIdx: number,
+    rawOffset: number,
+    clickedSlot: number,
+    missingLeadingSlots: number
+  ): InlineLyricMapping => {
+    const seg = segs[Math.max(0, Math.min(segs.length - 1, segIdx))] ?? {
+      index: 0,
+      ctlStart: 0,
+      contentStart: 0,
+      contentEnd: music.length,
+      closed: true,
+      isControl: false,
+      below: false,
+    };
+    const isBare = tokLine.mode === 'bare';
+    const rawSlice = music.slice(seg.contentStart, seg.contentEnd);
+    const editableText = isBare ? rawSlice.replace(/[ \t]+$/, '') : rawSlice;
+    const rel = rawOffset - seg.contentStart;
+    return {
+      mode: tokLine.mode,
+      segmentIdx: seg.index,
+      segmentStartSlot: firstSlotOfSeg(seg.index),
+      contentStart: seg.contentStart,
+      contentEnd: seg.contentEnd,
+      editableText,
+      caretOffset: clampInt(rel, 0, editableText.length),
+      clickedSlot,
+      missingLeadingSlots: Math.max(0, missingLeadingSlots),
+    };
+  };
+
+  if (!sortedSlots.length) {
+    const lastSeg = segs.length - 1;
+    return makeResult(lastSeg, segs[lastSeg]?.contentEnd ?? music.length, 0, 0);
+  }
+
+  // 1) Left of first rendered note slot
+  if (clickX < sortedSlots[0].leftX) {
+    return makeResult(0, segs[0]?.contentStart ?? 0, sortedSlots[0].slot, 0);
+  }
+
+  // 2) Exact hit inside a rendered slot's bounding box
+  for (const rs of sortedSlots) {
+    if (clickX >= rs.leftX && clickX <= rs.rightX) {
+      const tok = tokens[rs.slot];
+      if (tok) {
+        const w = Math.max(1, rs.rightX - rs.leftX);
+        const ratio = Math.max(0, Math.min(1, (clickX - rs.leftX) / w));
+        const isAsciiWord = tok.text.length >= 2 && (tok.text.codePointAt(0) ?? 0) < 0x80;
+        const off = isAsciiWord
+          ? tok.startOffset + Math.round(ratio * tok.text.length)
+          : ratio < 0.5
+          ? tok.startOffset
+          : tok.endOffset;
+        return makeResult(tok.segmentIdx, off, rs.slot, 0);
+      }
+      const lastSeg = segs.length - 1;
+      const lastSegEnd = segs[lastSeg]?.contentEnd ?? music.length;
+      return makeResult(lastSeg, lastSegEnd, rs.slot, rs.slot - tokens.length);
+    }
+  }
+
+  // 3) Between two adjacent note slots
+  for (let i = 0; i < sortedSlots.length - 1; i++) {
+    const prev = sortedSlots[i];
+    const next = sortedSlots[i + 1];
+    if (clickX > prev.rightX && clickX < next.leftX) {
+      const prevTok = tokens[prev.slot];
+      if (prevTok) {
+        return makeResult(prevTok.segmentIdx, prevTok.endOffset, prev.slot + 1, 0);
+      }
+      const nextTok = tokens[next.slot];
+      if (nextTok) {
+        return makeResult(nextTok.segmentIdx, nextTok.startOffset, next.slot, 0);
+      }
+      const lastSeg = segs.length - 1;
+      return makeResult(lastSeg, segs[lastSeg]?.contentEnd ?? music.length, next.slot, next.slot - tokens.length);
+    }
+  }
+
+  // 4) Past the rightmost rendered note slot
+  const lastSlot = sortedSlots[sortedSlots.length - 1];
+  const lastSeg = segs.length - 1;
+  return makeResult(
+    lastSeg,
+    segs[lastSeg]?.contentEnd ?? music.length,
+    lastSlot.slot,
+    Math.max(0, lastSlot.slot - tokens.length)
+  );
+}
+
+/**
+ * Live 0ms tokenizer for the active inline lyric draft string: returns the tokenized
+ * syllable list (with global `slot` starting at `segmentStartSlot`) and the active slot
+ * currently targeted by `caretOffset`.
+ */
+export function inspectInlineLyricDraft(
+  draft: string,
+  caretOffset: number,
+  segmentStartSlot = 0
+): { tokens: LyricTokenSpan[]; activeSlot: number } {
+  const tokens = tokenizeRange(draft, 0, draft.length, 0, segmentStartSlot);
+  if (!tokens.length) return { tokens, activeSlot: segmentStartSlot };
+  for (const tk of tokens) {
+    if (caretOffset < tk.endOffset) return { tokens, activeSlot: tk.slot };
+  }
+  return { tokens, activeSlot: segmentStartSlot + tokens.length };
+}
