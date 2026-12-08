@@ -282,6 +282,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
   const copyHandledTsRef = useRef(0);
   const pastePlainOnlyRef = useRef(false);
   const pasteHandledTsRef = useRef(0);
+  const auxPopBusyRef = useRef(false);
   const [gridFocused, setGridFocused] = useState(false);
   const [size, setSize] = useState({ w: 960, h: 520 });
   const [scrollX, setScrollX] = useState(0);
@@ -3177,20 +3178,26 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     // 4) AUX-INS Backspace / Delete pops topmost aux mark (supports batch multi-selection!)
     if (st.editMode === 'aux-ins' && (e.key === 'Backspace' || e.key === 'Delete')) {
       e.preventDefault();
-      if (curSels.length > 0) {
-        const { tx, count } = buildBatchAuxPopTx(curContent, curSels, curAst, curCaret);
-        if (tx) {
-          await commitTransaction(tx);
-          showToast(`已批量移除 ${count} 个机动符号`, 'info');
-        } else {
-          showToast('选区上方没有可移除的机动符号', 'info');
+      if (auxPopBusyRef.current) return;
+      auxPopBusyRef.current = true;
+      try {
+        if (curSels.length > 0) {
+          const { tx, count } = buildBatchAuxPopTx(curContent, curSels, curAst, curCaret);
+          if (tx) {
+            await commitTransaction(tx);
+            showToast(`已批量移除 ${count} 个机动符号`, 'info');
+          } else {
+            showToast('选区上方没有可移除的机动符号', 'info');
+          }
+          return;
         }
-        return;
-      }
-      if (activeVoice) {
-        const tx = buildAuxPopTx(curContent, activeVoice.line, curCaret.col, curAst, new Set(st.autoCreatedAuxLines));
-        if (tx) await commitTransaction(tx);
-        else showToast('当前列上方没有可移除的机动符号', 'info');
+        if (activeVoice) {
+          const tx = buildAuxPopTx(curContent, activeVoice.line, curCaret.col, curAst, new Set(st.autoCreatedAuxLines));
+          if (tx) await commitTransaction(tx);
+          else showToast('当前列上方没有可移除的机动符号', 'info');
+        }
+      } finally {
+        auxPopBusyRef.current = false;
       }
       return;
     }
@@ -3208,21 +3215,26 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           headWidth,
         }));
         const first = curSels[0];
+        const totalCols = selectionStats(curSels).cols;
+        // Clear selection synchronously BEFORE awaiting async parseAST so rapid consecutive Backspace never re-hits it.
+        clearSelections();
+        ensureCaretVisible(first.line, first.colStart);
         await commitTransaction({
-          label: `清空选区 (${selectionStats(curSels).cols} 列)`,
+          label: `清空选区 (${totalCols} 列)`,
           ops,
           prevCaret: curCaret,
           nextCaret: { line: first.line, col: first.colStart },
         });
-        clearSelections();
-        ensureCaretVisible(first.line, first.colStart);
         return;
       }
       if (curCaret.col <= 0) return;
       const music = musicOfLine(curLines, curCaret.line);
       const target = smartBackspaceTarget(music, curAst, workIdx, curCaret.col);
-      if (target < music.length) {
+      const span = target < music.length ? music.slice(target, curCaret.col) : '';
+      const hasNonSpace = /[^ \t]/.test(span);
+      if (hasNonSpace) {
         const delLen = curCaret.col - target;
+        ensureCaretVisible(curCaret.line, target);
         await commitTransaction({
           label: '退格删除',
           ops: [{ kind: 'splice_music', line: curCaret.line, start: target, deleteCount: delLen, insert: ' '.repeat(delLen), headWidth }],
@@ -3230,9 +3242,10 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           nextCaret: { line: curCaret.line, col: target },
         });
       } else {
+        // Pure whitespace span inside or past music.length: move caret cleanly without pushing a no-op transaction.
         setCaret({ line: curCaret.line, col: target });
+        ensureCaretVisible(curCaret.line, target);
       }
-      ensureCaretVisible(curCaret.line, target);
       return;
     }
 
@@ -3248,13 +3261,14 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           headWidth,
         }));
         const first = curSels[0];
+        const totalCols = selectionStats(curSels).cols;
+        clearSelections();
         await commitTransaction({
-          label: `清空选区 (${selectionStats(curSels).cols} 列)`,
+          label: `清空选区 (${totalCols} 列)`,
           ops,
           prevCaret: curCaret,
           nextCaret: { line: first.line, col: first.colStart },
         });
-        clearSelections();
         return;
       }
       await commitTransaction({
@@ -3576,15 +3590,21 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           }
           break;
         case 'aux_pop':
-          if (st.selections.length > 0) {
-            const { tx, count } = buildBatchAuxPopTx(st.content, st.selections, curAst, curCaret);
-            if (tx) {
-              await commitTransaction(tx);
-              showToast(`已批量弹出机动符号（${count} 处）`, 'info');
+          if (auxPopBusyRef.current) break;
+          auxPopBusyRef.current = true;
+          try {
+            if (st.selections.length > 0) {
+              const { tx, count } = buildBatchAuxPopTx(st.content, st.selections, curAst, curCaret);
+              if (tx) {
+                await commitTransaction(tx);
+                showToast(`已批量弹出机动符号（${count} 处）`, 'info');
+              }
+            } else if (activeV) {
+              const tx = buildAuxPopTx(st.content, activeV.line, curCaret.col, curAst, new Set(st.autoCreatedAuxLines));
+              if (tx) await commitTransaction(tx);
             }
-          } else if (activeV) {
-            const tx = buildAuxPopTx(st.content, activeV.line, curCaret.col, curAst, new Set(st.autoCreatedAuxLines));
-            if (tx) await commitTransaction(tx);
+          } finally {
+            auxPopBusyRef.current = false;
           }
           break;
         case 'open_inline_lyric': {

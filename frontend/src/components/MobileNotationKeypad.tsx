@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowLeft,
@@ -96,11 +96,25 @@ export function buildDiatonicChordPad(fifths: number, isMinor: boolean): ChordPa
   return out;
 }
 
-function useHoldRepeat(fn: () => void) {
+function useHoldRepeat(fn: () => void, initialDelayMs = 300, intervalMs = 65) {
+  const fnRef = useRef(fn);
+  fnRef.current = fn;
   const delayRef = useRef<number | null>(null);
   const ivRef = useRef<number | null>(null);
+  const activePointerRef = useRef<number | null>(null);
 
-  const stop = () => {
+  const stop = useCallback((e?: React.PointerEvent) => {
+    if (e && activePointerRef.current !== null && e.pointerId !== activePointerRef.current) {
+      return;
+    }
+    if (e && activePointerRef.current !== null) {
+      try {
+        if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch { /* ignore */ }
+    }
+    activePointerRef.current = null;
     if (delayRef.current !== null) {
       window.clearTimeout(delayRef.current);
       delayRef.current = null;
@@ -109,23 +123,33 @@ function useHoldRepeat(fn: () => void) {
       window.clearInterval(ivRef.current);
       ivRef.current = null;
     }
-  };
+  }, []);
 
-  const start = (e: React.PointerEvent) => {
+  useEffect(() => () => stop(), [stop]);
+
+  const start = useCallback((e: React.PointerEvent) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
     e.preventDefault();
     stop();
+    activePointerRef.current = e.pointerId;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch { /* ignore synthetic/unsupported environments */ }
     hapticTap('light');
-    fn();
+    fnRef.current();
     delayRef.current = window.setTimeout(() => {
-      ivRef.current = window.setInterval(fn, 65);
-    }, 300);
-  };
+      ivRef.current = window.setInterval(() => {
+        fnRef.current();
+      }, intervalMs);
+    }, initialDelayMs);
+  }, [initialDelayMs, intervalMs, stop]);
 
   return {
     onPointerDown: start,
     onPointerUp: stop,
     onPointerCancel: stop,
-    onPointerLeave: stop,
+    onLostPointerCapture: stop,
+    onContextMenu: (e: React.MouseEvent) => e.preventDefault(),
   };
 }
 
@@ -325,16 +349,16 @@ export const MobileNotationKeypad: React.FC<Props> = ({
           </button>
         </div>
 
-        <button type="button" className="mk-util-btn mk-icon" {...leftHold} aria-label="左移一列">
+        <button type="button" className="mk-util-btn mk-icon mk-hold-key" {...leftHold} aria-label="左移一列">
           <ArrowLeft size={16} />
         </button>
-        <button type="button" className="mk-util-btn mk-icon" {...rightHold} aria-label="右移一列">
+        <button type="button" className="mk-util-btn mk-icon mk-hold-key" {...rightHold} aria-label="右移一列">
           <ArrowRight size={16} />
         </button>
-        <button type="button" className="mk-util-btn mk-icon" {...upHold} aria-label="上一行">
+        <button type="button" className="mk-util-btn mk-icon mk-hold-key" {...upHold} aria-label="上一行">
           <ArrowUp size={16} />
         </button>
-        <button type="button" className="mk-util-btn mk-icon" {...downHold} aria-label="下一行">
+        <button type="button" className="mk-util-btn mk-icon mk-hold-key" {...downHold} aria-label="下一行">
           <ArrowDown size={16} />
         </button>
 
@@ -371,7 +395,7 @@ export const MobileNotationKeypad: React.FC<Props> = ({
         >
           ⇧Tab
         </button>
-        <button type="button" className="mk-util-btn mk-icon" {...bsHold} aria-label="退格 / 弹出" data-testid="mk-backspace">
+        <button type="button" className="mk-util-btn mk-icon mk-hold-key" {...bsHold} aria-label="退格 / 弹出" data-testid="mk-backspace">
           <Delete size={16} />
         </button>
         <button
@@ -564,11 +588,8 @@ export const MobileNotationKeypad: React.FC<Props> = ({
             </button>
             <button
               type="button"
-              className="mk-key mk-act"
-              onClick={() => {
-                hapticTap('light');
-                dispatchGridAction({ kind: 'aux_pop' });
-              }}
+              className="mk-key mk-act mk-hold-key"
+              {...bsHold}
             >
               弹出 ⌫
             </button>

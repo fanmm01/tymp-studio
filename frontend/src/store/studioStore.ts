@@ -162,6 +162,7 @@ interface StudioState {
   // Actions
   boot: () => Promise<void>;
   refreshAuth: () => Promise<void>;
+  refreshSystemInfo: () => Promise<void>;
   redeemInviteCode: (inviteCode: string) => Promise<boolean>;
   refreshFiles: () => Promise<void>;
   guardUnsavedChanges: (actionLabel: string) => Promise<boolean>;
@@ -585,6 +586,19 @@ export const useStudioStore = create<StudioState>((set, get) => {
       set({ auth });
     },
 
+    refreshSystemInfo: async () => {
+      try {
+        const system = await api.systemInfo();
+        set((s) => ({
+          system,
+          aiDefaultModel: system.ai?.defaultModel ?? s.aiDefaultModel,
+          aiLastUsedModel: system.ai?.lastUsedModel || s.aiLastUsedModel,
+        }));
+      } catch {
+        // Keep existing system snapshot on transient probe error
+      }
+    },
+
     redeemInviteCode: async (inviteCode) => {
       const code = inviteCode.trim();
       if (!code) {
@@ -594,6 +608,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
       await api.redeemInviteCode(code);
       const auth = await api.authStatus();
       set({ auth });
+      await get().refreshSystemInfo();
       if (get().system?.ai.hasAgy && auth.aiAccess !== false) {
         void get().loadAiModels(true);
       }
@@ -952,7 +967,14 @@ export const useStudioStore = create<StudioState>((set, get) => {
     commitTransaction: async (tx) => {
       const st = get();
       const next = applyTransactionText(st.content, tx.ops);
-      if (next === st.content) return st.ast;
+      if (next === st.content) {
+        // Still advance caret (e.g. consecutive Backspace across spaces inside music.length)
+        // without pushing a redundant undo record or re-running parseAST!
+        if (tx.nextCaret && (tx.nextCaret.line !== st.caret.line || tx.nextCaret.col !== st.caret.col)) {
+          set({ caret: tx.nextCaret });
+        }
+        return st.ast;
+      }
       editVersion++;
       const entry: AppliedUndo = {
         label: tx.label,

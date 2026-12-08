@@ -44,6 +44,7 @@ type fileConfig struct {
 	SoundFontPath          string `json:"soundfont"`
 	Sv2BridgeDir           string `json:"sv2Bridge"`
 	AgyPath                string `json:"agy"`
+	AgyPathAlias           string `json:"agyPath"` // backward-compatible alias for configs using agyPath
 	DisableAI              *bool  `json:"disableAi"`
 	DisableRegister        *bool  `json:"disableRegister"`
 	AllowAIFullAccess      *bool  `json:"allowAiFullAccess"`
@@ -134,7 +135,11 @@ func applyFileConfig(opts *cliOptions, fc fileConfig, setFlags map[string]bool) 
 	setStr("musescore", &opts.ms4Path, fc.MuseScore4Path)
 	setStr("soundfont", &opts.sfPath, fc.SoundFontPath)
 	setStr("sv2-bridge", &opts.sv2BridgeDir, fc.Sv2BridgeDir)
-	setStr("agy", &opts.agyPath, fc.AgyPath)
+	agyCfg := strings.TrimSpace(fc.AgyPath)
+	if agyCfg == "" {
+		agyCfg = strings.TrimSpace(fc.AgyPathAlias)
+	}
+	setStr("agy", &opts.agyPath, agyCfg)
 	setStr("password", &opts.password, fc.Password)
 	setStr("password-hash", &opts.passwordHash, fc.PasswordHash)
 	setStr("token", &opts.apiToken, fc.Token)
@@ -165,7 +170,7 @@ func parseOptions(args []string) (cliOptions, error) {
 	fs.StringVar(&o.ms4Path, "musescore", "", "Optional MuseScore 4 executable path")
 	fs.StringVar(&o.sfPath, "soundfont", "", "Optional SoundFont .sf2/.sf3 file path")
 	fs.StringVar(&o.sv2BridgeDir, "sv2-bridge", "", "Optional sv2-realtime-bridge v2.0 directory")
-	fs.StringVar(&o.agyPath, "agy", "", "Optional Antigravity agy CLI path")
+	fs.StringVar(&o.agyPath, "agy", os.Getenv("TYMP_AGY_PATH"), "Optional Antigravity agy CLI path (or TYMP_AGY_PATH)")
 	fs.BoolVar(&o.disableAI, "disable-ai", false, "Explicitly disable AI proxy even if agy CLI is installed on this host")
 	fs.BoolVar(&o.disableRegister, "disable-register", false, "Disable public multi-user account registration (existing accounts can still log in)")
 	fs.BoolVar(&o.allowAIFullAccess, "allow-ai-full-access", false, "Allow Tier 4 host-unrestricted AI (requires auth + secondary password elevation)")

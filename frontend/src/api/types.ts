@@ -273,6 +273,7 @@ export interface SystemInfo {
   soundFont: { name: string; path: string; size: number; found: boolean };
   ai: {
     hasAgy: boolean;
+    disabled?: boolean;
     agyPath: string;
     allowAiFullAccess: boolean;
     activeTurnId?: string;

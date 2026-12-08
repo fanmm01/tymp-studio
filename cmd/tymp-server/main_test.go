@@ -16,12 +16,37 @@ import (
 
 func TestParseOptionsDefaultListenIsPublicHighPort(t *testing.T) {
 	t.Setenv("TYMP_LISTEN", "")
+	t.Setenv("TYMP_AGY_PATH", "")
 	opts, err := parseOptions(nil)
 	if err != nil {
 		t.Fatalf("parseOptions(nil) failed: %v", err)
 	}
 	if opts.listen != "0.0.0.0:27865" {
 		t.Fatalf("expected default headless listen 0.0.0.0:27865, got %q", opts.listen)
+	}
+
+	// Backward-compatible JSON alias "agyPath" & env TYMP_AGY_PATH
+	dir := t.TempDir()
+	aliasCfg := filepath.Join(dir, "alias.json")
+	if err := os.WriteFile(aliasCfg, []byte(`{"agyPath":"/usr/local/bin/agy-alias"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ao, err := parseOptions([]string{"--config", aliasCfg})
+	if err != nil || ao.agyPath != "/usr/local/bin/agy-alias" {
+		t.Fatalf("expected agyPath alias applied, got %q err=%v", ao.agyPath, err)
+	}
+	bothCfg := filepath.Join(dir, "both.json")
+	if err := os.WriteFile(bothCfg, []byte(`{"agy":"/opt/bin/agy","agyPath":"/ignored"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bo, err := parseOptions([]string{"--config", bothCfg})
+	if err != nil || bo.agyPath != "/opt/bin/agy" {
+		t.Fatalf("expected primary agy key to take precedence, got %q err=%v", bo.agyPath, err)
+	}
+	t.Setenv("TYMP_AGY_PATH", "/env/bin/agy")
+	eo, err := parseOptions(nil)
+	if err != nil || eo.agyPath != "/env/bin/agy" {
+		t.Fatalf("expected TYMP_AGY_PATH env applied, got %q err=%v", eo.agyPath, err)
 	}
 }
 
@@ -178,12 +203,13 @@ func TestHeadlessZeroCoreAndDisableAI(t *testing.T) {
 	var aiDoc struct {
 		Status struct {
 			HasAgy            bool `json:"hasAgy"`
+			Disabled          bool `json:"disabled"`
 			AllowAIFullAccess bool `json:"allowAiFullAccess"`
 		} `json:"status"`
 	}
 	_ = json.NewDecoder(rAi.Body).Decode(&aiDoc)
 	rAi.Body.Close()
-	if aiDoc.Status.HasAgy || aiDoc.Status.AllowAIFullAccess {
-		t.Fatalf("expected AI completely disabled, got %+v", aiDoc)
+	if aiDoc.Status.HasAgy || !aiDoc.Status.Disabled || aiDoc.Status.AllowAIFullAccess {
+		t.Fatalf("expected AI disabled=true & hasAgy=false, got %+v", aiDoc)
 	}
 }

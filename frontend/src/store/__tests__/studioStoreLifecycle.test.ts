@@ -416,4 +416,45 @@ describe('studioStore lifecycle & race condition guards (#2, #3, #4, #8, #9, #11
     expect(st.savedSha).toBe('sha0');
     expect(st.toast?.kind).toBe('warn');
   });
+
+  it('advances caret on no-op commitTransaction (consecutive Backspace across spaces) without pushing undo or calling parseAST', async () => {
+    const score = 'LV        ||1   2   |';
+    useStudioStore.getState().loadOpenedResult(makeFileRes('bs.tymp', score, 'sha0'));
+    useStudioStore.setState({ caret: { line: 1, col: 5 }, undoStack: [] });
+    mockApi.parseAST.mockClear();
+
+    // 1st backspace deletes '2' at col 4 -> content changes, caret -> 4
+    await useStudioStore.getState().commitTransaction({
+      label: '退格删除',
+      ops: [{ kind: 'splice_music', line: 1, start: 4, deleteCount: 1, insert: ' ', headWidth: 10 }],
+      prevCaret: { line: 1, col: 5 },
+      nextCaret: { line: 1, col: 4 },
+    });
+    expect(useStudioStore.getState().content).toBe('LV        ||1       |');
+    expect(useStudioStore.getState().caret).toEqual({ line: 1, col: 4 });
+    expect(useStudioStore.getState().undoStack.length).toBe(1);
+    expect(mockApi.parseAST).toHaveBeenCalledTimes(1);
+
+    // 2nd backspace hits space at col 3 (next === st.content) -> MUST still advance caret to 3!
+    await useStudioStore.getState().commitTransaction({
+      label: '退格删除',
+      ops: [{ kind: 'splice_music', line: 1, start: 3, deleteCount: 1, insert: ' ', headWidth: 10 }],
+      prevCaret: { line: 1, col: 4 },
+      nextCaret: { line: 1, col: 3 },
+    });
+    expect(useStudioStore.getState().caret).toEqual({ line: 1, col: 3 });
+    expect(useStudioStore.getState().undoStack.length).toBe(1); // no dummy undo entry
+    expect(mockApi.parseAST).toHaveBeenCalledTimes(1); // no redundant parseAST
+  });
+
+  it('refreshSystemInfo updates ai.hasAgy after transient offline fallback', async () => {
+    expect(useStudioStore.getState().system?.ai.hasAgy).toBe(false);
+    mockApi.systemInfo.mockResolvedValueOnce({
+      ...useStudioStore.getState().system!,
+      ai: { hasAgy: true, agyPath: '/usr/local/bin/agy', allowAiFullAccess: false, defaultModel: 'gemini-4-neon-high' },
+    });
+    await useStudioStore.getState().refreshSystemInfo();
+    expect(useStudioStore.getState().system?.ai.hasAgy).toBe(true);
+    expect(useStudioStore.getState().aiDefaultModel).toBe('gemini-4-neon-high');
+  });
 });

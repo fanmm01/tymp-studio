@@ -23,7 +23,7 @@
   1. **禁止**在 `0.0.0.0:27865` 使用 `--unsafe-no-auth`（且程序强制禁止无鉴权非环回启动）。
   2. **禁止**在日志、终端摘要或公开渠道打印明文密码；仅向用户安全交付一次初始凭证或 `tymp://pair?...` 配对串，配置文件权限设为 `0600`。
   3. 仅使用低权限系统用户 `tymp` 运行服务，不以 `root` 常驻。
-  4. 若服务器无需对外提供 AI 编曲代理，在配置中设 `"disableAi": true`；若需启用，保持 `false` 并确认 `agy` CLI 已安装且在 `PATH` 中（或填写 `"agyPath"`）。默认禁止 `"allowAiFullAccess": true`。
+  4. 若服务器无需对外提供 AI 编曲代理，在配置中设 `"disableAi": true`；若需启用，设为 **`"disableAi": false`** 并确认运行用户 `tymp` 对 `agy` 可执行且可访问其登录态目录（可用 `"agy": "/path/to/agy"` 或环境变量 `TYMP_AGY_PATH` 指定路径；`tymp-server` 亦向下兼容 `"agyPath"` 别名）。默认禁止 `"allowAiFullAccess": true`。
 
 ---
 

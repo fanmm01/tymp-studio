@@ -731,6 +731,7 @@ button, input, select, textarea {
 .mk-util-btn.active { background: var(--accent-soft); color: var(--accent); border-color: rgba(99, 102, 241, 0.45); }
 .mk-util-btn.aux { background: var(--mode-aux-soft); color: var(--mode-aux); border-color: rgba(245, 158, 11, 0.55); }
 .mk-util-btn:active { transform: scale(0.96); background: var(--bg-active); }
+.mk-hold-key { touch-action: none; -webkit-touch-callout: none; user-select: none; -webkit-user-select: none; }
 
 .mk-seg-group {
   display: inline-flex;

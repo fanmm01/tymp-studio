@@ -14,6 +14,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
+import { engineController, isWailsDesktop } from '../api/client';
 import type { PermissionMode } from '../api/types';
 import { selectionSummary } from '../editor/selectionModel';
 import { useStudioStore } from '../store/studioStore';
@@ -86,11 +87,13 @@ export const AiDrawer: React.FC = () => {
   const setActiveDiffTurn = useStudioStore((s) => s.setActiveDiffTurn);
   const auditionDiff = useStudioStore((s) => s.auditionDiff);
   const setModal = useStudioStore((s) => s.setModal);
+  const refreshSystemInfo = useStudioStore((s) => s.refreshSystemInfo);
   const redeemInviteCode = useStudioStore((s) => s.redeemInviteCode);
   const selections = useStudioStore((s) => s.selections);
   const ast = useStudioStore((s) => s.ast);
 
   const [input, setInput] = useState('');
+  const [recheckingAgy, setRecheckingAgy] = useState(false);
   const [inviteInput, setInviteInput] = useState('');
   const [inviteBusy, setInviteBusy] = useState(false);
   const [inviteErr, setInviteErr] = useState('');
@@ -110,6 +113,14 @@ export const AiDrawer: React.FC = () => {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
   }, [messages, proposals, turns]);
+
+  const isOfflineMode = !isWailsDesktop() && engineController.getMode() === 'offline';
+
+  useEffect(() => {
+    if (rightTab === 'ai' && !isOfflineMode && !system?.ai.hasAgy) {
+      void refreshSystemInfo();
+    }
+  }, [rightTab, isOfflineMode, system?.ai.hasAgy, refreshSystemInfo]);
 
   useEffect(() => {
     if (rightTab === 'ai' && system?.ai.hasAgy && !aiLockedByInvite) {
@@ -311,8 +322,36 @@ export const AiDrawer: React.FC = () => {
           </div>
         )}
         {!system?.ai.hasAgy && (
-          <div style={{ fontSize: 10.5, color: 'var(--warn)' }}>
-            ⚠ 未检测到本机 <code>agy</code> CLI，请先安装 Antigravity CLI。
+          <div style={{ fontSize: 10.5, color: 'var(--warn)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, lineHeight: 1.35 }}>
+            <span>
+              {isOfflineMode ? (
+                <>当前为离线单机模式，切换至「在线同步」或「远端直连」后即可使用服务端 AI 编曲。</>
+              ) : system?.ai.disabled ? (
+                <>⚠ 服务端已显式关闭 AI 代理（<code>--disable-ai</code> / <code>"disableAi": true</code>）。</>
+              ) : isWailsDesktop() ? (
+                <>⚠ 未检测到本机 <code>agy</code> CLI，请先安装 Antigravity CLI。</>
+              ) : (
+                <>⚠ 服务端未检测到 <code>agy</code> CLI（请确认服务器已安装且运行用户有权限，或配置 <code>--agy</code> / <code>"agy"</code>）。</>
+              )}
+            </span>
+            {!isOfflineMode && (
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost-border"
+                style={{ height: 22, fontSize: 10, padding: '0 6px', flexShrink: 0 }}
+                disabled={recheckingAgy}
+                onClick={async () => {
+                  setRecheckingAgy(true);
+                  try {
+                    await refreshSystemInfo();
+                  } finally {
+                    setRecheckingAgy(false);
+                  }
+                }}
+              >
+                {recheckingAgy ? '检测中…' : '重试检测'}
+              </button>
+            )}
           </div>
         )}
       </div>

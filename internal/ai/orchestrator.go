@@ -180,6 +180,7 @@ type ModelInfo struct {
 
 type Status struct {
 	HasAgy            bool        `json:"hasAgy"`
+	Disabled          bool        `json:"disabled,omitempty"`
 	AgyPath           string      `json:"agyPath"`
 	AllowAIFullAccess bool        `json:"allowAiFullAccess"`
 	ActiveTurnID      string      `json:"activeTurnId,omitempty"`
@@ -217,16 +218,22 @@ type activeRun struct {
 }
 
 func FindAgy(hint string) string {
-	candidates := []string{
-		hint,
-		filepath.Join(os.Getenv("LOCALAPPDATA"), "agy", "bin", "agy.exe"),
-		filepath.Join(os.Getenv("HOME"), ".local", "bin", "agy"),
+	candidates := make([]string, 0, 6)
+	if h := strings.TrimSpace(hint); h != "" {
+		candidates = append(candidates, h)
+	}
+	if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
+		candidates = append(candidates, filepath.Join(localApp, "agy", "bin", "agy.exe"))
+	}
+	if home := strings.TrimSpace(os.Getenv("HOME")); home != "" {
+		candidates = append(candidates, filepath.Join(home, ".local", "bin", "agy"))
+	}
+	if runtime.GOOS != "windows" {
+		candidates = append(candidates, "/usr/local/bin/agy", "/usr/bin/agy")
 	}
 	for _, c := range candidates {
-		if c != "" {
-			if _, err := os.Stat(c); err == nil {
-				return c
-			}
+		if info, err := os.Stat(c); err == nil && !info.IsDir() {
+			return c
 		}
 	}
 	if p, err := exec.LookPath("agy"); err == nil {
@@ -291,10 +298,12 @@ func (o *Orchestrator) Status() Status {
 	models := append([]ModelInfo(nil), o.cachedModels...)
 	lastModel := o.lastUsedModel
 	agyPath := o.cfg.AgyPath
+	disabled := o.cfg.DisableAI
 	allowFull := o.cfg.AllowAIFullAccess
 	o.mu.RUnlock()
 	return Status{
 		HasAgy:            agyPath != "",
+		Disabled:          disabled,
 		AgyPath:           agyPath,
 		AllowAIFullAccess: allowFull,
 		ActiveTurnID:      activeID,
