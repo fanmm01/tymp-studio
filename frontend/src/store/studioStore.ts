@@ -162,6 +162,7 @@ interface StudioState {
   // Actions
   boot: () => Promise<void>;
   refreshAuth: () => Promise<void>;
+  redeemInviteCode: (inviteCode: string) => Promise<boolean>;
   refreshFiles: () => Promise<void>;
   guardUnsavedChanges: (actionLabel: string) => Promise<boolean>;
   resolveUnsavedPrompt: (choice: 'save' | 'discard' | 'cancel') => void;
@@ -582,6 +583,22 @@ export const useStudioStore = create<StudioState>((set, get) => {
     refreshAuth: async () => {
       const auth = await api.authStatus();
       set({ auth });
+    },
+
+    redeemInviteCode: async (inviteCode) => {
+      const code = inviteCode.trim();
+      if (!code) {
+        get().showToast('请输入 AI 邀请码', 'warn');
+        return false;
+      }
+      await api.redeemInviteCode(code);
+      const auth = await api.authStatus();
+      set({ auth });
+      if (get().system?.ai.hasAgy && auth.aiAccess !== false) {
+        void get().loadAiModels(true);
+      }
+      get().showToast('邀请码验证成功，已为当前账号永久解锁 AI 辅助编曲', 'success');
+      return true;
     },
 
     refreshFiles: async () => {
@@ -1209,6 +1226,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
     loadAiModels: async (refresh = false) => {
       const st = get();
       if (st.aiModelsLoading) return;
+      if (st.auth?.authEnabled && st.auth.aiAccess === false) return;
       if (!refresh && st.aiModels.length > 0) return;
       set({ aiModelsLoading: true, aiModelsError: '' });
       try {
@@ -1233,6 +1251,10 @@ export const useStudioStore = create<StudioState>((set, get) => {
     sendAiPrompt: async (prompt, selectionNote) => {
       const st = get();
       if (!prompt.trim()) return;
+      if (st.auth?.authEnabled && st.auth.aiAccess === false) {
+        st.showToast('AI 辅助编曲需先输入邀请码解锁', 'warn');
+        return;
+      }
       if (!st.filePath) {
         st.showToast('请先打开一个 .tymp 乐谱文件', 'warn');
         return;
@@ -1291,6 +1313,10 @@ export const useStudioStore = create<StudioState>((set, get) => {
           return { activeTurnId: res.turnId, messages: [...s.messages, aiMsg] };
         });
       } catch (e) {
+        const ae = e as ApiError;
+        if (ae?.status === 403 && ae?.code === 'ai_invite_required') {
+          void get().refreshAuth();
+        }
         const msg = e instanceof Error ? e.message : String(e);
         set((s) => ({
           messages: [

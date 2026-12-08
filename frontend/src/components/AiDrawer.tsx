@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
+  KeyRound,
+  Lock,
   OctagonX,
   Play,
   RefreshCw,
@@ -84,12 +86,19 @@ export const AiDrawer: React.FC = () => {
   const setActiveDiffTurn = useStudioStore((s) => s.setActiveDiffTurn);
   const auditionDiff = useStudioStore((s) => s.auditionDiff);
   const setModal = useStudioStore((s) => s.setModal);
+  const redeemInviteCode = useStudioStore((s) => s.redeemInviteCode);
   const selections = useStudioStore((s) => s.selections);
   const ast = useStudioStore((s) => s.ast);
 
   const [input, setInput] = useState('');
+  const [inviteInput, setInviteInput] = useState('');
+  const [inviteBusy, setInviteBusy] = useState(false);
+  const [inviteErr, setInviteErr] = useState('');
   const [ignoreSelChip, setIgnoreSelChip] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
+
+  const aiLockedByInvite = Boolean(auth?.authEnabled && auth.authenticated && auth.aiAccess === false);
+  const isRegularUser = auth?.role === 'user';
 
   const selLabel = selectionSummary(selections, ast);
   useEffect(() => {
@@ -103,10 +112,10 @@ export const AiDrawer: React.FC = () => {
   }, [messages, proposals, turns]);
 
   useEffect(() => {
-    if (rightTab === 'ai' && system?.ai.hasAgy) {
+    if (rightTab === 'ai' && system?.ai.hasAgy && !aiLockedByInvite) {
       void loadAiModels(false);
     }
-  }, [rightTab, system?.ai.hasAgy, loadAiModels]);
+  }, [rightTab, system?.ai.hasAgy, aiLockedByInvite, loadAiModels]);
 
   if (rightTab !== 'ai') return null;
   const pm = PERM_META[permissionMode];
@@ -138,8 +147,23 @@ export const AiDrawer: React.FC = () => {
               ? '运行时未报告'
               : '';
 
+  const handleRedeemInvite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!inviteInput.trim() || inviteBusy) return;
+    setInviteBusy(true);
+    setInviteErr('');
+    try {
+      await redeemInviteCode(inviteInput.trim());
+      setInviteInput('');
+    } catch (ex) {
+      setInviteErr(ex instanceof Error ? ex.message : '邀请码验证失败');
+    } finally {
+      setInviteBusy(false);
+    }
+  };
+
   const handleSend = () => {
-    if (!input.trim() || activeTurnId) return;
+    if (!input.trim() || activeTurnId || aiLockedByInvite) return;
     const text = input.trim();
     setInput('');
     const note = !ignoreSelChip && selLabel ? selLabel : undefined;
@@ -187,9 +211,9 @@ export const AiDrawer: React.FC = () => {
             <option value="plan">{PERM_META.plan.label}</option>
             <option value="patch-review">{PERM_META['patch-review'].label}</option>
             <option value="workspace-auto">{PERM_META['workspace-auto'].label}</option>
-            <option value="host-unrestricted" disabled={!system?.allowAiFullAccess}>
+            <option value="host-unrestricted" disabled={!system?.allowAiFullAccess || isRegularUser}>
               {PERM_META['host-unrestricted'].label}
-              {!system?.allowAiFullAccess ? ' (需启动参数)' : ''}
+              {isRegularUser ? ' (仅管理员)' : !system?.allowAiFullAccess ? ' (需启动参数)' : ''}
             </option>
           </select>
         </div>
@@ -444,6 +468,57 @@ export const AiDrawer: React.FC = () => {
         ))}
       </div>
 
+      {/* Invite-Code Unlock Gate for Registered Accounts Without AI Permission */}
+      {aiLockedByInvite && (
+        <form
+          onSubmit={(e) => void handleRedeemInvite(e)}
+          style={{
+            margin: 10,
+            padding: 12,
+            borderRadius: 9,
+            border: '1px solid var(--warn)',
+            background: 'var(--warn-soft)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+            flexShrink: 0,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, fontSize: 12.5, color: 'var(--warn)' }}>
+            <Lock size={14} /> AI 辅助编曲需邀请码解锁
+          </div>
+          <div style={{ fontSize: 11, color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+            当前账号 <strong>@{auth?.username || 'user'}</strong> 已正常联机同步独立曲库。输入管理员发放的<strong>邀请码</strong>（即服务端 Token）即可<strong>永久解锁</strong> AI 编曲功能（服务端后续更换 Token 不影响已解锁账号）。
+          </div>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <input
+              type="password"
+              value={inviteInput}
+              onChange={(e) => { setInviteInput(e.target.value); setInviteErr(''); }}
+              placeholder={auth?.aiInviteConfigured === false ? '服务端未配置邀请码' : '输入 AI 邀请码…'}
+              disabled={inviteBusy || auth?.aiInviteConfigured === false}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                background: 'var(--bg-input)',
+                border: '1px solid var(--border-subtle)',
+                borderRadius: 6,
+                padding: '6px 8px',
+                fontSize: 12,
+              }}
+            />
+            <button
+              type="submit"
+              className="btn btn-sm btn-primary"
+              disabled={inviteBusy || !inviteInput.trim() || auth?.aiInviteConfigured === false}
+            >
+              <KeyRound size={12} /> {inviteBusy ? '验证中…' : '解锁'}
+            </button>
+          </div>
+          {inviteErr && <div style={{ fontSize: 11, color: 'var(--danger)' }}>{inviteErr}</div>}
+        </form>
+      )}
+
       {/* Input / Kill Switch Footer */}
       <div style={{ padding: 8, borderTop: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column', gap: 6 }}>
         {!ignoreSelChip && selLabel && (
@@ -477,7 +552,8 @@ export const AiDrawer: React.FC = () => {
         )}
         <textarea
           rows={3}
-          placeholder="输入编曲指令… (Ctrl+Enter 发送)"
+          disabled={aiLockedByInvite}
+          placeholder={aiLockedByInvite ? '请先在上方输入邀请码解锁 AI 辅助编曲…' : '输入编曲指令… (Ctrl+Enter 发送)'}
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
@@ -506,7 +582,7 @@ export const AiDrawer: React.FC = () => {
               <OctagonX size={13} /> 终止 AI (Kill)
             </button>
           ) : (
-            <button className="btn btn-sm btn-primary" onClick={handleSend} disabled={!input.trim()}>
+            <button className="btn btn-sm btn-primary" onClick={handleSend} disabled={!input.trim() || aiLockedByInvite}>
               <Send size={12} /> 发送
             </button>
           )}

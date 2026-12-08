@@ -225,9 +225,24 @@ export type PermissionMode = 'plan' | 'patch-review' | 'workspace-auto' | 'host-
 export interface AuthStatus {
   authEnabled: boolean;
   authenticated: boolean;
+  accountsEnabled?: boolean;
+  allowRegister?: boolean;
+  username?: string;
+  role?: 'local' | 'admin' | 'user' | '';
+  aiAccess?: boolean;
+  aiInviteConfigured?: boolean;
   allowAiFullAccess: boolean;
   elevated: boolean;
   elevatedUntil: string;
+}
+
+export interface AuthSessionResult {
+  ok: boolean;
+  expiresAt: string;
+  token?: string;
+  username?: string;
+  role?: 'local' | 'admin' | 'user' | '';
+  aiAccess?: boolean;
 }
 
 export interface AiModelInfo {

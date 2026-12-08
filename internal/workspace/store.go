@@ -134,6 +134,10 @@ func (s *Store) SafePath(rel string) (string, error) {
 	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(os.PathSeparator)) || filepath.IsAbs(cleaned) {
 		return "", ErrPathEscape
 	}
+	baseLow := strings.ToLower(filepath.Base(cleaned))
+	if baseLow == ".tymp-users.json" || baseLow == ".tymp-users.json.tmp" || baseLow == ".tymp-sessions.json" {
+		return "", ErrPathEscape
+	}
 	joined := filepath.Join(s.realRoot, cleaned)
 	// Walk up to the deepest existing ancestor to resolve symlinks safely
 	probe := joined

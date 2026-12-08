@@ -152,6 +152,48 @@ class MockTympNode {
         return Buffer.concat(chunks).toString('utf8');
       };
 
+      if (url.pathname === '/api/v1/auth/register' && req.method === 'POST') {
+        const body = JSON.parse(await readBody()) as { username?: string; password?: string; inviteCode?: string };
+        const u = (body.username || '').trim().toLowerCase();
+        if (body.inviteCode && body.inviteCode !== 'INVITE-TOK') {
+          sendJson(403, { code: 'invalid_invite_code', error: '邀请码无效' });
+          return;
+        }
+        sendJson(200, {
+          ok: true,
+          token: `sess-${u}`,
+          expiresAt: new Date(Date.now() + 86400_000).toISOString(),
+          username: u,
+          role: 'user',
+          aiAccess: body.inviteCode === 'INVITE-TOK',
+        });
+        return;
+      }
+
+      if (url.pathname === '/api/v1/auth/login' && req.method === 'POST') {
+        const body = JSON.parse(await readBody()) as { username?: string; secret?: string };
+        const u = (body.username || 'admin').trim().toLowerCase();
+        sendJson(200, {
+          ok: true,
+          token: `sess-${u}`,
+          expiresAt: new Date(Date.now() + 86400_000).toISOString(),
+          username: u,
+          role: body.username ? 'user' : 'admin',
+          aiAccess: !body.username,
+        });
+        return;
+      }
+
+      if (url.pathname === '/api/v1/auth/redeem-invite' && req.method === 'POST') {
+        const body = JSON.parse(await readBody()) as { inviteCode?: string };
+        if (body.inviteCode !== 'INVITE-TOK') {
+          sendJson(403, { code: 'invalid_invite_code', error: '邀请码无效' });
+          return;
+        }
+        sendJson(200, { ok: true, aiAccess: true, username: 'alice' });
+        return;
+      }
+
       if (url.pathname === '/api/v1/system' && req.method === 'GET') {
         sendJson(200, {
           version: '1.0',
@@ -911,5 +953,49 @@ describe('Round-2 cross-layer review regressions (#1-#3, #5-#8, #13-#16)', () =>
     expect(webCfg.mode).toBe('remote');
     expect(webCfg.activeServerId).toBeNull();
     expect(webCfg.profiles.some((p) => p.url === 'http://154.8.155.71:27865')).toBe(true);
+  });
+
+  it('isolates offline sync scope by username on the same server and supports register/login/redeemInviteCode', async () => {
+    const scopeAlice = buildSyncScopeKey('srv-default', DEFAULT_SERVER_URL, undefined, 'alice');
+    const scopeBob = buildSyncScopeKey('srv-default', DEFAULT_SERVER_URL, undefined, 'bob');
+    expect(scopeAlice).not.toBe(scopeBob);
+
+    const node = await spawnNode('/ws-acct', {});
+    let issuedTok = '';
+    let issuedUser = '';
+    let issuedAi = false;
+    const remote = new RemoteDirectBackend(
+      async () => ({
+        profileId: 'srv-default',
+        baseUrl: node.baseUrl,
+        bearerToken: issuedTok,
+        useWasmAccel: true,
+        username: issuedUser || undefined,
+      }),
+      (tok, meta) => {
+        issuedTok = tok;
+        issuedUser = meta?.username || '';
+        issuedAi = Boolean(meta?.aiAccess);
+      }
+    );
+
+    // Register without invite -> ok, aiAccess=false
+    const reg = await remote.registerAccount('Alice', 'secret123');
+    expect(reg.ok).toBe(true);
+    expect(reg.username).toBe('alice');
+    expect(reg.aiAccess).toBe(false);
+    expect(issuedTok).toBe('sess-alice');
+    expect(issuedAi).toBe(false);
+
+    // Wrong invite rejected 403, valid invite returns aiAccess=true
+    await expect(remote.redeemInviteCode('WRONG')).rejects.toMatchObject({ status: 403, code: 'invalid_invite_code' });
+    const unlocked = await remote.redeemInviteCode('INVITE-TOK');
+    expect(unlocked.ok).toBe(true);
+    expect(unlocked.aiAccess).toBe(true);
+
+    // Account login issues user token
+    const logged = await remote.loginAccount('bob', 'secret456');
+    expect(logged.username).toBe('bob');
+    expect(issuedTok).toBe('sess-bob');
   });
 });

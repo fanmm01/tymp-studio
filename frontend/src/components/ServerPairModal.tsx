@@ -6,21 +6,26 @@ import {
   Cloud,
   CloudOff,
   Globe,
+  KeyRound,
+  LogOut,
   Plus,
   QrCode,
   RefreshCw,
   Shield,
   Trash2,
+  User,
   X,
 } from 'lucide-react';
-import { engineController, type EngineMode, type ServerProfile, type SyncConflictInfo } from '../api/client';
+import { api, engineController, type EngineMode, type ServerProfile, type SyncConflictInfo } from '../api/client';
 import {
   DEFAULT_SERVER_URL,
   exchangePasswordForToken,
   getProfileToken,
+  loginAccountForToken,
   normalizeServerUrl,
   parsePairingString,
   pingServer,
+  registerAccountForToken,
   type PingResult,
 } from '../api/serverProfiles';
 import { isCapacitorNative } from '../platform/mobileBridge';
@@ -35,6 +40,8 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
   const refreshFiles = useStudioStore((s) => s.refreshFiles);
   const filePath = useStudioStore((s) => s.filePath);
   const openFile = useStudioStore((s) => s.openFile);
+  const auth = useStudioStore((s) => s.auth);
+  const redeemInviteCode = useStudioStore((s) => s.redeemInviteCode);
 
   const [settings, setSettings] = useState(() => engineController.getSettings());
   const [pendingCount, setPendingCount] = useState(() => engineController.getPendingSyncCount());
@@ -42,12 +49,19 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
   const [pings, setPings] = useState<Record<string, PingResult>>({});
   const [syncing, setSyncing] = useState(false);
 
+  // Active-account inline invite unlock
+  const [showInviteBox, setShowInviteBox] = useState(false);
+  const [inlineInvite, setInlineInvite] = useState('');
+  const [inlineInviteBusy, setInlineInviteBusy] = useState(false);
+
   // Add / pair form
   const [pairRaw, setPairRaw] = useState('');
   const [name, setName] = useState('');
   const [url, setUrl] = useState('');
+  const [acctUser, setAcctUser] = useState('');
+  const [acctInvite, setAcctInvite] = useState('');
   const [authInput, setAuthInput] = useState('');
-  const [authInputKind, setAuthInputKind] = useState<'password' | 'token' | 'none'>('password');
+  const [authInputKind, setAuthInputKind] = useState<'account-login' | 'account-register' | 'password' | 'token' | 'none'>('account-login');
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -122,21 +136,54 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
     setBusy(true);
     try {
       let token = '';
-      if (authInputKind === 'password' && authInput.trim()) {
+      let resolvedUsername: string | undefined;
+      let resolvedAiAccess: boolean | undefined;
+      let resolvedAuthKind: ServerProfile['authKind'] = 'none';
+
+      if (authInputKind === 'account-login') {
+        if (!acctUser.trim() || !authInput) {
+          showToast('请输入用户名和密码', 'warn');
+          setBusy(false);
+          return;
+        }
+        const res = await loginAccountForToken(normUrl, acctUser.trim(), authInput);
+        token = res.token;
+        resolvedUsername = res.username;
+        resolvedAiAccess = res.aiAccess;
+        resolvedAuthKind = 'account';
+      } else if (authInputKind === 'account-register') {
+        if (!acctUser.trim() || !authInput) {
+          showToast('请输入要注册的用户名和密码（≥6 位）', 'warn');
+          setBusy(false);
+          return;
+        }
+        const res = await registerAccountForToken(normUrl, acctUser.trim(), authInput, acctInvite.trim());
+        token = res.token;
+        resolvedUsername = res.username;
+        resolvedAiAccess = res.aiAccess;
+        resolvedAuthKind = 'account';
+      } else if (authInputKind === 'password' && authInput.trim()) {
         const res = await exchangePasswordForToken(normUrl, authInput.trim());
         token = res.token;
+        resolvedUsername = res.username;
+        resolvedAiAccess = res.aiAccess ?? true;
+        resolvedAuthKind = 'bearer';
       } else if (authInputKind === 'token' && authInput.trim()) {
         token = authInput.trim();
+        resolvedAiAccess = true;
+        resolvedAuthKind = 'bearer';
       }
 
       const pr = await pingServer(normUrl, token);
       const id = `srv-${Date.now().toString(36)}`;
-      const label = name.trim() || new URL(normUrl).host;
+      const label = name.trim() || (resolvedUsername ? `${new URL(normUrl).host} (@${resolvedUsername})` : new URL(normUrl).host);
       const prof: ServerProfile = {
         id,
         name: label,
         url: normUrl,
-        authKind: token ? 'bearer' : 'none',
+        authKind: resolvedAuthKind,
+        username: resolvedUsername ?? pr.username,
+        aiAccess: resolvedAiAccess ?? pr.aiAccess,
         useWasmAccel: true,
         lastPingMs: pr.ok ? pr.latencyMs : undefined,
         lastCapabilities: pr.capabilities,
@@ -147,6 +194,8 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
       setPings((prev) => ({ ...prev, [id]: pr }));
       setName('');
       setUrl('');
+      setAcctUser('');
+      setAcctInvite('');
       setAuthInput('');
       setPairRaw('');
 
@@ -402,6 +451,18 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
                         <div style={{ fontFamily: 'var(--font-mono)', fontSize: 10.5, color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                           {p.url}
                         </div>
+                        {(p.username || (isAct && auth?.authenticated && auth.username)) && (
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 5, marginTop: 3, flexWrap: 'wrap' }}>
+                            <span className="badge badge-info" style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                              <User size={10} /> @{isAct && auth?.username ? auth.username : p.username}
+                            </span>
+                            {(isAct && typeof auth?.aiAccess === 'boolean' ? auth.aiAccess : p.aiAccess) ? (
+                              <span className="badge badge-success">AI 已解锁</span>
+                            ) : (
+                              <span className="badge badge-warn">AI 未解锁（需邀请码）</span>
+                            )}
+                          </div>
+                        )}
                       </div>
                       <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
                         <button className="btn btn-sm btn-ghost-border" onClick={() => void handlePing(p)} title="测速 / 检查能力">
@@ -439,6 +500,66 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
                         </button>
                       </div>
                     </div>
+                    {isAct && settings.mode !== 'offline' && auth?.authEnabled && auth.authenticated && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 2 }}>
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                          {auth.aiAccess === false && (
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost-border"
+                              onClick={() => setShowInviteBox((v) => !v)}
+                            >
+                              <KeyRound size={11} /> 输入邀请码解锁 AI
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost-border"
+                            onClick={async () => {
+                              const ok = await switchBackendSafely('退出当前账号', async () => {
+                                await api.logout();
+                              });
+                              if (ok) {
+                                showToast('已退出账号，请重新登录或切换账号', 'info');
+                                onClose();
+                              }
+                            }}
+                          >
+                            <LogOut size={11} /> 退出 / 切换账号
+                          </button>
+                        </div>
+                        {showInviteBox && auth.aiAccess === false && (
+                          <div style={{ display: 'flex', gap: 6 }}>
+                            <input
+                              type="password"
+                              value={inlineInvite}
+                              onChange={(e) => setInlineInvite(e.target.value)}
+                              placeholder="粘贴 AI 邀请码（服务端 Token）"
+                              style={{ flex: 1, background: 'var(--bg-input)', border: '1px solid var(--border-subtle)', borderRadius: 6, padding: '5px 8px', fontSize: 11.5 }}
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-primary"
+                              disabled={inlineInviteBusy || !inlineInvite.trim()}
+                              onClick={async () => {
+                                setInlineInviteBusy(true);
+                                try {
+                                  await redeemInviteCode(inlineInvite.trim());
+                                  setInlineInvite('');
+                                  setShowInviteBox(false);
+                                } catch (ex) {
+                                  showToast(ex instanceof Error ? ex.message : '邀请码无效', 'danger');
+                                } finally {
+                                  setInlineInviteBusy(false);
+                                }
+                              }}
+                            >
+                              {inlineInviteBusy ? '验证中…' : '确认解锁'}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
                     {caps && (
                       <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                         <span className={`badge ${caps.ms4 ? 'badge-success' : 'badge-warn'}`}>MS4 {caps.ms4 ? '✓' : '×'}</span>
@@ -486,23 +607,62 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
               <div className="field">
                 <label>鉴权方式</label>
                 <select value={authInputKind} onChange={(e) => setAuthInputKind(e.target.value as typeof authInputKind)}>
-                  <option value="password">服务端密码（自动换取 Bearer Token）</option>
-                  <option value="token">静态 API Token</option>
+                  <option value="account-login">账号登录（独立曲库）</option>
+                  <option value="account-register">注册新账号（独立曲库）</option>
+                  <option value="password">管理员密码（自动换取 Token）</option>
+                  <option value="token">静态 API Token / 管理员令牌</option>
                   <option value="none">无密码（仅限私网/开发）</option>
                 </select>
               </div>
-              {authInputKind !== 'none' && (
+              {(authInputKind === 'account-login' || authInputKind === 'account-register') ? (
                 <div className="field">
-                  <label>{authInputKind === 'password' ? '登录密码' : 'API Token'}</label>
+                  <label>用户名</label>
+                  <input
+                    type="text"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    value={acctUser}
+                    onChange={(e) => setAcctUser(e.target.value)}
+                    placeholder="3–32 位字母/数字/_/-"
+                  />
+                </div>
+              ) : authInputKind !== 'none' ? (
+                <div className="field">
+                  <label>{authInputKind === 'password' ? '管理员密码' : 'API Token'}</label>
                   <input
                     type="password"
                     value={authInput}
                     onChange={(e) => setAuthInput(e.target.value)}
-                    placeholder={authInputKind === 'password' ? '输入 --serve 密码' : '粘贴 Bearer Token'}
+                    placeholder={authInputKind === 'password' ? '输入服务端密码' : '粘贴 Bearer Token'}
                   />
                 </div>
-              )}
+              ) : null}
             </div>
+
+            {(authInputKind === 'account-login' || authInputKind === 'account-register') && (
+              <div className="grid-2">
+                <div className="field">
+                  <label>密码</label>
+                  <input
+                    type="password"
+                    value={authInput}
+                    onChange={(e) => setAuthInput(e.target.value)}
+                    placeholder={authInputKind === 'account-register' ? '至少 6 位密码' : '输入账号密码'}
+                  />
+                </div>
+                {authInputKind === 'account-register' && (
+                  <div className="field">
+                    <label>AI 邀请码（选填）</label>
+                    <input
+                      type="password"
+                      value={acctInvite}
+                      onChange={(e) => setAcctInvite(e.target.value)}
+                      placeholder="留空可基础联机；填入永久解锁 AI"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
 
             <button
               type="button"

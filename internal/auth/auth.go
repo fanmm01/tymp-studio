@@ -35,7 +35,9 @@ var (
 type Config struct {
 	Enabled           bool
 	PasswordHash      string   // format: argon2id$v=19$m=65536,t=3,p=2$<saltB64>$<hashB64>
-	APITokenSHA256    string   // optional hex sha256 of static Bearer token
+	APITokenSHA256    string   // optional hex sha256 of static Bearer token (also serves as AI invite code!)
+	UsersFilePath     string   // optional path to persistent .tymp-users.json for multi-user login/register
+	AllowRegister     bool     // whether public POST /api/v1/auth/register is allowed (when UsersFilePath is set)
 	AllowedOrigins    []string // optional explicit WS/CORS origins; empty = same-host only
 	SecureCookie      bool
 	AllowAIFullAccess bool
@@ -45,6 +47,9 @@ type Config struct {
 
 type Session struct {
 	ID         string
+	Username   string    // empty for legacy admin / bearer / local desktop sessions
+	Role       string    // RoleLocal | RoleAdmin | RoleUser
+	AIEnabled  bool      // true for local, admin, static token, or users who redeemed the invite code
 	CreatedAt  time.Time
 	ExpiresAt  time.Time
 	ElevatedTo time.Time // non-zero & future => unlocked for host-unrestricted AI
@@ -63,6 +68,7 @@ type wsTicket struct {
 type Manager struct {
 	cfg       Config
 	mu        sync.RWMutex
+	users     map[string]*UserRecord
 	sessions  map[string]*Session
 	wsTickets map[string]wsTicket
 	rlMu      sync.Mutex
@@ -102,12 +108,17 @@ func NewManager(cfg Config) (*Manager, error) {
 	if err := ValidateStartup(cfg); err != nil {
 		return nil, err
 	}
-	return &Manager{
+	m := &Manager{
 		cfg:       cfg,
+		users:     make(map[string]*UserRecord),
 		sessions:  make(map[string]*Session),
 		wsTickets: make(map[string]wsTicket),
 		buckets:   make(map[string]*bucket),
-	}, nil
+	}
+	if err := m.loadUsersLocked(); err != nil {
+		return nil, err
+	}
+	return m, nil
 }
 
 func HashPassword(plain string) (string, error) {
@@ -220,7 +231,14 @@ func (m *Manager) Login(ip, secret string) (*Session, error) {
 		return nil, err
 	}
 	now := time.Now()
-	s := &Session{ID: id, CreatedAt: now, ExpiresAt: now.Add(DefaultSessTTL)}
+	s := &Session{
+		ID:        id,
+		Username:  "admin",
+		Role:      RoleAdmin,
+		AIEnabled: true,
+		CreatedAt: now,
+		ExpiresAt: now.Add(DefaultSessTTL),
+	}
 	m.mu.Lock()
 	m.sessions[id] = s
 	m.mu.Unlock()
@@ -259,14 +277,14 @@ func (m *Manager) ClearSessionCookie(w http.ResponseWriter) {
 
 func (m *Manager) AuthenticateRequest(r *http.Request) (*Session, bool) {
 	if !m.cfg.Enabled {
-		return &Session{ID: "local", ExpiresAt: time.Now().Add(time.Hour)}, true
+		return &Session{ID: "local", Role: RoleLocal, AIEnabled: true, ExpiresAt: time.Now().Add(time.Hour)}, true
 	}
 	if ah := r.Header.Get("Authorization"); strings.HasPrefix(ah, "Bearer ") {
 		tok := strings.TrimSpace(strings.TrimPrefix(ah, "Bearer "))
 		if m.cfg.APITokenSHA256 != "" {
 			got := HashToken(tok)
 			if subtle.ConstantTimeCompare([]byte(got), []byte(strings.ToLower(m.cfg.APITokenSHA256))) == 1 {
-				return &Session{ID: "bearer", ExpiresAt: time.Now().Add(time.Hour)}, true
+				return &Session{ID: "bearer", Username: "admin", Role: RoleAdmin, AIEnabled: true, ExpiresAt: time.Now().Add(time.Hour)}, true
 			}
 		}
 		m.mu.RLock()
@@ -291,8 +309,22 @@ func (m *Manager) Elevate(sid, secret string, ttl time.Duration) (time.Time, err
 	if !m.cfg.AllowAIFullAccess {
 		return time.Time{}, errors.New("server has not enabled --allow-ai-full-access")
 	}
-	if m.cfg.Enabled && !m.VerifySecret(secret) {
-		return time.Time{}, ErrUnauthorized
+	m.mu.RLock()
+	existing := m.sessions[sid]
+	m.mu.RUnlock()
+	if existing != nil && existing.Role == RoleUser {
+		return time.Time{}, ErrAdminRequired
+	}
+	if m.cfg.Enabled {
+		// When an admin password is configured alongside --token (AI invite code),
+		// Tier 4 host-unrestricted elevation requires the admin password strictly.
+		if m.cfg.PasswordHash != "" {
+			if !VerifyPassword(secret, m.cfg.PasswordHash) {
+				return time.Time{}, ErrUnauthorized
+			}
+		} else if !m.VerifySecret(secret) {
+			return time.Time{}, ErrUnauthorized
+		}
 	}
 	if ttl <= 0 || ttl > 4*time.Hour {
 		ttl = DefaultElevTTL
@@ -302,7 +334,7 @@ func (m *Manager) Elevate(sid, secret string, ttl time.Duration) (time.Time, err
 	if s, ok := m.sessions[sid]; ok {
 		s.ElevatedTo = until
 	} else {
-		m.sessions[sid] = &Session{ID: sid, CreatedAt: time.Now(), ExpiresAt: until.Add(time.Hour), ElevatedTo: until}
+		m.sessions[sid] = &Session{ID: sid, Role: RoleAdmin, AIEnabled: true, CreatedAt: time.Now(), ExpiresAt: until.Add(time.Hour), ElevatedTo: until}
 	}
 	m.mu.Unlock()
 	return until, nil
@@ -357,8 +389,10 @@ func (m *Manager) ConsumeWSTicket(ticket string) (*Session, bool) {
 	if ok && now.Before(t.ExpiresAt) {
 		if s, sok := m.sessions[t.SessionID]; sok && now.Before(s.ExpiresAt) {
 			sess = s
-		} else if t.SessionID == "bearer" || t.SessionID == "local" || !m.cfg.Enabled {
-			sess = &Session{ID: t.SessionID, ExpiresAt: now.Add(time.Hour)}
+		} else if t.SessionID == "bearer" {
+			sess = &Session{ID: t.SessionID, Username: "admin", Role: RoleAdmin, AIEnabled: true, ExpiresAt: now.Add(time.Hour)}
+		} else if t.SessionID == "local" || !m.cfg.Enabled {
+			sess = &Session{ID: t.SessionID, Role: RoleLocal, AIEnabled: true, ExpiresAt: now.Add(time.Hour)}
 		}
 	}
 	m.mu.Unlock()

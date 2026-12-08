@@ -30,7 +30,9 @@ export interface ServerProfile {
   id: string;
   name: string;
   url: string; // e.g. "http://154.8.155.71:27865" or "https://music.example.com"
-  authKind: 'none' | 'bearer';
+  authKind: 'none' | 'bearer' | 'account';
+  username?: string;
+  aiAccess?: boolean;
   useWasmAccel?: boolean;
   workspaceRoot?: string;
   lastPingMs?: number;
@@ -49,6 +51,11 @@ export interface PingResult {
   latencyMs: number;
   authEnabled: boolean;
   authenticated: boolean;
+  accountsEnabled?: boolean;
+  allowRegister?: boolean;
+  username?: string;
+  role?: string;
+  aiAccess?: boolean;
   version?: string;
   capabilities?: {
     ms4: boolean;
@@ -196,6 +203,11 @@ export async function pingServer(baseUrl: string, token = ''): Promise<PingResul
       ok?: boolean;
       authEnabled?: boolean;
       authenticated?: boolean;
+      accountsEnabled?: boolean;
+      allowRegister?: boolean;
+      username?: string;
+      role?: string;
+      aiAccess?: boolean;
       version?: string;
       capabilities?: PingResult['capabilities'];
     };
@@ -204,6 +216,11 @@ export async function pingServer(baseUrl: string, token = ''): Promise<PingResul
       latencyMs,
       authEnabled: Boolean(data.authEnabled),
       authenticated: Boolean(data.authenticated),
+      accountsEnabled: data.accountsEnabled,
+      allowRegister: data.allowRegister,
+      username: data.username,
+      role: data.role,
+      aiAccess: data.aiAccess,
       version: data.version,
       capabilities: data.capabilities,
     };
@@ -221,16 +238,97 @@ export async function pingServer(baseUrl: string, token = ''): Promise<PingResul
   }
 }
 
-export async function exchangePasswordForToken(baseUrl: string, secret: string): Promise<{ token: string; expiresAt: string }> {
+export async function exchangePasswordForToken(
+  baseUrl: string,
+  secret: string
+): Promise<{ token: string; expiresAt: string; username?: string; role?: string; aiAccess?: boolean }> {
   const norm = normalizeServerUrl(baseUrl);
   const res = await fetch(`${norm}/api/v1/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ secret, mode: 'token' }),
   });
-  const j = (await res.json().catch(() => ({}))) as { ok?: boolean; token?: string; expiresAt?: string; error?: string };
+  const j = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    token?: string;
+    expiresAt?: string;
+    username?: string;
+    role?: string;
+    aiAccess?: boolean;
+    error?: string;
+  };
   if (!res.ok || !j.token) {
     throw new Error(j.error || `登录失败 (HTTP ${res.status})`);
   }
-  return { token: j.token, expiresAt: j.expiresAt || '' };
+  return { token: j.token, expiresAt: j.expiresAt || '', username: j.username, role: j.role, aiAccess: j.aiAccess };
+}
+
+export async function loginAccountForToken(
+  baseUrl: string,
+  username: string,
+  password: string
+): Promise<{ token: string; expiresAt: string; username: string; role?: string; aiAccess: boolean }> {
+  const norm = normalizeServerUrl(baseUrl);
+  const res = await fetch(`${norm}/api/v1/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: username.trim(), password, mode: 'token' }),
+  });
+  const j = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    token?: string;
+    expiresAt?: string;
+    username?: string;
+    role?: string;
+    aiAccess?: boolean;
+    error?: string;
+  };
+  if (!res.ok || !j.token) {
+    throw new Error(j.error || `账号登录失败 (HTTP ${res.status})`);
+  }
+  return {
+    token: j.token,
+    expiresAt: j.expiresAt || '',
+    username: j.username || username.trim().toLowerCase(),
+    role: j.role,
+    aiAccess: Boolean(j.aiAccess),
+  };
+}
+
+export async function registerAccountForToken(
+  baseUrl: string,
+  username: string,
+  password: string,
+  inviteCode = ''
+): Promise<{ token: string; expiresAt: string; username: string; role?: string; aiAccess: boolean }> {
+  const norm = normalizeServerUrl(baseUrl);
+  const res = await fetch(`${norm}/api/v1/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      username: username.trim(),
+      password,
+      inviteCode: inviteCode.trim() || undefined,
+      mode: 'token',
+    }),
+  });
+  const j = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    token?: string;
+    expiresAt?: string;
+    username?: string;
+    role?: string;
+    aiAccess?: boolean;
+    error?: string;
+  };
+  if (!res.ok || !j.token) {
+    throw new Error(j.error || `注册失败 (HTTP ${res.status})`);
+  }
+  return {
+    token: j.token,
+    expiresAt: j.expiresAt || '',
+    username: j.username || username.trim().toLowerCase(),
+    role: j.role,
+    aiAccess: Boolean(j.aiAccess),
+  };
 }

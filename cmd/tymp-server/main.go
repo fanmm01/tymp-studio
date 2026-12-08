@@ -45,6 +45,7 @@ type fileConfig struct {
 	Sv2BridgeDir           string `json:"sv2Bridge"`
 	AgyPath                string `json:"agy"`
 	DisableAI              *bool  `json:"disableAi"`
+	DisableRegister        *bool  `json:"disableRegister"`
 	AllowAIFullAccess      *bool  `json:"allowAiFullAccess"`
 	Password               string `json:"password"`
 	PasswordHash           string `json:"passwordHash"`
@@ -71,6 +72,7 @@ type cliOptions struct {
 	sv2BridgeDir           string
 	agyPath                string
 	disableAI              bool
+	disableRegister        bool
 	allowAIFullAccess      bool
 	password               string
 	passwordHash           string
@@ -142,6 +144,7 @@ func applyFileConfig(opts *cliOptions, fc fileConfig, setFlags map[string]bool) 
 	setStr("public-url", &opts.publicURL, fc.PublicURL)
 	setStr("name", &opts.nodeName, fc.NodeName)
 	setBool("disable-ai", &opts.disableAI, fc.DisableAI)
+	setBool("disable-register", &opts.disableRegister, fc.DisableRegister)
 	setBool("allow-ai-full-access", &opts.allowAIFullAccess, fc.AllowAIFullAccess)
 	setBool("no-default-mobile-origins", &opts.noDefaultMobileOrigins, fc.NoDefaultMobileOrigins)
 	setBool("secure-cookie", &opts.secureCookie, fc.SecureCookie)
@@ -164,6 +167,7 @@ func parseOptions(args []string) (cliOptions, error) {
 	fs.StringVar(&o.sv2BridgeDir, "sv2-bridge", "", "Optional sv2-realtime-bridge v2.0 directory")
 	fs.StringVar(&o.agyPath, "agy", "", "Optional Antigravity agy CLI path")
 	fs.BoolVar(&o.disableAI, "disable-ai", false, "Explicitly disable AI proxy even if agy CLI is installed on this host")
+	fs.BoolVar(&o.disableRegister, "disable-register", false, "Disable public multi-user account registration (existing accounts can still log in)")
 	fs.BoolVar(&o.allowAIFullAccess, "allow-ai-full-access", false, "Allow Tier 4 host-unrestricted AI (requires auth + secondary password elevation)")
 	fs.StringVar(&o.password, "password", os.Getenv("TYMP_PASSWORD"), "Login password (prefer --password-hash or TYMP_PASSWORD_HASH)")
 	fs.StringVar(&o.passwordHash, "password-hash", os.Getenv("TYMP_PASSWORD_HASH"), "Pre-computed Argon2id password hash")
@@ -435,6 +439,7 @@ func main() {
 		Sv2BridgeDir:      opts.sv2BridgeDir,
 		AgyPath:           opts.agyPath,
 		DisableAI:         opts.disableAI,
+		DisableRegister:   opts.disableRegister,
 		AllowAIFullAccess: opts.allowAIFullAccess,
 		IsDesktop:         false,
 		AuthConfig: auth.Config{

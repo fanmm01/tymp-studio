@@ -31,6 +31,7 @@ type cliFlags struct {
 	allowedOrigins    string
 	secureCookie      bool
 	unsafeNoAuth      bool
+	disableRegister   bool
 	allowAIFullAccess bool
 	hashPass          string
 	// MCP mode flags
@@ -58,6 +59,7 @@ func parseFlags() cliFlags {
 	flag.StringVar(&f.allowedOrigins, "allowed-origins", "", "Comma-separated allowed WebSocket origins")
 	flag.BoolVar(&f.secureCookie, "secure-cookie", false, "Set Secure flag on session cookie (enable behind HTTPS)")
 	flag.BoolVar(&f.unsafeNoAuth, "unsafe-no-auth", false, "Explicitly allow unauthenticated non-loopback binding")
+	flag.BoolVar(&f.disableRegister, "disable-register", false, "Disable public multi-user account registration (existing accounts can still log in)")
 	flag.BoolVar(&f.allowAIFullAccess, "allow-ai-full-access", false, "Allow host-unrestricted AI permission tier (requires secondary password elevation)")
 	flag.StringVar(&f.hashPass, "hash-password", "", "Print Argon2id hash for given password and exit")
 	flag.BoolVar(&f.mcpMode, "mcp", false, "Run built-in stdio MCP server (used internally by agy)")
@@ -164,6 +166,7 @@ func runHTTPServer(f cliFlags) int {
 		Sv2BridgeDir:      f.sv2BridgeDir,
 		AgyPath:           f.agyPath,
 		AllowAIFullAccess: f.allowAIFullAccess,
+		DisableRegister:   f.disableRegister,
 		IsDesktop:         false,
 		AuthConfig: auth.Config{
 			Enabled:           authEnabled,

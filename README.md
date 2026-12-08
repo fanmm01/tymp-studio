@@ -77,8 +77,14 @@ Tymp Studio 将类 TXT 文本记谱规范（详见 [`docs_rule.md`](docs_rule.md
 - **全量审计日志**：所有操作与工具调用记录于工作区 `.tymp-audit.jsonl`。
 - **独立 `SV2直推` 开关**：默认关闭，防止未经允许自动推送至 SV2。
 
-### 8. 移动端支持（Android APK / iOS 模板 / PWA）与三模式引擎
+### 8. 移动端支持（Android APK / iOS 模板 / PWA）与三模式引擎 / 多账号联机
 - **共享前端 + 纯 C99 WASM 离线核（`tymp-core.wasm`，`262 KB`）**：在手机 Web Worker 中完整离线运行 AST 解析、`MusicXML 4.0` 导入导出（含 `fflate` 解压 `.mxl`）、`tympTools` 与**字节一致的纯 C99 SV2 `v196` `.svp` 导出**，搭配纯 TS 简谱 SVG 与 SMF MIDI 写入器。
+- **多账号登录/注册 + 邀请码解锁 AI**：
+  - 服务端开启鉴权后默认开放账号注册（`POST /api/v1/auth/register`，可用 `--disable-register` 关闭；Argon2id 哈希持久化至 `<workspace>/.tymp-users.json`，权限 `0600`，`SafePath` 禁止 API 读取）。
+  - 每名注册用户拥有**独立隔离工作区** `<workspace>/users/<username>/`、独立 `ai.Orchestrator` 与独立 WebSocket 事件通道，互不可见、互不覆盖；客户端同步 `scopeKey` 也纳入用户名隔离。
+  - 普通账号注册后即可正常联机读写与双向同步（**AI 编曲默认锁定**，服务端全部 `/api/v1/ai/*` 写/查询接口强制返回 `403 ai_invite_required`）。
+  - 注册时或登录后在 AI 面板 / 节点管理中输入**邀请码（即服务端 `--token`）**即可通过 `POST /api/v1/auth/redeem-invite` **一次验证、永久解锁**该账号的 AI 辅助编曲（服务端日后更换 `--token` 不影响已解锁账号；普通账号不可提权至 Tier 4 `host-unrestricted`）。
+  - 兼容既有管理员 `--password-hash` / 静态 `Bearer <token>` 登录（访问根工作区且默认拥有 AI 权限）。
 - **三模式自由切换**：
   - **🟢 在线同步（`Hybrid`，原生 APK 首次启动默认）**：预置并默认选中 **`http://154.8.155.71:27865`**（连不上自动快速回退本地离线 WASM，登录页亦支持一键切离线单机）；本地 WASM 0 ms 即时解析 + `Documents/TympStudio` / OPFS / IndexedDB 持久化 + **按节点与工作区严格隔离的缓存/索引/补传队列** + `If-None-Match: *` 原子仅创建保护 + 单调 `revisionId` 补传确认 + 侧车元数据（歌词草稿/混音）与条件删除（`If-Match`）离线队列 + 三路冲突解决（修改冲突 / 同名新建冲突 / 删改冲突）+ 远端代理 AI / MS4 / SV2。
   - **🌐 远端直连（`Remote Direct`）**：直接读写远程服务器大曲库，支持勾选**本地 WASM 加速解析**（弱网省流量），且兼容 `--core none` 轻量无核服务端（自动回退本地 WASM 乐器目录与原始谱面解析）。
@@ -338,8 +344,9 @@ Linux / macOS 用户可直接使用根目录 [`Makefile`](Makefile)：`make all`
 | `--core <dir>` | `TYMP_CORE_DIR` | 可选 C99 核心目录（填 `none` 进入纯零核心同步模式） |
 | `--web-dir <dir>` | `TYMP_WEB_DIR` | 可选外部静态 PWA/Web 目录热挂载（默认空 = 纯 API 无头模式） |
 | `--disable-ai` | — | 显式关闭 AI 代理（即使宿主机已安装 `agy`） |
-| `--password <str>` / `--password-hash <h>` | `TYMP_PASSWORD` / `TYMP_PASSWORD_HASH` | 登录密码或 Argon2id 哈希 |
-| `--token <str>` | `TYMP_API_TOKEN` | 静态 Bearer API 令牌 |
+| `--disable-register` | — | 关闭公开账号注册（已注册账号仍可登录；默认开放注册） |
+| `--password <str>` / `--password-hash <h>` | `TYMP_PASSWORD` / `TYMP_PASSWORD_HASH` | 管理员登录密码或 Argon2id 哈希 |
+| `--token <str>` | `TYMP_API_TOKEN` | 静态 Bearer 令牌，同时作为**多账号 AI 辅助编曲邀请码** |
 | `--gen-token` / `--hash-password <pw>` | — | 生成 256-bit 随机令牌 / Argon2id 哈希并退出 |
 | `--allowed-origins <list>` | `TYMP_ALLOWED_ORIGINS` | 额外 CORS/WS Origin（默认已合并 `https://localhost,capacitor://localhost`） |
 | `--no-default-mobile-origins` | — | 取消默认放行的移动端 Capacitor Origin |

@@ -29,6 +29,7 @@ type Options struct {
 	Sv2BridgeDir      string
 	AgyPath           string
 	DisableAI         bool
+	DisableRegister   bool
 	AllowAIFullAccess bool
 	IsDesktop         bool
 	AuthConfig        auth.Config
@@ -36,6 +37,7 @@ type Options struct {
 
 type Event struct {
 	Topic string `json:"topic"` // ai | file_changed | job
+	Owner string `json:"-"`     // empty = root/admin/local only; non-empty = specific registered username
 	Data  any    `json:"data"`
 }
 
@@ -68,6 +70,11 @@ type Service struct {
 	subMu sync.RWMutex
 	subs  map[int]func(Event)
 	subID int
+
+	owner    string // empty for root/admin/local service; username for scoped per-user view
+	parent   *Service
+	userMu   sync.Mutex
+	userSvcs map[string]*Service
 }
 
 func (s *Service) currentStore() *workspace.Store {
@@ -120,11 +127,22 @@ func NewService(opts Options) (*Service, error) {
 		opts.AllowAIFullAccess = false
 		opts.AuthConfig.AllowAIFullAccess = false
 	}
-	authMgr, err := auth.NewManager(opts.AuthConfig)
-	if err != nil {
+	if err := auth.ValidateStartup(opts.AuthConfig); err != nil {
 		return nil, err
 	}
 	store, err := workspace.NewStore(opts.WorkspaceDir)
+	if err != nil {
+		return nil, err
+	}
+	if !opts.IsDesktop && opts.AuthConfig.Enabled {
+		if strings.TrimSpace(opts.AuthConfig.UsersFilePath) == "" {
+			opts.AuthConfig.UsersFilePath = filepath.Join(store.Root(), ".tymp-users.json")
+		}
+		if !opts.DisableRegister {
+			opts.AuthConfig.AllowRegister = true
+		}
+	}
+	authMgr, err := auth.NewManager(opts.AuthConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -144,6 +162,7 @@ func NewService(opts Options) (*Service, error) {
 		Converter: conv,
 		Audio:     aud,
 		subs:      make(map[int]func(Event)),
+		userSvcs:  make(map[string]*Service),
 	}
 	s.AI = ai.NewOrchestrator(ai.Config{
 		AgyPath:           opts.AgyPath,
@@ -178,6 +197,13 @@ func (s *Service) Subscribe(fn func(Event)) func() {
 }
 
 func (s *Service) Broadcast(ev Event) {
+	if s.parent != nil {
+		if ev.Owner == "" {
+			ev.Owner = s.owner
+		}
+		s.parent.Broadcast(ev)
+		return
+	}
 	s.subMu.RLock()
 	fns := make([]func(Event), 0, len(s.subs))
 	for _, fn := range s.subs {
@@ -187,6 +213,98 @@ func (s *Service) Broadcast(ev Event) {
 	for _, fn := range fns {
 		fn(ev)
 	}
+}
+
+// ForSession returns an isolated per-user Service rooted at <workspace>/users/<username>/
+// for registered RoleUser accounts, or the root Service for admin/local desktop sessions.
+func (s *Service) ForSession(sess *auth.Session) (*Service, error) {
+	if sess == nil || sess.Role != auth.RoleUser || sess.Username == "" {
+		return s, nil
+	}
+	uname := auth.NormalizeUsername(sess.Username)
+	if !auth.IsValidUsername(uname) {
+		return nil, auth.ErrInvalidUsername
+	}
+	rootSvc := s
+	if s.parent != nil {
+		rootSvc = s.parent
+	}
+	rootSvc.userMu.Lock()
+	defer rootSvc.userMu.Unlock()
+	if existing, ok := rootSvc.userSvcs[uname]; ok {
+		if base := rootSvc.AI.StagingBaseURL(); base != "" && existing.AI.StagingBaseURL() != base {
+			existing.AI.SetStagingBaseURL(base)
+		}
+		return existing, nil
+	}
+	userDir := filepath.Join(rootSvc.currentStore().Root(), "users", uname)
+	userStore, err := workspace.NewStore(userDir)
+	if err != nil {
+		return nil, err
+	}
+	uOpts := rootSvc.Opts
+	uOpts.WorkspaceDir = userStore.Root()
+	uOpts.AllowAIFullAccess = false // non-admin registered users can never unlock host-unrestricted mode
+	uSvc := &Service{
+		Opts:      uOpts,
+		Auth:      rootSvc.Auth,
+		Store:     userStore,
+		Engine:    rootSvc.Engine,
+		SvpExp:    rootSvc.SvpExp,
+		Sv2Bridge: rootSvc.Sv2Bridge,
+		Converter: rootSvc.Converter,
+		Audio:     rootSvc.Audio,
+		owner:     uname,
+		parent:    rootSvc,
+	}
+	uSvc.AI = ai.NewOrchestrator(ai.Config{
+		AgyPath:           rootSvc.Opts.AgyPath,
+		DisableAI:         rootSvc.Opts.DisableAI,
+		AllowAIFullAccess: false,
+		StagingBaseURL:    rootSvc.AI.StagingBaseURL(),
+		InternalToken:     rootSvc.AI.InternalToken(),
+	}, userStore, rootSvc.Engine, func(ev ai.StreamEvent) {
+		rootSvc.Broadcast(Event{Topic: "ai", Owner: uname, Data: ev})
+		if ev.Type == "turn_applied" && ev.Turn != nil {
+			rootSvc.Broadcast(Event{Topic: "file_changed", Owner: uname, Data: map[string]string{"path": ev.Turn.FilePath, "source": "ai"}})
+		}
+	})
+	rootSvc.userSvcs[uname] = uSvc
+	return uSvc, nil
+}
+
+// FindTurnDraft looks up a turn's live unsaved draft across root and per-user AI orchestrators.
+func (s *Service) FindTurnDraft(turnID string) (*ai.TurnDraft, bool) {
+	if d, ok := s.AI.GetTurnDraft(turnID); ok {
+		return d, true
+	}
+	s.userMu.Lock()
+	defer s.userMu.Unlock()
+	for _, u := range s.userSvcs {
+		if d, ok := u.AI.GetTurnDraft(turnID); ok {
+			return d, true
+		}
+	}
+	return nil, false
+}
+
+// RegisterProposal routes an internal --mcp staged proposal to whichever orchestrator owns prop.TurnID.
+func (s *Service) RegisterProposal(prop *ai.PatchProposal) (*ai.PatchProposal, error) {
+	if prop.TurnID != "" && !s.AI.HasTurn(prop.TurnID) {
+		s.userMu.Lock()
+		var target *ai.Orchestrator
+		for _, u := range s.userSvcs {
+			if u.AI.HasTurn(prop.TurnID) {
+				target = u.AI
+				break
+			}
+		}
+		s.userMu.Unlock()
+		if target != nil {
+			return target.RegisterProposal(prop)
+		}
+	}
+	return s.AI.RegisterProposal(prop)
 }
 
 func (s *Service) GetSystemInfo() SystemInfo {

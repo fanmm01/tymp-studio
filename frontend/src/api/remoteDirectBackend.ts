@@ -11,6 +11,7 @@ import type { ApiError, EventHandlers, StudioBackend, SyncManifestEntry } from '
 import type {
   AiStreamEvent,
   AstResponse,
+  AuthSessionResult,
   AuthStatus,
   FileReadResult,
   InstrumentCatalog,
@@ -36,6 +37,14 @@ export interface RemoteTargetConfig {
   bearerToken: string;
   useWasmAccel: boolean;
   workspaceRoot?: string;
+  username?: string;
+}
+
+export interface IssuedTokenMeta {
+  username?: string;
+  role?: string;
+  aiAccess?: boolean;
+  authKind?: 'bearer' | 'account';
 }
 
 export function isWailsDesktopEnv(): boolean {
@@ -70,11 +79,11 @@ export function resolveDesktopConfig(): Promise<DesktopConfig> {
 export class RemoteDirectBackend implements StudioBackend {
   public readonly kind = 'remote' as const;
   private getTarget: () => Promise<RemoteTargetConfig>;
-  private onTokenIssued?: (token: string) => Promise<void> | void;
+  private onTokenIssued?: (token: string, meta?: IssuedTokenMeta) => Promise<void> | void;
 
   constructor(
     getTarget: () => Promise<RemoteTargetConfig>,
-    onTokenIssued?: (token: string) => Promise<void> | void
+    onTokenIssued?: (token: string, meta?: IssuedTokenMeta) => Promise<void> | void
   ) {
     this.getTarget = getTarget;
     this.onTokenIssued = onTokenIssued;
@@ -171,17 +180,74 @@ export class RemoteDirectBackend implements StudioBackend {
     return this.reqJSON<AuthStatus>('/api/v1/auth/status');
   }
 
-  public async login(secret: string) {
+  public async login(secret: string): Promise<AuthSessionResult> {
     const tgt = await this.getTarget();
     const useTokenMode = Boolean(tgt.baseUrl) || isCapacitorNative();
-    const res = await this.reqJSON<{ ok: boolean; expiresAt: string; token?: string }>('/api/v1/auth/login', {
+    const res = await this.reqJSON<AuthSessionResult>('/api/v1/auth/login', {
       method: 'POST',
       body: JSON.stringify(useTokenMode ? { secret, mode: 'token' } : { secret }),
     });
     if (res.token && this.onTokenIssued) {
-      await this.onTokenIssued(res.token);
+      await this.onTokenIssued(res.token, {
+        username: res.username,
+        role: res.role,
+        aiAccess: res.aiAccess ?? true,
+        authKind: 'bearer',
+      });
     }
     return res;
+  }
+
+  public async loginAccount(username: string, password: string): Promise<AuthSessionResult> {
+    const tgt = await this.getTarget();
+    const useTokenMode = Boolean(tgt.baseUrl) || isCapacitorNative();
+    const payload = useTokenMode
+      ? { username: username.trim(), password, mode: 'token' }
+      : { username: username.trim(), password };
+    const res = await this.reqJSON<AuthSessionResult>('/api/v1/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    if (res.token && this.onTokenIssued) {
+      await this.onTokenIssued(res.token, {
+        username: res.username || username.trim().toLowerCase(),
+        role: res.role || 'user',
+        aiAccess: Boolean(res.aiAccess),
+        authKind: 'account',
+      });
+    }
+    return res;
+  }
+
+  public async registerAccount(username: string, password: string, inviteCode = ''): Promise<AuthSessionResult> {
+    const tgt = await this.getTarget();
+    const useTokenMode = Boolean(tgt.baseUrl) || isCapacitorNative();
+    const payload = {
+      username: username.trim(),
+      password,
+      ...(inviteCode.trim() ? { inviteCode: inviteCode.trim() } : {}),
+      ...(useTokenMode ? { mode: 'token' } : {}),
+    };
+    const res = await this.reqJSON<AuthSessionResult>('/api/v1/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    if (res.token && this.onTokenIssued) {
+      await this.onTokenIssued(res.token, {
+        username: res.username || username.trim().toLowerCase(),
+        role: res.role || 'user',
+        aiAccess: Boolean(res.aiAccess),
+        authKind: 'account',
+      });
+    }
+    return res;
+  }
+
+  public redeemInviteCode(inviteCode: string) {
+    return this.reqJSON<{ ok: boolean; aiAccess: boolean; username?: string }>('/api/v1/auth/redeem-invite', {
+      method: 'POST',
+      body: JSON.stringify({ inviteCode: inviteCode.trim() }),
+    });
   }
 
   public logout() {

@@ -8,6 +8,7 @@
   "allowedOrigins": "",
   "noDefaultMobileOrigins": false,
   "disableAi": false,
+  "disableRegister": false,
   "allowAiFullAccess": false,
   "secureCookie": false,
   "coreDir": "",

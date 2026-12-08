@@ -50,8 +50,10 @@ func (s *HTTPServer) SetDesktopToken(tok string) {
 }
 
 type wsConn struct {
-	c  *websocket.Conn
-	mu sync.Mutex
+	c      *websocket.Conn
+	sessID string
+	owner  string // empty for admin/local, normalized username for RoleUser
+	mu     sync.Mutex
 }
 
 func (w *wsConn) sendJSON(v any) error {
@@ -158,6 +160,13 @@ func (s *HTTPServer) broadcastWS(ev app.Event) {
 	}
 	s.wsMu.Unlock()
 	for _, c := range list {
+		// Strict per-account event isolation: users only receive their own workspace/AI events.
+		if c.owner != ev.Owner {
+			continue
+		}
+		if ev.Topic == "ai" && !s.svc.Auth.SessionHasAI(c.sessID) {
+			continue
+		}
 		if err := c.sendJSON(ev); err != nil {
 			s.wsMu.Lock()
 			delete(s.wsClients, c)
@@ -188,10 +197,39 @@ func (s *HTTPServer) requireAuth(fn func(http.ResponseWriter, *http.Request, *au
 	}
 }
 
+func (s *HTTPServer) requireAIAuth(fn func(http.ResponseWriter, *http.Request, *auth.Session)) http.HandlerFunc {
+	return s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		if !s.svc.Auth.SessionHasAI(sess.ID) && !sess.AIEnabled {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"error": auth.ErrAIInviteRequired.Error(),
+				"code":  "ai_invite_required",
+			})
+			return
+		}
+		fn(w, r, sess)
+	})
+}
+
+func (s *HTTPServer) scopedService(w http.ResponseWriter, sess *auth.Session) (*app.Service, bool) {
+	usvc, err := s.svc.ForSession(sess)
+	if err != nil {
+		writeErr(w, http.StatusForbidden, err)
+		return nil, false
+	}
+	return usvc, true
+}
+
+func sessionOwner(sess *auth.Session) string {
+	if sess != nil && sess.Role == auth.RoleUser {
+		return sess.Username
+	}
+	return ""
+}
+
 func (s *HTTPServer) routes() {
 	// Lightweight health check + latency & capability probe for mobile multi-server pairing
 	s.mux.HandleFunc("/api/v1/ping", func(w http.ResponseWriter, r *http.Request) {
-		_, authed := s.svc.Auth.AuthenticateRequest(r)
+		sess, authed := s.svc.Auth.AuthenticateRequest(r)
 		resp := map[string]any{
 			"ok":                  true,
 			"apiVersion":          APIVersion,
@@ -200,11 +238,18 @@ func (s *HTTPServer) routes() {
 			"serverTime":          time.Now().UTC().Format(time.RFC3339Nano),
 			"authEnabled":         s.svc.Auth.Enabled(),
 			"authenticated":       authed,
+			"accountsEnabled":     s.svc.Auth.AccountsEnabled(),
+			"allowRegister":       s.svc.Auth.AllowRegister(),
 		}
 		if authed || !s.svc.Auth.Enabled() {
 			info := s.svc.GetSystemInfo()
 			resp["version"] = info.Version
 			resp["mode"] = info.Mode
+			if sess != nil {
+				resp["username"] = sess.Username
+				resp["role"] = sess.Role
+				resp["aiAccess"] = sess.AIEnabled || s.svc.Auth.SessionHasAI(sess.ID)
+			}
 			resp["capabilities"] = map[string]bool{
 				"core": s.svc.Engine.HasCore(),
 				"ms4":  info.Capabilities.HasMuseScore4,
@@ -222,7 +267,17 @@ func (s *HTTPServer) routes() {
 		sess, ok := s.svc.Auth.AuthenticateRequest(r)
 		elev := false
 		elevUntil := ""
+		username := ""
+		role := ""
+		aiAccess := !s.svc.Auth.Enabled()
+		allowFull := s.svc.Opts.AllowAIFullAccess
 		if ok && sess != nil {
+			username = sess.Username
+			role = sess.Role
+			aiAccess = sess.AIEnabled || s.svc.Auth.SessionHasAI(sess.ID)
+			if sess.Role == auth.RoleUser {
+				allowFull = false
+			}
 			var t time.Time
 			elev, t = s.svc.Auth.IsElevated(sess.ID)
 			if elev {
@@ -230,12 +285,79 @@ func (s *HTTPServer) routes() {
 			}
 		}
 		writeJSON(w, 200, map[string]any{
-			"authEnabled":       s.svc.Auth.Enabled(),
-			"authenticated":     ok,
-			"allowAiFullAccess": s.svc.Opts.AllowAIFullAccess,
-			"elevated":          elev,
-			"elevatedUntil":     elevUntil,
+			"authEnabled":        s.svc.Auth.Enabled(),
+			"authenticated":      ok,
+			"accountsEnabled":    s.svc.Auth.AccountsEnabled(),
+			"allowRegister":      s.svc.Auth.AllowRegister(),
+			"username":           username,
+			"role":               role,
+			"aiAccess":           aiAccess,
+			"aiInviteConfigured": s.svc.Auth.InviteConfigured(),
+			"allowAiFullAccess":  allowFull,
+			"elevated":           elev,
+			"elevatedUntil":      elevUntil,
 		})
+	})
+
+	s.mux.HandleFunc("/api/v1/auth/register", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		var body struct {
+			Username   string `json:"username"`
+			Password   string `json:"password"`
+			InviteCode string `json:"inviteCode"`
+			Mode       string `json:"mode"` // optional: "token" returns session Bearer token for mobile clients
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		tokenMode := strings.EqualFold(strings.TrimSpace(body.Mode), "token")
+		sess, err := s.svc.Auth.Register(auth.ClientIP(r), body.Username, body.Password, body.InviteCode, tokenMode)
+		if err != nil {
+			code := http.StatusBadRequest
+			errCode := "register_failed"
+			switch {
+			case errors.Is(err, auth.ErrRateLimited):
+				code = http.StatusTooManyRequests
+				errCode = "rate_limited"
+			case errors.Is(err, auth.ErrAccountsDisabled), errors.Is(err, auth.ErrRegisterDisabled):
+				code = http.StatusForbidden
+				errCode = "register_disabled"
+			case errors.Is(err, auth.ErrUserExists):
+				code = http.StatusConflict
+				errCode = "user_exists"
+			case errors.Is(err, auth.ErrInvalidInviteCode):
+				code = http.StatusForbidden
+				errCode = "invalid_invite_code"
+			case errors.Is(err, auth.ErrInviteNotConfigured):
+				code = http.StatusBadRequest
+				errCode = "invite_not_configured"
+			case errors.Is(err, auth.ErrInvalidUsername), errors.Is(err, auth.ErrReservedUsername):
+				errCode = "invalid_username"
+			case errors.Is(err, auth.ErrInvalidPassword):
+				errCode = "invalid_password"
+			}
+			writeJSON(w, code, map[string]string{"error": err.Error(), "code": errCode})
+			return
+		}
+		// Ensure isolated per-user workspace directory exists immediately on registration.
+		_, _ = s.svc.ForSession(sess)
+		resp := map[string]any{
+			"ok":        true,
+			"expiresAt": sess.ExpiresAt.Format(time.RFC3339),
+			"username":  sess.Username,
+			"role":      sess.Role,
+			"aiAccess":  sess.AIEnabled,
+		}
+		if tokenMode {
+			resp["token"] = sess.ID
+		} else {
+			s.svc.Auth.SetSessionCookie(w, sess)
+		}
+		writeJSON(w, 200, resp)
 	})
 
 	s.mux.HandleFunc("/api/v1/auth/login", func(w http.ResponseWriter, r *http.Request) {
@@ -244,30 +366,84 @@ func (s *HTTPServer) routes() {
 			return
 		}
 		var body struct {
-			Secret string `json:"secret"`
-			Mode   string `json:"mode"` // optional: "token" returns session Bearer token for cross-origin mobile clients
+			Username string `json:"username"`
+			Password string `json:"password"`
+			Secret   string `json:"secret"`
+			Mode     string `json:"mode"` // optional: "token" returns session Bearer token for cross-origin mobile clients
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil {
 			writeErr(w, 400, err)
 			return
 		}
-		sess, err := s.svc.Auth.Login(auth.ClientIP(r), body.Secret)
+		tokenMode := strings.EqualFold(strings.TrimSpace(body.Mode), "token")
+		var (
+			sess *auth.Session
+			err  error
+		)
+		if strings.TrimSpace(body.Username) != "" {
+			sess, err = s.svc.Auth.LoginAccount(auth.ClientIP(r), body.Username, body.Password, tokenMode)
+		} else {
+			sess, err = s.svc.Auth.Login(auth.ClientIP(r), body.Secret)
+		}
 		if err != nil {
 			code := http.StatusUnauthorized
 			if errors.Is(err, auth.ErrRateLimited) {
 				code = http.StatusTooManyRequests
+			} else if errors.Is(err, auth.ErrAccountsDisabled) {
+				code = http.StatusForbidden
 			}
 			writeErr(w, code, err)
 			return
 		}
-		resp := map[string]any{"ok": true, "expiresAt": sess.ExpiresAt.Format(time.RFC3339)}
-		if strings.EqualFold(strings.TrimSpace(body.Mode), "token") {
+		resp := map[string]any{
+			"ok":        true,
+			"expiresAt": sess.ExpiresAt.Format(time.RFC3339),
+			"username":  sess.Username,
+			"role":      sess.Role,
+			"aiAccess":  sess.AIEnabled,
+		}
+		if tokenMode {
 			resp["token"] = sess.ID
 		} else {
 			s.svc.Auth.SetSessionCookie(w, sess)
 		}
 		writeJSON(w, 200, resp)
 	})
+
+	s.mux.HandleFunc("/api/v1/auth/redeem-invite", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		var body struct {
+			InviteCode string `json:"inviteCode"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&body); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		if err := s.svc.Auth.RedeemInvite(auth.ClientIP(r), sess, body.InviteCode); err != nil {
+			code := http.StatusForbidden
+			errCode := "invalid_invite_code"
+			if errors.Is(err, auth.ErrRateLimited) {
+				code = http.StatusTooManyRequests
+				errCode = "rate_limited"
+			} else if errors.Is(err, auth.ErrInviteNotConfigured) {
+				code = http.StatusBadRequest
+				errCode = "invite_not_configured"
+			} else if errors.Is(err, auth.ErrUnauthorized) {
+				code = http.StatusUnauthorized
+				errCode = "unauthorized"
+			}
+			writeJSON(w, code, map[string]string{"error": err.Error(), "code": errCode})
+			return
+		}
+		writeJSON(w, 200, map[string]any{
+			"ok":       true,
+			"aiAccess": true,
+			"username": sess.Username,
+		})
+	}))
 
 	s.mux.HandleFunc("/api/v1/auth/ws-ticket", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
 		if r.Method != http.MethodPost {
@@ -312,7 +488,7 @@ func (s *HTTPServer) routes() {
 			writeErr(w, 400, err)
 			return
 		}
-		out, err := s.svc.AI.RegisterProposal(&prop)
+		out, err := s.svc.RegisterProposal(&prop)
 		if err != nil {
 			writeErr(w, 422, err)
 			return
@@ -335,7 +511,7 @@ func (s *HTTPServer) routes() {
 			writeErr(w, 400, fmt.Errorf("turnId is required"))
 			return
 		}
-		draft, ok := s.svc.AI.GetTurnDraft(turnID)
+		draft, ok := s.svc.FindTurnDraft(turnID)
 		if !ok {
 			writeErr(w, 404, ai.ErrTurnNotFound)
 			return
@@ -344,8 +520,12 @@ func (s *HTTPServer) routes() {
 	})
 
 	// System info & instruments
-	s.mux.HandleFunc("/api/v1/system", s.requireAuth(func(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
-		writeJSON(w, 200, s.svc.GetSystemInfo())
+	s.mux.HandleFunc("/api/v1/system", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		usvc, ok := s.scopedService(w, sess)
+		if !ok {
+			return
+		}
+		writeJSON(w, 200, usvc.GetSystemInfo())
 	}))
 
 	s.mux.HandleFunc("/api/v1/instruments", s.requireAuth(func(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
@@ -360,11 +540,14 @@ func (s *HTTPServer) routes() {
 
 	// WebSocket event stream (supports Cookie/Bearer OR 30-second one-time ?ticket= from /api/v1/auth/ws-ticket)
 	s.mux.HandleFunc("/api/v1/ws", func(w http.ResponseWriter, r *http.Request) {
-		authed := false
+		var (
+			sess   *auth.Session
+			authed bool
+		)
 		if ticket := strings.TrimSpace(r.URL.Query().Get("ticket")); ticket != "" {
-			_, authed = s.svc.Auth.ConsumeWSTicket(ticket)
+			sess, authed = s.svc.Auth.ConsumeWSTicket(ticket)
 		} else {
-			_, authed = s.svc.Auth.AuthenticateRequest(r)
+			sess, authed = s.svc.Auth.AuthenticateRequest(r)
 		}
 		if !authed {
 			writeErr(w, http.StatusUnauthorized, auth.ErrUnauthorized)
@@ -374,7 +557,11 @@ func (s *HTTPServer) routes() {
 		if err != nil {
 			return
 		}
-		wc := &wsConn{c: conn}
+		sessID := ""
+		if sess != nil {
+			sessID = sess.ID
+		}
+		wc := &wsConn{c: conn, sessID: sessID, owner: sessionOwner(sess)}
 		s.wsMu.Lock()
 		s.wsClients[wc] = struct{}{}
 		s.wsMu.Unlock()
@@ -392,12 +579,16 @@ func (s *HTTPServer) routes() {
 	})
 
 	// Incremental SHA-256 sync manifest for mobile HybridSyncBackend
-	s.mux.HandleFunc("/api/v1/sync/manifest", s.requireAuth(func(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
+	s.mux.HandleFunc("/api/v1/sync/manifest", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
 		if r.Method != http.MethodGet {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		root := s.svc.Store.Root()
+		usvc, ok := s.scopedService(w, sess)
+		if !ok {
+			return
+		}
+		root := usvc.Store.Root()
 		type manifestEntry struct {
 			Path   string `json:"path"`
 			SHA256 string `json:"sha256"`
@@ -454,9 +645,13 @@ func (s *HTTPServer) routes() {
 	}))
 
 	// Workspace files
-	s.mux.HandleFunc("/api/v1/files", s.requireAuth(func(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
+	s.mux.HandleFunc("/api/v1/files", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		usvc, ok := s.scopedService(w, sess)
+		if !ok {
+			return
+		}
 		dir := r.URL.Query().Get("dir")
-		list, err := s.svc.ListFiles(dir)
+		list, err := usvc.ListFiles(dir)
 		if err != nil {
 			code := 500
 			if errors.Is(err, workspace.ErrPathEscape) {
@@ -468,7 +663,11 @@ func (s *HTTPServer) routes() {
 		writeJSON(w, 200, map[string]any{"files": list})
 	}))
 
-	s.mux.HandleFunc("/api/v1/file", s.requireAuth(func(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
+	s.mux.HandleFunc("/api/v1/file", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		usvc, ok := s.scopedService(w, sess)
+		if !ok {
+			return
+		}
 		switch r.Method {
 		case http.MethodGet:
 			p := r.URL.Query().Get("path")
@@ -480,9 +679,9 @@ func (s *HTTPServer) routes() {
 				err error
 			)
 			if rawMode {
-				res, err = s.svc.OpenScoreRaw(p)
+				res, err = usvc.OpenScoreRaw(p)
 			} else {
-				res, err = s.svc.OpenScore(r.Context(), p)
+				res, err = usvc.OpenScore(r.Context(), p)
 			}
 			if err != nil {
 				code := 500
@@ -521,12 +720,12 @@ func (s *HTTPServer) routes() {
 			}
 			createOnly := body.CreateOnly || strings.TrimSpace(r.Header.Get("If-None-Match")) == "*"
 			if createOnly && !body.Force {
-				sha, err := s.svc.CreateScoreRawExclusive(body.Path, body.Content, body.WorkspaceRoot)
+				sha, err := usvc.CreateScoreRawExclusive(body.Path, body.Content, body.WorkspaceRoot)
 				if err != nil {
 					if errors.Is(err, workspace.ErrAlreadyExists) {
-						_, curSHA, _ := s.svc.Store.ReadFile(body.Path)
+						_, curSHA, _ := usvc.Store.ReadFile(body.Path)
 						mtime := ""
-						if resolved, rerr := s.svc.Store.SafePath(body.Path); rerr == nil {
+						if resolved, rerr := usvc.Store.SafePath(body.Path); rerr == nil {
 							if st, serr := os.Stat(resolved); serr == nil {
 								mtime = st.ModTime().UTC().Format(time.RFC3339)
 							}
@@ -566,12 +765,12 @@ func (s *HTTPServer) routes() {
 			if body.Force {
 				expSHA = ""
 			}
-			sha, err := s.svc.SaveScoreChecked(body.Path, body.Content, expSHA, body.WorkspaceRoot, body.Reason)
+			sha, err := usvc.SaveScoreChecked(body.Path, body.Content, expSHA, body.WorkspaceRoot, body.Reason)
 			if err != nil {
 				var ce *workspace.ConflictError
 				if errors.As(err, &ce) {
 					mtime := ""
-					if resolved, rerr := s.svc.Store.SafePath(body.Path); rerr == nil {
+					if resolved, rerr := usvc.Store.SafePath(body.Path); rerr == nil {
 						if st, serr := os.Stat(resolved); serr == nil {
 							mtime = st.ModTime().UTC().Format(time.RFC3339)
 						}
@@ -610,11 +809,11 @@ func (s *HTTPServer) routes() {
 					expSHA = strings.Trim(im, `"`)
 				}
 			}
-			if err := s.svc.DeleteScoreChecked(p, expSHA, wsRoot); err != nil {
+			if err := usvc.DeleteScoreChecked(p, expSHA, wsRoot); err != nil {
 				var ce *workspace.ConflictError
 				if errors.As(err, &ce) {
 					mtime := ""
-					if resolved, rerr := s.svc.Store.SafePath(p); rerr == nil {
+					if resolved, rerr := usvc.Store.SafePath(p); rerr == nil {
 						if st, serr := os.Stat(resolved); serr == nil {
 							mtime = st.ModTime().UTC().Format(time.RFC3339)
 						}
@@ -649,7 +848,11 @@ func (s *HTTPServer) routes() {
 		}
 	}))
 
-	s.mux.HandleFunc("/api/v1/file/new", s.requireAuth(func(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
+	s.mux.HandleFunc("/api/v1/file/new", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		usvc, ok := s.scopedService(w, sess)
+		if !ok {
+			return
+		}
 		var body struct {
 			Path string              `json:"path"`
 			Spec engine.NewScoreSpec `json:"spec"`
@@ -658,7 +861,7 @@ func (s *HTTPServer) routes() {
 			writeErr(w, 400, err)
 			return
 		}
-		res, err := s.svc.CreateScore(r.Context(), body.Path, body.Spec)
+		res, err := usvc.CreateScore(r.Context(), body.Path, body.Spec)
 		if err != nil {
 			code := 400
 			if errors.Is(err, workspace.ErrAlreadyExists) {
@@ -672,9 +875,13 @@ func (s *HTTPServer) routes() {
 		writeJSON(w, 200, res)
 	}))
 
-	s.mux.HandleFunc("/api/v1/file/meta", s.requireAuth(func(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
+	s.mux.HandleFunc("/api/v1/file/meta", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		usvc, ok := s.scopedService(w, sess)
+		if !ok {
+			return
+		}
 		if r.Method == http.MethodGet {
-			m, err := s.svc.LoadMeta(r.URL.Query().Get("path"))
+			m, err := usvc.LoadMeta(r.URL.Query().Get("path"))
 			if err != nil {
 				writeErr(w, 400, err)
 				return
@@ -691,7 +898,7 @@ func (s *HTTPServer) routes() {
 			writeErr(w, 400, err)
 			return
 		}
-		if err := s.svc.SaveMetaChecked(body.Path, &body.Meta, body.WorkspaceRoot); err != nil {
+		if err := usvc.SaveMetaChecked(body.Path, &body.Meta, body.WorkspaceRoot); err != nil {
 			code := 400
 			if errors.Is(err, app.ErrWorkspaceMismatch) {
 				code = http.StatusConflict
@@ -702,8 +909,12 @@ func (s *HTTPServer) routes() {
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	}))
 
-	s.mux.HandleFunc("/api/v1/file/snapshots", s.requireAuth(func(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
-		snaps, err := s.svc.ListSnapshots(r.URL.Query().Get("path"))
+	s.mux.HandleFunc("/api/v1/file/snapshots", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		usvc, ok := s.scopedService(w, sess)
+		if !ok {
+			return
+		}
+		snaps, err := usvc.ListSnapshots(r.URL.Query().Get("path"))
 		if err != nil {
 			writeErr(w, 400, err)
 			return
@@ -711,7 +922,11 @@ func (s *HTTPServer) routes() {
 		writeJSON(w, 200, map[string]any{"snapshots": snaps})
 	}))
 
-	s.mux.HandleFunc("/api/v1/file/restore", s.requireAuth(func(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
+	s.mux.HandleFunc("/api/v1/file/restore", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		usvc, ok := s.scopedService(w, sess)
+		if !ok {
+			return
+		}
 		var body struct {
 			Path   string `json:"path"`
 			SnapID string `json:"snapId"`
@@ -720,7 +935,7 @@ func (s *HTTPServer) routes() {
 			writeErr(w, 400, err)
 			return
 		}
-		res, err := s.svc.RestoreSnapshot(r.Context(), body.Path, body.SnapID)
+		res, err := usvc.RestoreSnapshot(r.Context(), body.Path, body.SnapID)
 		if err != nil {
 			writeErr(w, 400, err)
 			return
@@ -783,7 +998,11 @@ func (s *HTTPServer) routes() {
 		writeJSON(w, 200, res)
 	}))
 
-	s.mux.HandleFunc("/api/v1/export", s.requireAuth(func(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
+	s.mux.HandleFunc("/api/v1/export", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		usvc, ok := s.scopedService(w, sess)
+		if !ok {
+			return
+		}
 		var body struct {
 			SrcPath  string                  `json:"srcPath"`
 			Content  string                  `json:"content"`
@@ -832,7 +1051,7 @@ func (s *HTTPServer) routes() {
 			_, _ = w.Write(data)
 			return
 		}
-		outRel, logStr, err := s.svc.ExportToWorkspace(ctx, body.SrcPath, body.Content, body.Request)
+		outRel, logStr, err := usvc.ExportToWorkspace(ctx, body.SrcPath, body.Content, body.Request)
 		if err != nil {
 			writeErr(w, 500, err)
 			return
@@ -840,9 +1059,13 @@ func (s *HTTPServer) routes() {
 		writeJSON(w, 200, map[string]any{"ok": true, "outPath": outRel, "log": logStr})
 	}))
 
-	s.mux.HandleFunc("/api/v1/import", s.requireAuth(func(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
+	s.mux.HandleFunc("/api/v1/import", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		usvc, ok := s.scopedService(w, sess)
+		if !ok {
 			return
 		}
 		tmpDir, err := os.MkdirTemp("", "tymp-up-*")
@@ -946,7 +1169,7 @@ func (s *HTTPServer) routes() {
 
 		ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 		defer cancel()
-		imp, err := s.svc.ImportLocalFile(ctx, upPath, targetRel, parts)
+		imp, err := usvc.ImportLocalFile(ctx, upPath, targetRel, parts)
 		if err != nil {
 			writeErr(w, 500, err)
 			return
@@ -1005,27 +1228,37 @@ func (s *HTTPServer) routes() {
 		writeJSON(w, 200, res)
 	}))
 
-	// Antigravity AI endpoints (4-tier permission system incl. Full-Access elevation & rollback)
+	// Antigravity AI endpoints (gated by AI invite code for registered user accounts; 4-tier permissions)
 	s.mux.HandleFunc("/api/v1/ai/status", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		usvc, ok := s.scopedService(w, sess)
+		if !ok {
+			return
+		}
 		elev, until := s.svc.Auth.IsElevated(sess.ID)
 		untilStr := ""
 		if elev {
 			untilStr = until.Format(time.RFC3339)
 		}
 		writeJSON(w, 200, map[string]any{
-			"status":        s.svc.AI.Status(),
-			"elevated":      elev,
-			"elevatedUntil": untilStr,
+			"status":             usvc.AI.Status(),
+			"aiAccess":           sess.AIEnabled || s.svc.Auth.SessionHasAI(sess.ID),
+			"aiInviteConfigured": s.svc.Auth.InviteConfigured(),
+			"elevated":           elev,
+			"elevatedUntil":      untilStr,
 		})
 	}))
 
-	s.mux.HandleFunc("/api/v1/ai/models", s.requireAuth(func(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
+	s.mux.HandleFunc("/api/v1/ai/models", s.requireAIAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
 		if r.Method != http.MethodGet {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
+		usvc, ok := s.scopedService(w, sess)
+		if !ok {
+			return
+		}
 		refresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
-		models, defModel, lastModel, err := s.svc.AI.ListModels(r.Context(), refresh)
+		models, defModel, lastModel, err := usvc.AI.ListModels(r.Context(), refresh)
 		resp := map[string]any{
 			"models":        models,
 			"defaultModel":  defModel,
@@ -1040,7 +1273,11 @@ func (s *HTTPServer) routes() {
 		writeJSON(w, 200, resp)
 	}))
 
-	s.mux.HandleFunc("/api/v1/ai/elevate", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+	s.mux.HandleFunc("/api/v1/ai/elevate", s.requireAIAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		if sess.Role == auth.RoleUser {
+			writeErr(w, http.StatusForbidden, auth.ErrAdminRequired)
+			return
+		}
 		var body struct {
 			Secret     string `json:"secret"`
 			TTLMinutes int    `json:"ttlMinutes"`
@@ -1061,7 +1298,11 @@ func (s *HTTPServer) routes() {
 		writeJSON(w, 200, map[string]any{"ok": true, "elevatedUntil": until})
 	}))
 
-	s.mux.HandleFunc("/api/v1/ai/chat", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+	s.mux.HandleFunc("/api/v1/ai/chat", s.requireAIAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		usvc, ok := s.scopedService(w, sess)
+		if !ok {
+			return
+		}
 		var req ai.ChatRequest
 		if err := json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&req); err != nil {
 			writeErr(w, 400, err)
@@ -1069,8 +1310,8 @@ func (s *HTTPServer) routes() {
 		}
 		req.SessionID = sess.ID
 		elev, _ := s.svc.Auth.IsElevated(sess.ID)
-		req.HasValidElevationToken = elev || s.svc.Opts.IsDesktop
-		turnID, err := s.svc.AI.StartChat(req)
+		req.HasValidElevationToken = (elev && sess.Role != auth.RoleUser) || s.svc.Opts.IsDesktop
+		turnID, err := usvc.AI.StartChat(req)
 		if err != nil {
 			code := 400
 			if errors.Is(err, ai.ErrFullAccessDisabled) || errors.Is(err, ai.ErrElevationRequired) {
@@ -1082,16 +1323,24 @@ func (s *HTTPServer) routes() {
 		writeJSON(w, 200, map[string]string{"turnId": turnID})
 	}))
 
-	s.mux.HandleFunc("/api/v1/ai/kill", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+	s.mux.HandleFunc("/api/v1/ai/kill", s.requireAIAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		usvc, ok := s.scopedService(w, sess)
+		if !ok {
+			return
+		}
 		var body struct {
 			TurnID string `json:"turnId"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		ok := s.svc.AI.KillTurn(body.TurnID, sess.ID)
-		writeJSON(w, 200, map[string]bool{"killed": ok})
+		okKill := usvc.AI.KillTurn(body.TurnID, sess.ID)
+		writeJSON(w, 200, map[string]bool{"killed": okKill})
 	}))
 
-	s.mux.HandleFunc("/api/v1/ai/proposals/", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+	s.mux.HandleFunc("/api/v1/ai/proposals/", s.requireAIAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		usvc, ok := s.scopedService(w, sess)
+		if !ok {
+			return
+		}
 		tail := strings.TrimPrefix(r.URL.Path, "/api/v1/ai/proposals/")
 		parts := strings.Split(tail, "/")
 		if len(parts) != 2 {
@@ -1101,7 +1350,7 @@ func (s *HTTPServer) routes() {
 		id, action := parts[0], parts[1]
 		switch action {
 		case "accept":
-			p, err := s.svc.AI.AcceptProposal(id, sess.ID)
+			p, err := usvc.AI.AcceptProposal(id, sess.ID)
 			if err != nil {
 				code := 500
 				if errors.Is(err, ai.ErrTurnNotFound) {
@@ -1112,7 +1361,7 @@ func (s *HTTPServer) routes() {
 				writeErr(w, code, err)
 				return
 			}
-			s.svc.Broadcast(app.Event{Topic: "file_changed", Data: map[string]string{
+			usvc.Broadcast(app.Event{Topic: "file_changed", Owner: sessionOwner(sess), Data: map[string]string{
 				"path":          p.FilePath,
 				"source":        "ai-accept",
 				"sha256":        p.AfterSHA256,
@@ -1120,7 +1369,7 @@ func (s *HTTPServer) routes() {
 			}})
 			writeJSON(w, 200, p)
 		case "reject":
-			p, err := s.svc.AI.RejectProposal(id, sess.ID)
+			p, err := usvc.AI.RejectProposal(id, sess.ID)
 			if err != nil {
 				writeErr(w, 404, err)
 				return
@@ -1131,11 +1380,15 @@ func (s *HTTPServer) routes() {
 		}
 	}))
 
-	s.mux.HandleFunc("/api/v1/ai/turns/", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+	s.mux.HandleFunc("/api/v1/ai/turns/", s.requireAIAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		usvc, ok := s.scopedService(w, sess)
+		if !ok {
+			return
+		}
 		tail := strings.TrimPrefix(r.URL.Path, "/api/v1/ai/turns/")
 		parts := strings.Split(tail, "/")
 		if len(parts) == 2 && parts[1] == "rollback" {
-			tr, err := s.svc.AI.RollbackTurn(parts[0], sess.ID)
+			tr, err := usvc.AI.RollbackTurn(parts[0], sess.ID)
 			if err != nil {
 				code := 404
 				if errors.Is(err, ai.ErrWorkspaceMismatch) {
@@ -1144,7 +1397,7 @@ func (s *HTTPServer) routes() {
 				writeErr(w, code, err)
 				return
 			}
-			s.svc.Broadcast(app.Event{Topic: "file_changed", Data: map[string]string{"path": tr.FilePath, "source": "ai-rollback"}})
+			usvc.Broadcast(app.Event{Topic: "file_changed", Owner: sessionOwner(sess), Data: map[string]string{"path": tr.FilePath, "source": "ai-rollback"}})
 			writeJSON(w, 200, tr)
 			return
 		}

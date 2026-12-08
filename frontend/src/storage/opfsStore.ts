@@ -46,14 +46,17 @@ export const DEFAULT_SYNC_SCOPE = 'local';
 export function buildSyncScopeKey(
   serverId?: string | null,
   baseUrl?: string | null,
-  workspaceRoot?: string | null
+  workspaceRoot?: string | null,
+  username?: string | null
 ): string {
   const sid = (serverId || '').trim();
   const url = (baseUrl || '').trim().replace(/\/+$/, '').toLowerCase();
   const ws = (workspaceRoot || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-  if (!sid && !url && !ws) return DEFAULT_SYNC_SCOPE;
+  const user = (username || '').trim().toLowerCase();
+  if (!sid && !url && !ws && !user) return DEFAULT_SYNC_SCOPE;
   const parts = [sid || 'same-origin'];
   if (url) parts.push(url);
+  if (user) parts.push(`u:${user}`);
   if (ws) parts.push(ws);
   return 'node:' + parts.join('|');
 }

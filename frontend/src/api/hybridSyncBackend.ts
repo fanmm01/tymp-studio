@@ -63,7 +63,7 @@ export class HybridSyncBackend implements StudioBackend {
 
   private async pinContext(): Promise<PinnedContext> {
     const target = await this.remote.snapshotTarget();
-    const scopeKey = buildSyncScopeKey(target.profileId, target.baseUrl, target.workspaceRoot);
+    const scopeKey = buildSyncScopeKey(target.profileId, target.baseUrl, target.workspaceRoot, target.username);
     this.lastScopeKey = scopeKey;
     return {
       target,
@@ -124,6 +124,18 @@ export class HybridSyncBackend implements StudioBackend {
 
   public login(secret: string) {
     return this.remote.login(secret);
+  }
+
+  public loginAccount(username: string, password: string) {
+    return this.remote.loginAccount(username, password);
+  }
+
+  public registerAccount(username: string, password: string, inviteCode = '') {
+    return this.remote.registerAccount(username, password, inviteCode);
+  }
+
+  public redeemInviteCode(inviteCode: string) {
+    return this.remote.redeemInviteCode(inviteCode);
   }
 
   public async logout() {

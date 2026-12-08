@@ -66,7 +66,12 @@ function computeActiveScopeKey(): string {
   if (isWailsDesktopEnv() || settings.mode === 'offline') return DEFAULT_SYNC_SCOPE;
   const prof = settings.profiles.find((p) => p.id === settings.activeServerId) ?? null;
   if (isCapacitorNative() && !prof) return DEFAULT_SYNC_SCOPE;
-  return buildSyncScopeKey(prof?.id, prof?.url ? normalizeServerUrl(prof.url) : '', prof?.workspaceRoot);
+  return buildSyncScopeKey(
+    prof?.id,
+    prof?.url ? normalizeServerUrl(prof.url) : '',
+    prof?.workspaceRoot,
+    prof?.username
+  );
 }
 
 function syncWorkspaceScope(): string {
@@ -104,16 +109,22 @@ const remoteBackend = new RemoteDirectBackend(
       bearerToken: token,
       useWasmAccel: Boolean(prof?.useWasmAccel ?? settings.useWasmAccelInRemote),
       workspaceRoot: prof?.workspaceRoot,
+      username: prof?.username,
     };
   },
-  async (issuedToken) => {
+  async (issuedToken, meta) => {
     if (settings.activeServerId) {
       await saveProfileToken(settings.activeServerId, issuedToken);
       const cur = settings.profiles.find((p) => p.id === settings.activeServerId);
-      if (cur && cur.authKind !== 'bearer') {
+      if (cur) {
+        const nextKind = meta?.authKind ?? (cur.authKind === 'account' ? 'account' : 'bearer');
+        const nextUser = meta?.username !== undefined ? meta.username || undefined : cur.username;
+        const nextAi = meta?.aiAccess !== undefined ? meta.aiAccess : cur.aiAccess;
         settings = {
           ...settings,
-          profiles: settings.profiles.map((p) => (p.id === cur.id ? { ...p, authKind: 'bearer' } : p)),
+          profiles: settings.profiles.map((p) =>
+            p.id === cur.id ? { ...p, authKind: nextKind, username: nextUser, aiAccess: nextAi } : p
+          ),
         };
         saveEngineSettings(settings);
       }
@@ -157,7 +168,7 @@ export const engineController = {
   getSubscriptionKey(): string {
     if (isWailsDesktopEnv()) return 'desktop';
     const prof = settings.profiles.find((p) => p.id === settings.activeServerId) ?? null;
-    return `${settings.mode}|${prof?.id ?? 'same-origin'}|${prof?.url ?? ''}|${prof?.workspaceRoot ?? ''}|${connectionGeneration}`;
+    return `${settings.mode}|${prof?.id ?? 'same-origin'}|${prof?.url ?? ''}|${prof?.username ?? ''}|${prof?.workspaceRoot ?? ''}|${connectionGeneration}`;
   },
   getActiveProfile(): ServerProfile | null {
     return settings.profiles.find((p) => p.id === settings.activeServerId) ?? null;
@@ -225,6 +236,38 @@ export const engineController = {
     saveEngineSettings(settings);
     notifyEngineChange();
   },
+  syncAuthProfileMeta(meta: { authenticated?: boolean; username?: string; role?: string; aiAccess?: boolean }): void {
+    if (isWailsDesktopEnv() || !settings.activeServerId || !meta.authenticated) return;
+    const cur = settings.profiles.find((p) => p.id === settings.activeServerId);
+    if (!cur) return;
+    const nextUser = meta.username ? meta.username : cur.username;
+    const nextAi = typeof meta.aiAccess === 'boolean' ? meta.aiAccess : cur.aiAccess;
+    const nextKind: ServerProfile['authKind'] =
+      meta.role === 'user' ? 'account' : cur.authKind;
+    if (cur.username === nextUser && cur.aiAccess === nextAi && cur.authKind === nextKind) return;
+    settings = {
+      ...settings,
+      profiles: settings.profiles.map((p) =>
+        p.id === cur.id ? { ...p, username: nextUser, aiAccess: nextAi, authKind: nextKind } : p
+      ),
+    };
+    saveEngineSettings(settings);
+    notifyEngineChange();
+  },
+  async clearActiveSessionToken(): Promise<void> {
+    if (isWailsDesktopEnv() || !settings.activeServerId) return;
+    const id = settings.activeServerId;
+    await deleteProfileToken(id);
+    settings = {
+      ...settings,
+      profiles: settings.profiles.map((p) =>
+        p.id === id ? { ...p, authKind: 'none', username: undefined, aiAccess: undefined } : p
+      ),
+    };
+    connectionGeneration += 1;
+    saveEngineSettings(settings);
+    notifyEngineChange();
+  },
   async syncNow(): Promise<SyncSummary> {
     return hybridBackend.syncNow();
   },
@@ -243,9 +286,27 @@ export const engineController = {
 
 export const api = {
   soundFontRequest: () => activeBackend().soundFontRequest(),
-  authStatus: () => activeBackend().authStatus(),
+  authStatus: async () => {
+    const res = await activeBackend().authStatus();
+    engineController.syncAuthProfileMeta(res);
+    return res;
+  },
   login: (secret: string) => activeBackend().login(secret),
-  logout: () => activeBackend().logout(),
+  loginAccount: (username: string, password: string) => activeBackend().loginAccount(username, password),
+  registerAccount: (username: string, password: string, inviteCode = '') =>
+    activeBackend().registerAccount(username, password, inviteCode),
+  redeemInviteCode: async (inviteCode: string) => {
+    const res = await activeBackend().redeemInviteCode(inviteCode);
+    if (res.ok && res.aiAccess) {
+      engineController.syncAuthProfileMeta({ authenticated: true, username: res.username, aiAccess: true });
+    }
+    return res;
+  },
+  logout: async () => {
+    const res = await activeBackend().logout().catch(() => ({ ok: true }));
+    await engineController.clearActiveSessionToken();
+    return res;
+  },
   systemInfo: () => activeBackend().systemInfo(),
   instruments: () => activeBackend().instruments(),
 

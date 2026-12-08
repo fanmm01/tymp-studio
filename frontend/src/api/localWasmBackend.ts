@@ -180,7 +180,19 @@ export class LocalWasmBackend implements StudioBackend {
   }
 
   public async login() {
-    return { ok: true, expiresAt: new Date(Date.now() + 86400_000).toISOString() };
+    return { ok: true, expiresAt: new Date(Date.now() + 86400_000).toISOString(), role: 'local' as const, aiAccess: true };
+  }
+
+  public async loginAccount(): Promise<never> {
+    throw makeOfflineErr('账号登录');
+  }
+
+  public async registerAccount(): Promise<never> {
+    throw makeOfflineErr('账号注册');
+  }
+
+  public async redeemInviteCode(): Promise<never> {
+    throw makeOfflineErr('兑换 AI 邀请码');
   }
 
   public async logout() {

@@ -269,6 +269,17 @@ func (o *Orchestrator) SetStagingBaseURL(u string) {
 	o.cfg.StagingBaseURL = u
 	o.mu.Unlock()
 }
+func (o *Orchestrator) StagingBaseURL() string {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return o.cfg.StagingBaseURL
+}
+func (o *Orchestrator) HasTurn(turnID string) bool {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	_, ok := o.turns[strings.TrimSpace(turnID)]
+	return ok
+}
 
 func (o *Orchestrator) Status() Status {
 	o.mu.RLock()

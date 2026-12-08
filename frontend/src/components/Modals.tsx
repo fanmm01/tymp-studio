@@ -52,25 +52,84 @@ const ModalShell: React.FC<{
   </div>
 );
 
-/* ── 1. Login Screen (Web Auth) ─────────────────────────────────────────── */
+/* ── 1. Login / Register Screen (Multi-user Account + Legacy Admin Secret) ─ */
 export const LoginScreen: React.FC = () => {
+  const boot = useStudioStore((s) => s.boot);
+  const auth = useStudioStore((s) => s.auth);
+  const showToast = useStudioStore((s) => s.showToast);
+  const accountsEnabled = auth?.accountsEnabled !== false;
+  const allowRegister = auth?.allowRegister !== false && accountsEnabled;
+
+  const [tab, setTab] = useState<'login' | 'register' | 'secret'>(accountsEnabled ? 'login' : 'secret');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [inviteCode, setInviteCode] = useState('');
   const [secret, setSecret] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
-  const boot = useStudioStore((s) => s.boot);
+
   const activeProfile = engineController.getActiveProfile();
   const engineMode = engineController.getMode();
 
+  useEffect(() => {
+    if (!accountsEnabled && tab !== 'secret') setTab('secret');
+    else if (!allowRegister && tab === 'register') setTab('login');
+  }, [accountsEnabled, allowRegister, tab]);
+
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!secret.trim()) return;
-    setBusy(true);
     setErr('');
+    if (tab === 'secret') {
+      if (!secret.trim()) return;
+      setBusy(true);
+      try {
+        await api.login(secret.trim());
+        await boot();
+      } catch (ex) {
+        setErr(ex instanceof Error ? ex.message : '认证失败');
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+
+    const u = username.trim();
+    if (!u || !password) {
+      setErr('请输入用户名和密码');
+      return;
+    }
+    if (tab === 'register') {
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{2,31}$/.test(u)) {
+        setErr('用户名须为 3–32 位字母、数字、下划线或连字符，且以字母/数字开头');
+        return;
+      }
+      if (password.length < 6) {
+        setErr('密码长度至少 6 位');
+        return;
+      }
+      if (password !== confirmPassword) {
+        setErr('两次输入的密码不一致');
+        return;
+      }
+    }
+
+    setBusy(true);
     try {
-      await api.login(secret);
+      if (tab === 'register') {
+        const res = await api.registerAccount(u, password, inviteCode.trim());
+        showToast(
+          res.aiAccess
+            ? `欢迎 @${res.username || u}，已解锁 AI 辅助编曲`
+            : `注册成功 @${res.username || u}（已联机；可在 AI 面板随时输入邀请码解锁 AI）`,
+          'success'
+        );
+      } else {
+        await api.loginAccount(u, password);
+      }
       await boot();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : '认证失败');
+      setErr(ex instanceof Error ? ex.message : tab === 'register' ? '注册失败' : '用户名或密码错误');
     } finally {
       setBusy(false);
     }
@@ -81,41 +140,133 @@ export const LoginScreen: React.FC = () => {
     await boot();
   };
 
+  const tabBtnStyle = (active: boolean): React.CSSProperties => ({
+    flex: 1,
+    height: 30,
+    fontSize: 12,
+    fontWeight: active ? 700 : 500,
+    borderRadius: 6,
+    border: active ? '1px solid var(--accent)' : '1px solid var(--border-subtle)',
+    background: active ? 'var(--accent-soft)' : 'transparent',
+    color: active ? 'var(--accent)' : 'var(--text-secondary)',
+    cursor: 'pointer',
+  });
+
   return (
-    <div style={{ width: '100%', height: '100%', display: 'grid', placeItems: 'center', background: 'var(--bg-frame)' }}>
+    <div style={{ width: '100%', height: '100%', display: 'grid', placeItems: 'center', background: 'var(--bg-frame)', padding: 14, overflowY: 'auto' }}>
       <form
         onSubmit={submit}
         className="modal-card"
-        style={{ width: 380, padding: 26, display: 'flex', flexDirection: 'column', gap: 14 }}
+        style={{ width: 'min(400px, 94vw)', padding: 24, display: 'flex', flexDirection: 'column', gap: 12 }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
           <span className="brand-dot" style={{ width: 34, height: 34, fontSize: 18 }}>T</span>
-          <div>
+          <div style={{ minWidth: 0 }}>
             <div style={{ fontWeight: 800, fontSize: 16 }}>Tymp Studio</div>
-            <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-              {activeProfile ? `连接节点：${activeProfile.url}` : '远程乐谱工作站 · 安全登录'}
+            <div style={{ fontSize: 11, color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {activeProfile ? `连接节点：${activeProfile.url}` : '远程乐谱工作站 · 账号联机'}
             </div>
           </div>
         </div>
-        <div className="field">
-          <label>访问密码 / Bearer Token</label>
-          <input
-            type="password"
-            autoFocus
-            value={secret}
-            onChange={(e) => setSecret(e.target.value)}
-            placeholder="输入服务端 --password 或令牌"
-          />
-        </div>
-        {err && <div style={{ color: 'var(--danger)', fontSize: 12 }}>{err}</div>}
-        <button type="submit" className="btn btn-primary" style={{ height: 34 }} disabled={busy}>
-          <Lock size={14} /> {busy ? '验证中…' : '解锁工作站'}
+
+        {accountsEnabled && (
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button type="button" style={tabBtnStyle(tab === 'login')} onClick={() => { setTab('login'); setErr(''); }}>
+              账号登录
+            </button>
+            {allowRegister && (
+              <button type="button" style={tabBtnStyle(tab === 'register')} onClick={() => { setTab('register'); setErr(''); }}>
+                注册账号
+              </button>
+            )}
+            <button type="button" style={tabBtnStyle(tab === 'secret')} onClick={() => { setTab('secret'); setErr(''); }}>
+              密钥/Token
+            </button>
+          </div>
+        )}
+
+        {tab === 'secret' ? (
+          <div className="field">
+            <label>管理员密码 / Bearer Token</label>
+            <input
+              type="password"
+              autoFocus
+              value={secret}
+              onChange={(e) => setSecret(e.target.value)}
+              placeholder="输入服务端 --password 或令牌"
+            />
+          </div>
+        ) : (
+          <>
+            <div className="field">
+              <label>用户名</label>
+              <input
+                type="text"
+                autoFocus
+                autoCapitalize="none"
+                autoCorrect="off"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder="3–32 位字母/数字/_/-（每人独立曲库）"
+              />
+            </div>
+            <div className="field">
+              <label>密码</label>
+              <input
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder={tab === 'register' ? '至少 6 位密码' : '输入账号密码'}
+              />
+            </div>
+            {tab === 'register' && (
+              <>
+                <div className="field">
+                  <label>确认密码</label>
+                  <input
+                    type="password"
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="再次输入密码"
+                  />
+                </div>
+                <div className="field">
+                  <label>AI 邀请码（选填 · 一次验证永久有效）</label>
+                  <input
+                    type="password"
+                    value={inviteCode}
+                    onChange={(e) => setInviteCode(e.target.value)}
+                    placeholder="留空可正常联机同步；填入即解锁 AI 编曲"
+                  />
+                  <span style={{ fontSize: 10.5, color: 'var(--text-muted)', marginTop: 2 }}>
+                    无邀请码仍可使用云端独立曲库与离线同步，日后也可在 AI 面板随时解锁。
+                  </span>
+                </div>
+              </>
+            )}
+          </>
+        )}
+
+        {err && <div style={{ color: 'var(--danger)', fontSize: 12, lineHeight: 1.4 }}>{err}</div>}
+
+        <button type="submit" className="btn btn-primary" style={{ height: 36 }} disabled={busy}>
+          <Lock size={14} />{' '}
+          {busy
+            ? tab === 'register'
+              ? '注册中…'
+              : '验证中…'
+            : tab === 'register'
+              ? '注册并开始联机'
+              : tab === 'login'
+                ? '登录并同步'
+                : '解锁工作站'}
         </button>
+
         {(engineMode === 'hybrid' || activeProfile) && (
           <button
             type="button"
             className="btn btn-ghost-border"
-            style={{ height: 32, fontSize: 12 }}
+            style={{ height: 33, fontSize: 12 }}
             disabled={busy}
             onClick={() => void enterOffline()}
           >
