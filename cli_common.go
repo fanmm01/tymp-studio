@@ -41,9 +41,11 @@ type cliFlags struct {
 	sv2AutoPush bool
 }
 
+const defaultWebServeAddr = "127.0.0.1:27880"
+
 func parseFlags() cliFlags {
 	var f cliFlags
-	flag.StringVar(&f.serveAddr, "serve", "", "Start Web workstation HTTP/WS server (e.g. 127.0.0.1:8080 or :8080)")
+	flag.StringVar(&f.serveAddr, "serve", "", "Start Web workstation HTTP/WS server (default 127.0.0.1:27880; e.g. :27880 or 0.0.0.0:27880)")
 	flag.StringVar(&f.workspaceDir, "workspace", "", "Workspace root directory for .tymp storage (auto-detects sample_workspace if empty)")
 	flag.StringVar(&f.coreDir, "core", "", "Directory containing compiled C core binaries")
 	flag.StringVar(&f.ms4Path, "musescore", "", "Path to MuseScore4 executable (auto-detected if empty)")
@@ -133,7 +135,7 @@ func runSharedCLI(f cliFlags) (handled bool, code int) {
 func runHTTPServer(f cliFlags) int {
 	addr := f.serveAddr
 	if addr == "" {
-		addr = "127.0.0.1:8080"
+		addr = defaultWebServeAddr
 	}
 	passHash := f.passwordHash
 	if passHash == "" && f.password != "" {

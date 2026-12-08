@@ -14,6 +14,17 @@ import (
 	"tymp-studio/internal/server"
 )
 
+func TestParseOptionsDefaultListenIsPublicHighPort(t *testing.T) {
+	t.Setenv("TYMP_LISTEN", "")
+	opts, err := parseOptions(nil)
+	if err != nil {
+		t.Fatalf("parseOptions(nil) failed: %v", err)
+	}
+	if opts.listen != "0.0.0.0:27865" {
+		t.Fatalf("expected default headless listen 0.0.0.0:27865, got %q", opts.listen)
+	}
+}
+
 func TestParseOptionsConfigAndCLIOverride(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "server.json")

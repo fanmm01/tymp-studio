@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { engineController, type EngineMode, type ServerProfile, type SyncConflictInfo } from '../api/client';
 import {
+  DEFAULT_SERVER_URL,
   exchangePasswordForToken,
   getProfileToken,
   normalizeServerUrl,
@@ -115,7 +116,7 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
   const handleSaveProfile = async () => {
     const normUrl = normalizeServerUrl(url);
     if (!normUrl) {
-      showToast('请输入服务器地址（如 https://music.example.com 或 192.168.1.20:8765）', 'warn');
+      showToast(`请输入服务器地址（如 ${DEFAULT_SERVER_URL} 或 https://music.example.com）`, 'warn');
       return;
     }
     setBusy(true);
@@ -477,7 +478,7 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
               </div>
               <div className="field">
                 <label>服务器地址</label>
-                <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://music.example.com 或 192.168.1.20:8765" />
+                <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder={`${DEFAULT_SERVER_URL} 或 https://music.example.com`} />
               </div>
             </div>
 

@@ -10,10 +10,12 @@ Shared React 18 / TS / Canvas 2D frontend (`../frontend/dist`) + pure ISO C99 We
 ## LAN & HTTPS Pairing
 Start your self-hosted server allowing Capacitor's secure WebView origins:
 ```powershell
-.\dist\tymp-studio-server.exe --serve 0.0.0.0:8765 --password-hash "<argon2id>" --allowed-origins "capacitor://localhost,https://localhost"
+.\dist\tymp-server.exe --listen 0.0.0.0:27865 --password-hash "<argon2id>"
+# or full embedded web server:
+.\dist\tymp-studio-server.exe --serve 0.0.0.0:27880 --password-hash "<argon2id>" --allowed-origins "capacitor://localhost,https://localhost"
 ```
 - **Public Internet**: Always place behind HTTPS/WSS (`Caddyfile.example`). WebSockets exchange your Bearer token for a **30-second one-time ticket** (`POST /api/v1/auth/ws-ticket`); permanent secrets are never sent in WS query strings.
-- **Private LAN debugging**: `android/app/src/main/res/xml/network_security_config.xml` blocks cleartext traffic to the public Internet by default (`base-config cleartextTrafficPermitted="false"`), allowing only `localhost`, `127.0.0.1`, and Android emulator host `10.0.2.2`. To test unencrypted home LAN IPs (e.g. `192.168.1.20` or Tailscale `100.x.y.z`), add that specific host IP inside `<domain-config cleartextTrafficPermitted="true">` (never enable global cleartext in release builds). Note: under plain HTTP, `AudioWorklet` may be restricted and automatically falls back to the built-in WebAudio synth.
+- **Cleartext whitelist**: `android/app/src/main/res/xml/network_security_config.xml` blocks cleartext traffic to the public Internet by default (`base-config cleartextTrafficPermitted="false"`), allowing only `localhost`, `127.0.0.1`, Android emulator host `10.0.2.2`, and the pre-seeded default headless server **`154.8.155.71`** (`http://154.8.155.71:27865`, selected by default in `Hybrid` mode on first APK launch). All other public hosts require HTTPS. To test extra unencrypted home LAN IPs, add that specific IP inside `<domain-config cleartextTrafficPermitted="true">`.
 
 ## Building Android APK / AAB
 ```powershell

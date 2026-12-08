@@ -9,10 +9,27 @@ import { isCapacitorNative, secureGet, secureRemove, secureSet } from '../platfo
 
 export type EngineMode = 'hybrid' | 'remote' | 'offline';
 
+export const DEFAULT_SERVER_HOST = '154.8.155.71';
+export const DEFAULT_SERVER_PORT = 27865;
+export const DEFAULT_WEB_SERVER_PORT = 27880;
+export const DEFAULT_SERVER_PROFILE_ID = 'srv-default';
+export const DEFAULT_SERVER_URL = `http://${DEFAULT_SERVER_HOST}:${DEFAULT_SERVER_PORT}`;
+export const DEFAULT_SERVER_NAME = `默认服务端 (${DEFAULT_SERVER_HOST})`;
+
+export function createDefaultServerProfile(): ServerProfile {
+  return {
+    id: DEFAULT_SERVER_PROFILE_ID,
+    name: DEFAULT_SERVER_NAME,
+    url: DEFAULT_SERVER_URL,
+    authKind: 'none',
+    useWasmAccel: true,
+  };
+}
+
 export interface ServerProfile {
   id: string;
   name: string;
-  url: string; // e.g. "https://music.example.com" or "http://192.168.1.20:8765"
+  url: string; // e.g. "http://154.8.155.71:27865" or "https://music.example.com"
   authKind: 'none' | 'bearer';
   useWasmAccel?: boolean;
   workspaceRoot?: string;
@@ -54,17 +71,22 @@ const STORAGE_KEY = 'tymp_studio_engine_settings_v1';
 
 function defaultMode(): EngineMode {
   if (typeof window === 'undefined') return 'remote';
-  if (isCapacitorNative()) return 'offline'; // starts instantly offline until user pairs a server!
+  // Native mobile APK starts in Hybrid mode pointing at the pre-seeded default server
+  // (auto-falls back to local offline C99 WASM when the server is unreachable).
+  if (isCapacitorNative()) return 'hybrid';
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return 'offline';
   return 'remote';
 }
 
 export function loadEngineSettings(): EngineSettings {
+  const defaultProfile = createDefaultServerProfile();
+  const isNative = typeof window !== 'undefined' && isCapacitorNative();
+  const isFileOrigin = typeof window !== 'undefined' && window.location?.protocol === 'file:';
   const fallback: EngineSettings = {
     mode: defaultMode(),
-    activeServerId: null,
-    useWasmAccelInRemote: false,
-    profiles: [],
+    activeServerId: isNative || isFileOrigin ? defaultProfile.id : null,
+    useWasmAccelInRemote: isNative || isFileOrigin,
+    profiles: [defaultProfile],
   };
   if (typeof localStorage === 'undefined') return fallback;
   try {
@@ -75,7 +97,7 @@ export function loadEngineSettings(): EngineSettings {
       mode: p.mode === 'hybrid' || p.mode === 'remote' || p.mode === 'offline' ? p.mode : fallback.mode,
       activeServerId: typeof p.activeServerId === 'string' ? p.activeServerId : null,
       useWasmAccelInRemote: Boolean(p.useWasmAccelInRemote),
-      profiles: Array.isArray(p.profiles) ? p.profiles : [],
+      profiles: Array.isArray(p.profiles) ? p.profiles : fallback.profiles,
     };
   } catch {
     return fallback;
@@ -93,9 +115,11 @@ export function normalizeServerUrl(raw: string): string {
   let u = raw.trim().replace(/\/+$/, '');
   if (!u) return '';
   if (!/^https?:\/\//i.test(u)) {
-    const isPrivate =
+    const hostOnly = u.split('/')[0].split(':')[0].toLowerCase();
+    const isPrivateOrDefaultHttp =
+      hostOnly === DEFAULT_SERVER_HOST ||
       /^(localhost|127\.|10\.|192\.168\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(u);
-    u = (isPrivate ? 'http://' : 'https://') + u;
+    u = (isPrivateOrDefaultHttp ? 'http://' : 'https://') + u;
   }
   return u;
 }
@@ -104,7 +128,7 @@ export function normalizeServerUrl(raw: string): string {
  * Parses a QR / pasted connection string in any of 3 formats:
  *   1. `tymp://pair?url=https://...&token=...&name=...`
  *   2. JSON `{"url":"...","token":"...","name":"..."}`
- *   3. Bare URL `https://host:8765`
+ *   3. Bare URL `http://154.8.155.71:27865` or `https://host:27865`
  */
 export function parsePairingString(raw: string): { name?: string; url: string; token?: string } | null {
   const s = raw.trim();

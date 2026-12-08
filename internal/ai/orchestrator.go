@@ -81,7 +81,7 @@ type Config struct {
 	DisableAI         bool
 	AllowAIFullAccess bool
 	SelfExePath       string
-	StagingBaseURL    string // e.g. http://127.0.0.1:8080
+	StagingBaseURL    string // e.g. http://127.0.0.1:27880
 	InternalToken     string // secret shared strictly with local --mcp child process
 }
 

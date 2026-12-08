@@ -10,7 +10,7 @@ import {
   ShieldAlert,
   X,
 } from 'lucide-react';
-import { api, type ApiError } from '../api/client';
+import { api, engineController, type ApiError } from '../api/client';
 import type { Sv2Instance, Sv2PushPlan } from '../api/types';
 import { ServerPairModal } from './ServerPairModal';
 import { useStudioStore } from '../store/studioStore';
@@ -58,6 +58,8 @@ export const LoginScreen: React.FC = () => {
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
   const boot = useStudioStore((s) => s.boot);
+  const activeProfile = engineController.getActiveProfile();
+  const engineMode = engineController.getMode();
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -74,6 +76,11 @@ export const LoginScreen: React.FC = () => {
     }
   };
 
+  const enterOffline = async () => {
+    engineController.setMode('offline');
+    await boot();
+  };
+
   return (
     <div style={{ width: '100%', height: '100%', display: 'grid', placeItems: 'center', background: 'var(--bg-frame)' }}>
       <form
@@ -85,7 +92,9 @@ export const LoginScreen: React.FC = () => {
           <span className="brand-dot" style={{ width: 34, height: 34, fontSize: 18 }}>T</span>
           <div>
             <div style={{ fontWeight: 800, fontSize: 16 }}>Tymp Studio</div>
-            <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>远程乐谱工作站 · 安全登录</div>
+            <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+              {activeProfile ? `连接节点：${activeProfile.url}` : '远程乐谱工作站 · 安全登录'}
+            </div>
           </div>
         </div>
         <div className="field">
@@ -102,6 +111,17 @@ export const LoginScreen: React.FC = () => {
         <button type="submit" className="btn btn-primary" style={{ height: 34 }} disabled={busy}>
           <Lock size={14} /> {busy ? '验证中…' : '解锁工作站'}
         </button>
+        {(engineMode === 'hybrid' || activeProfile) && (
+          <button
+            type="button"
+            className="btn btn-ghost-border"
+            style={{ height: 32, fontSize: 12 }}
+            disabled={busy}
+            onClick={() => void enterOffline()}
+          >
+            暂不登录，切换离线单机模式
+          </button>
+        )}
       </form>
     </div>
   );

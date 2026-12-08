@@ -100,9 +100,23 @@ export class HybridSyncBackend implements StudioBackend {
     return this.remote.soundFontRequest();
   }
 
+  private withBootTimeout<T>(p: Promise<T>, ms = 4500): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    return Promise.race([
+      p.finally(() => {
+        if (timer !== null) clearTimeout(timer);
+      }),
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('remote probe timeout')), ms);
+      }),
+    ]);
+  }
+
   public async authStatus() {
+    const net = await getNetworkStatus();
+    if (!net.connected) return this.local.authStatus();
     try {
-      return await this.remote.authStatus();
+      return await this.withBootTimeout(this.remote.authStatus());
     } catch {
       return this.local.authStatus();
     }
@@ -121,8 +135,10 @@ export class HybridSyncBackend implements StudioBackend {
   }
 
   public async systemInfo(): Promise<SystemInfo> {
+    const net = await getNetworkStatus();
+    if (!net.connected) return this.local.systemInfo();
     try {
-      const info = await this.remote.systemInfo();
+      const info = await this.withBootTimeout(this.remote.systemInfo());
       return {
         ...info,
         capabilities: { ...info.capabilities, hasSvpC: true },
@@ -142,7 +158,9 @@ export class HybridSyncBackend implements StudioBackend {
     const deletedSet = new Set(outbox.filter((x) => x.op === 'delete').map((x) => x.path));
     const localList = (await this.local.listFiles(dir, ctx.scopeKey)).filter((e) => !deletedSet.has(e.path));
     try {
-      const remoteList = await ctx.remote.listFiles(dir);
+      const net = await getNetworkStatus();
+      if (!net.connected) return localList;
+      const remoteList = await this.withBootTimeout(ctx.remote.listFiles(dir), 5000);
       const byPath = new Map<string, WorkspaceEntry>();
       for (const e of localList) byPath.set(e.path, e);
       for (const e of remoteList) {

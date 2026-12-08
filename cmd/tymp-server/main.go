@@ -149,11 +149,13 @@ func applyFileConfig(opts *cliOptions, fc fileConfig, setFlags map[string]bool) 
 	setBool("print-pair", &opts.printPair, fc.PrintPair)
 }
 
+const defaultListenAddr = "0.0.0.0:27865"
+
 func parseOptions(args []string) (cliOptions, error) {
 	fs := flag.NewFlagSet("tymp-server", flag.ContinueOnError)
 	var o cliOptions
 	fs.StringVar(&o.configPath, "config", os.Getenv("TYMP_CONFIG"), "Optional JSON config file (CLI flags override config values)")
-	fs.StringVar(&o.listen, "listen", envOr("TYMP_LISTEN", "127.0.0.1:8765"), "Listen address (e.g. 127.0.0.1:8765, :8765, 0.0.0.0:8765)")
+	fs.StringVar(&o.listen, "listen", envOr("TYMP_LISTEN", defaultListenAddr), "Listen address (default 0.0.0.0:27865; e.g. 127.0.0.1:27865, :27865)")
 	fs.StringVar(&o.workspace, "workspace", os.Getenv("TYMP_WORKSPACE"), "Workspace root directory for .tymp files")
 	fs.StringVar(&o.coreDir, "core", os.Getenv("TYMP_CORE_DIR"), "Optional C99 core directory (pass 'none' for pure zero-core sync mode)")
 	fs.StringVar(&o.webDir, "web-dir", os.Getenv("TYMP_WEB_DIR"), "Optional external static Web/PWA folder to serve (empty = pure headless API)")
@@ -529,7 +531,7 @@ func main() {
 			fmt.Println("  (Password auth active: password is NOT embedded in URI; enter it inside the app.)")
 		}
 		if opts.tlsCert == "" && !strings.HasPrefix(strings.ToLower(targets[0]), "https://") {
-			fmt.Println("  (Note: Release Android APK enforces HTTPS; terminate TLS with Caddy/Tailscale or --tls-cert/--tls-key.)")
+			fmt.Println("  (Note: Release Android APK enforces HTTPS except whitelisted default host 154.8.155.71; use Caddy/Tailscale or --tls-cert/--tls-key for other public hosts.)")
 		}
 		fmt.Println("---------------------------------------------------------------------")
 	}

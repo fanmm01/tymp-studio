@@ -1,6 +1,5 @@
 package studio.tymp.mobile;
 
-import android.content.pm.ApplicationInfo;
 import android.graphics.Color;
 import android.os.Bundle;
 import android.view.View;
@@ -35,11 +34,12 @@ public class MainActivity extends BridgeActivity {
             ViewCompat.requestApplyInsets(root);
         }
 
-        // Release APKs enforce strict HTTPS (MIXED_CONTENT_NEVER_ALLOW).
-        // Debug builds permit mixed-content fetches strictly to hosts whitelisted in network_security_config.xml
-        // (localhost, 127.0.0.1, 10.0.2.2) so emulator / USB dev servers work from the https://localhost origin.
-        boolean isDebuggable = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
-        if (isDebuggable && getBridge() != null && getBridge().getWebView() != null) {
+        // Keep https://localhost as the WebView origin so Secure Context APIs (AudioWorklet, OPFS,
+        // WebCrypto) work in full, while permitting mixed-content fetches strictly to hosts explicitly
+        // whitelisted in res/xml/network_security_config.xml (localhost, 127.0.0.1, 10.0.2.2, and the
+        // default headless server 154.8.155.71). All other public hosts remain blocked from cleartext
+        // HTTP by Android's <base-config cleartextTrafficPermitted="false">.
+        if (getBridge() != null && getBridge().getWebView() != null) {
             getBridge().getWebView().getSettings().setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         }
     }

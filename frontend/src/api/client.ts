@@ -109,6 +109,14 @@ const remoteBackend = new RemoteDirectBackend(
   async (issuedToken) => {
     if (settings.activeServerId) {
       await saveProfileToken(settings.activeServerId, issuedToken);
+      const cur = settings.profiles.find((p) => p.id === settings.activeServerId);
+      if (cur && cur.authKind !== 'bearer') {
+        settings = {
+          ...settings,
+          profiles: settings.profiles.map((p) => (p.id === cur.id ? { ...p, authKind: 'bearer' } : p)),
+        };
+        saveEngineSettings(settings);
+      }
       connectionGeneration += 1;
       notifyEngineChange();
     }

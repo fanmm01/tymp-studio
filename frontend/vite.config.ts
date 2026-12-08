@@ -66,10 +66,10 @@ function tympSwPrecachePlugin(): Plugin {
 export default defineConfig({
   plugins: [react(), tympSwPrecachePlugin()],
   server: {
-    port: 5173,
+    port: 27173,
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:8080',
+        target: 'http://127.0.0.1:27880',
         ws: true,
         changeOrigin: true,
       },

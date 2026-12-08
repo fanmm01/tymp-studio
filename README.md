@@ -71,7 +71,7 @@ Tymp Studio 将类 TXT 文本记谱规范（详见 [`docs_rule.md`](docs_rule.md
 | ④ 全权限无限制 | `host-unrestricted` (`FULL-ACCESS`) | `--mode auto --dangerously-skip-permissions` | 无沙箱直通宿主机；**必须**服务端显式开启 `--allow-ai-full-access` 且在 Web 端完成密码二次提权（带 TTL 过期） |
 
 全权限安全护栏：
-- **非环回安全守卫**：绑定非本机地址（如 `0.0.0.0:8080`）时，禁止同时开启 `--unsafe-no-auth` 与 `--allow-ai-full-access`（启动即拒绝）。
+- **非环回安全守卫**：绑定非本机地址（如 `0.0.0.0:27865` / `0.0.0.0:27880`）时，强制要求鉴权，且禁止同时开启 `--unsafe-no-auth` 与 `--allow-ai-full-access`（启动即拒绝）。
 - **Pre-Turn 自动快照与一键回滚**：每轮 AI 改动前自动留存快照，卡片内一键回滚本轮。
 - **进程树急停（Kill Switch）**：随时点击红色「终止 AI」强杀整棵子进程树。
 - **全量审计日志**：所有操作与工具调用记录于工作区 `.tymp-audit.jsonl`。
@@ -80,9 +80,9 @@ Tymp Studio 将类 TXT 文本记谱规范（详见 [`docs_rule.md`](docs_rule.md
 ### 8. 移动端支持（Android APK / iOS 模板 / PWA）与三模式引擎
 - **共享前端 + 纯 C99 WASM 离线核（`tymp-core.wasm`，`262 KB`）**：在手机 Web Worker 中完整离线运行 AST 解析、`MusicXML 4.0` 导入导出（含 `fflate` 解压 `.mxl`）、`tympTools` 与**字节一致的纯 C99 SV2 `v196` `.svp` 导出**，搭配纯 TS 简谱 SVG 与 SMF MIDI 写入器。
 - **三模式自由切换**：
-  - **🟢 在线同步（`Hybrid`，推荐联网使用）**：本地 WASM 0 ms 即时解析 + `Documents/TympStudio` / OPFS / IndexedDB 持久化 + **按节点与工作区严格隔离的缓存/索引/补传队列** + `If-None-Match: *` 原子仅创建保护 + 单调 `revisionId` 补传确认 + 侧车元数据（歌词草稿/混音）与条件删除（`If-Match`）离线队列 + 三路冲突解决（修改冲突 / 同名新建冲突 / 删改冲突）+ 远端代理 AI / MS4 / SV2。
+  - **🟢 在线同步（`Hybrid`，原生 APK 首次启动默认）**：预置并默认选中 **`http://154.8.155.71:27865`**（连不上自动快速回退本地离线 WASM，登录页亦支持一键切离线单机）；本地 WASM 0 ms 即时解析 + `Documents/TympStudio` / OPFS / IndexedDB 持久化 + **按节点与工作区严格隔离的缓存/索引/补传队列** + `If-None-Match: *` 原子仅创建保护 + 单调 `revisionId` 补传确认 + 侧车元数据（歌词草稿/混音）与条件删除（`If-Match`）离线队列 + 三路冲突解决（修改冲突 / 同名新建冲突 / 删改冲突）+ 远端代理 AI / MS4 / SV2。
   - **🌐 远端直连（`Remote Direct`）**：直接读写远程服务器大曲库，支持勾选**本地 WASM 加速解析**（弱网省流量），且兼容 `--core none` 轻量无核服务端（自动回退本地 WASM 乐器目录与原始谱面解析）。
-  - **✈️ 离线单机（`Offline`，原生 APK 首次启动默认）**：完全脱机创作，内置 `tiantang_78_demo.tymp`（含中途 `|7/8` 拍号切换示例）。
+  - **✈️ 离线单机（`Offline`）**：完全脱机创作，内置 `tiantang_78_demo.tymp`（含中途 `|7/8` 拍号切换示例）。
 - **触控专有体验**：48 px 手机单行顶栏、`>=44 px` 触控目标、`MobileNotationKeypad` 专有简谱键盘（`1..7` 上滑 `'` / 下滑 `.`、`AUX-INS` 批量附加行盘、自然音阶和弦盘、`|7/8` 改拍号托盘、物理蓝牙键盘接入自动折叠）、双指锚点缩放、单指惯性平移、AndroidKeyStore AES-256-GCM 令牌加密存储与 SAF 原生文件导出。
 
 ---
@@ -127,20 +127,20 @@ Tymp Studio 将类 TXT 文本记谱规范（详见 [`docs_rule.md`](docs_rule.md
 
 **2. 启动并一键打印手机配对串（`--print-pair`）：**
 ```powershell
-# 家庭/工作室主机（密码鉴权，默认自动允许 Android/iOS 原生 Origin）
-.\dist\tymp-server.exe --listen 0.0.0.0:8765 --workspace D:\Scores `
+# 家庭/工作室主机（默认即监听 0.0.0.0:27865，非环回强制鉴权，自动允许 Android/iOS 原生 Origin）
+.\dist\tymp-server.exe --workspace D:\Scores `
   --password-hash "argon2id$v=19$..." `
-  --public-url https://music.example.com --name "工作室主机" --print-pair
+  --public-url http://154.8.155.71:27865 --name "默认服务端" --print-pair
 
 # 静态 Token 一键配对（--print-pair 会自动附带 &token=...）
-.\dist\tymp-server.exe --listen 0.0.0.0:8765 --workspace D:\Scores `
+.\dist\tymp-server.exe --listen 0.0.0.0:27865 --workspace D:\Scores `
   --token "tymp_你的随机令牌" `
-  --public-url https://music.example.com --name "工作室主机" --print-pair
+  --public-url http://154.8.155.71:27865 --name "默认服务端" --print-pair
 
-# 纯云端零依赖同步节点（禁用 C 核心探测与 AI 代理）
-./tymp-server-linux-amd64 --listen 127.0.0.1:8765 --workspace /srv/tymp-scores \
+# 纯云端零依赖同步节点（禁用 C 核心探测与 AI 代理；反代时可改为 127.0.0.1:27865）
+./tymp-server-linux-amd64 --listen 0.0.0.0:27865 --workspace /srv/tymp-scores \
   --core none --disable-ai --password-hash "$TYMP_PASSWORD_HASH" \
-  --public-url https://sync.example.com --print-pair
+  --public-url http://154.8.155.71:27865 --print-pair
 ```
 
 **3. 使用 JSON 配置文件启动（推荐常驻部署）：**
@@ -150,12 +150,12 @@ Tymp Studio 将类 TXT 文本记谱规范（详见 [`docs_rule.md`](docs_rule.md
 ```
 > 优先级：**命令行参数 > JSON 配置文件 > 环境变量**（`TYMP_LISTEN`、`TYMP_WORKSPACE`、`TYMP_PASSWORD_HASH`、`TYMP_API_TOKEN`、`TYMP_ALLOWED_ORIGINS`、`TYMP_PUBLIC_URL`、`TYMP_NODE_NAME`、`TYMP_CORE_DIR`、`TYMP_WEB_DIR`）。
 
-**4. HTTPS 配置（正式签名 Android APK 必需）：**
-- **Release 签名 APK** 在 WebView 层与 `network_security_config.xml` 双重强制公网/局域网使用 **HTTPS**（仅 `localhost` / `127.0.0.1` / `10.0.2.2` 在 Debug 开发包中允许明文 HTTP）。
-- **方案 ①（推荐）前置 Caddy / Nginx 反向代理**：参考 [`Caddyfile.example`](Caddyfile.example)，将 `127.0.0.1:8080` 改为 `127.0.0.1:8765`，启动 `tymp-server` 时加 `--secure-cookie`。
+**4. 明文白名单与 HTTPS 配置：**
+- **Release 签名 APK** 通过 `network_security_config.xml` 保持全局默认禁止明文 HTTP（`<base-config cleartextTrafficPermitted="false">`），**仅对本机调试地址（`localhost` / `127.0.0.1` / `10.0.2.2`）与默认服务端 `154.8.155.71` 放行 HTTP 直连**；接入其他公网地址仍需使用 **HTTPS**。
+- **方案 ①（推荐）前置 Caddy / Nginx 反向代理**：参考 [`Caddyfile.example`](Caddyfile.example)（默认反代 `127.0.0.1:27880`，托管 `tymp-server` 时改为 `127.0.0.1:27865` 并传 `--listen 127.0.0.1:27865 --secure-cookie`）。
 - **方案 ② 直接启用内置 TLS**（配合 `tailscale cert` / `mkcert` / Let's Encrypt 证书，无需反向代理）：
   ```bash
-  ./tymp-server-linux-amd64 --listen 0.0.0.0:8765 --workspace /srv/tymp-scores \
+  ./tymp-server-linux-amd64 --listen 0.0.0.0:27865 --workspace /srv/tymp-scores \
     --tls-cert /etc/tymp/fullchain.pem --tls-key /etc/tymp/privkey.pem \
     --password-hash "$TYMP_PASSWORD_HASH" --print-pair
   ```
@@ -267,13 +267,13 @@ tymp-studio/
 
 **2. 启动自托管 Web 工作站（服务器储存）：**
 ```powershell
-.\dist\tymp-studio-server.exe --serve 127.0.0.1:8080 --workspace .\sample_workspace --password 你的密码
+.\dist\tymp-studio-server.exe --serve 127.0.0.1:27880 --workspace .\sample_workspace --password 你的密码
 ```
 如需开放远程访问并允许 AI 全权限模式（公网部署请务必前置 Caddy/Nginx HTTPS 并加 `--secure-cookie`，参考 [`Caddyfile.example`](Caddyfile.example)）：
 ```powershell
-.\dist\tymp-studio-server.exe --serve 0.0.0.0:8080 --workspace D:\Scores --password 你的密码 --allow-ai-full-access --secure-cookie
+.\dist\tymp-studio-server.exe --serve 0.0.0.0:27880 --workspace D:\Scores --password 你的密码 --allow-ai-full-access --secure-cookie
 ```
-启动后浏览器访问 `http://127.0.0.1:8080` 即可使用。
+启动后浏览器访问 `http://127.0.0.1:27880` 即可使用。
 
 > **提示**：可使用 `--hash-password "你的密码"` 预先生成 Argon2id 哈希，通过 `--password-hash` 或环境变量 `TYMP_PASSWORD_HASH` 传入，避免明文密码出现在命令行历史中。
 
@@ -328,11 +328,11 @@ Linux / macOS 用户可直接使用根目录 [`Makefile`](Makefile)：`make all`
 
 ## 常用 CLI 参数
 
-### `tymp-server`（轻量无头服务端，默认端口 `:8765`）
+### `tymp-server`（轻量无头服务端，默认监听 `0.0.0.0:27865`）
 
 | 参数 | 环境变量 | 说明 |
 |---|---|---|
-| `--listen <addr>` | `TYMP_LISTEN` | 监听地址（默认 `127.0.0.1:8765`，支持 `:8765` / `0.0.0.0:8765`） |
+| `--listen <addr>` | `TYMP_LISTEN` | 监听地址（默认 **`0.0.0.0:27865`**，支持 `127.0.0.1:27865` / `:27865`；非环回强制要求鉴权） |
 | `--config <path>` | `TYMP_CONFIG` | JSON 配置文件路径（参考 [`tymp-server.example.json`](tymp-server.example.json)） |
 | `--workspace <dir>` | `TYMP_WORKSPACE` | `.tymp` 工作区根目录 |
 | `--core <dir>` | `TYMP_CORE_DIR` | 可选 C99 核心目录（填 `none` 进入纯零核心同步模式） |
@@ -353,7 +353,7 @@ Linux / macOS 用户可直接使用根目录 [`Makefile`](Makefile)：`make all`
 
 | 参数 | 环境变量 | 说明 |
 |---|---|---|
-| `--serve <addr>` | — | 启动 Web HTTP/WS 服务（如 `127.0.0.1:8080` 或 `:8080`） |
+| `--serve <addr>` | — | 启动 Web HTTP/WS 服务（默认 `127.0.0.1:27880`，支持 `:27880` / `0.0.0.0:27880`） |
 | `--workspace <dir>` | — | `.tymp` 工作区根目录（默认 `./sample_workspace`） |
 | `--core <dir>` | — | C 核心二进制目录（默认自动探测 `./core`） |
 | `--password <str>` | `TYMP_PASSWORD` | Web 登录密码 |
