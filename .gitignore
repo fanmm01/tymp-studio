@@ -1,0 +1,25 @@
+# Binaries & build outputs
+core/*.exe
+core/*.o
+core/*.a
+dist/
+build/bin/
+*.exe
+*.out
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Runtime / user data
+.tymp-history/
+.tymp-audit.jsonl
+config.local.yaml
+*.tmp.*
+opt/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/

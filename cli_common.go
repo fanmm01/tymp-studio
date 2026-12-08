@@ -1,0 +1,180 @@
+package main
+
+import (
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+	"tymp-studio/internal/app"
+	"tymp-studio/internal/auth"
+	"tymp-studio/internal/mcp"
+	"tymp-studio/internal/server"
+)
+
+type cliFlags struct {
+	serveAddr         string
+	workspaceDir      string
+	coreDir           string
+	ms4Path           string
+	sfPath            string
+	sv2BridgeDir      string
+	agyPath           string
+	password          string
+	passwordHash      string
+	apiToken          string
+	allowedOrigins    string
+	secureCookie      bool
+	unsafeNoAuth      bool
+	allowAIFullAccess bool
+	hashPass          string
+	// MCP mode flags
+	mcpMode     bool
+	mcpPerm     string
+	mcpTurnID   string
+	stagingURL  string
+	sv2AutoPush bool
+}
+
+func parseFlags() cliFlags {
+	var f cliFlags
+	flag.StringVar(&f.serveAddr, "serve", "", "Start Web workstation HTTP/WS server (e.g. 127.0.0.1:8080 or :8080)")
+	flag.StringVar(&f.workspaceDir, "workspace", "./sample_workspace", "Workspace root directory for .tymp storage")
+	flag.StringVar(&f.coreDir, "core", "", "Directory containing compiled C core binaries")
+	flag.StringVar(&f.ms4Path, "musescore", "", "Path to MuseScore4 executable (auto-detected if empty)")
+	flag.StringVar(&f.sfPath, "soundfont", "", "Path to SoundFont .sf2/.sf3 file (auto-detects MS Basic.sf3)")
+	flag.StringVar(&f.sv2BridgeDir, "sv2-bridge", "", "Path to sv2-realtime-bridge v2.0 directory")
+	flag.StringVar(&f.agyPath, "agy", "", "Path to Antigravity agy CLI executable")
+	flag.StringVar(&f.password, "password", os.Getenv("TYMP_PASSWORD"), "Web login password (or set TYMP_PASSWORD)")
+	flag.StringVar(&f.passwordHash, "password-hash", os.Getenv("TYMP_PASSWORD_HASH"), "Pre-computed Argon2id password hash")
+	flag.StringVar(&f.apiToken, "token", os.Getenv("TYMP_API_TOKEN"), "Static Bearer API token (or set TYMP_API_TOKEN)")
+	flag.StringVar(&f.allowedOrigins, "allowed-origins", "", "Comma-separated allowed WebSocket origins")
+	flag.BoolVar(&f.secureCookie, "secure-cookie", false, "Set Secure flag on session cookie (enable behind HTTPS)")
+	flag.BoolVar(&f.unsafeNoAuth, "unsafe-no-auth", false, "Explicitly allow unauthenticated non-loopback binding")
+	flag.BoolVar(&f.allowAIFullAccess, "allow-ai-full-access", false, "Allow host-unrestricted AI permission tier (requires secondary password elevation)")
+	flag.StringVar(&f.hashPass, "hash-password", "", "Print Argon2id hash for given password and exit")
+	flag.BoolVar(&f.mcpMode, "mcp", false, "Run built-in stdio MCP server (used internally by agy)")
+	flag.StringVar(&f.mcpPerm, "permission", "patch-review", "AI permission tier for --mcp mode")
+	flag.StringVar(&f.mcpTurnID, "turn-id", "", "AI turn ID for --mcp mode")
+	flag.StringVar(&f.stagingURL, "staging-url", "", "Internal staging URL for --mcp proposals")
+	flag.BoolVar(&f.sv2AutoPush, "sv2-auto-push", false, "Allow autonomous SV2 bridge push inside --mcp")
+	flag.Parse()
+	return f
+}
+
+func runSharedCLI(f cliFlags) (handled bool, code int) {
+	if f.hashPass != "" {
+		h, err := auth.HashPassword(f.hashPass)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return true, 1
+		}
+		fmt.Println(h)
+		return true, 0
+	}
+	if f.mcpMode {
+		err := mcp.RunStdio(mcp.ServerOptions{
+			WorkspaceDir: f.workspaceDir,
+			CoreDir:      f.coreDir,
+			Permission:   f.mcpPerm,
+			TurnID:       f.mcpTurnID,
+			StagingURL:   f.stagingURL,
+			Token:        os.Getenv("TYMP_MCP_TOKEN"),
+			Sv2AutoPush:  f.sv2AutoPush,
+		})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "tymp-mcp error:", err)
+			return true, 1
+		}
+		return true, 0
+	}
+	return false, 0
+}
+
+func runHTTPServer(f cliFlags) int {
+	addr := f.serveAddr
+	if addr == "" {
+		addr = "127.0.0.1:8080"
+	}
+	passHash := f.passwordHash
+	if passHash == "" && f.password != "" {
+		var err error
+		passHash, err = auth.HashPassword(f.password)
+		if err != nil {
+			log.Fatalf("hash password failed: %v", err)
+		}
+	}
+	tokHash := ""
+	if f.apiToken != "" {
+		tokHash = auth.HashToken(f.apiToken)
+	}
+	authEnabled := passHash != "" || tokHash != ""
+	var origins []string
+	for _, o := range strings.Split(f.allowedOrigins, ",") {
+		if t := strings.TrimSpace(o); t != "" {
+			origins = append(origins, t)
+		}
+	}
+	svc, err := app.NewService(app.Options{
+		WorkspaceDir:      f.workspaceDir,
+		CoreDir:           f.coreDir,
+		MuseScore4Path:    f.ms4Path,
+		SoundFontPath:     f.sfPath,
+		Sv2BridgeDir:      f.sv2BridgeDir,
+		AgyPath:           f.agyPath,
+		AllowAIFullAccess: f.allowAIFullAccess,
+		IsDesktop:         false,
+		AuthConfig: auth.Config{
+			Enabled:           authEnabled,
+			PasswordHash:      passHash,
+			APITokenSHA256:    tokHash,
+			AllowedOrigins:    origins,
+			SecureCookie:      f.secureCookie,
+			AllowAIFullAccess: f.allowAIFullAccess,
+			BindAddr:          addr,
+			UnsafeNoAuth:      f.unsafeNoAuth,
+		},
+	})
+	if err != nil {
+		log.Fatalf("startup rejected: %v", err)
+	}
+	defer svc.Close()
+
+	// Derive local loopback callback URL for --mcp proposals
+	cbAddr := addr
+	if strings.HasPrefix(cbAddr, ":") {
+		cbAddr = "127.0.0.1" + cbAddr
+	} else if strings.HasPrefix(cbAddr, "0.0.0.0:") {
+		cbAddr = "127.0.0.1:" + strings.TrimPrefix(cbAddr, "0.0.0.0:")
+	}
+	svc.AI.SetStagingBaseURL("http://" + cbAddr)
+
+	hs := server.New(svc, frontendFS())
+	defer hs.Close()
+
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           hs.Handler(),
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+	go func() {
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+		<-sig
+		_ = srv.Close()
+	}()
+
+	info := svc.GetSystemInfo()
+	log.Printf("Tymp Studio Web Workstation listening on http://%s", cbAddr)
+	log.Printf("  workspace=%s  auth=%v  ai_full_access=%v  ms4=%v  sf=%v  agy=%v  svp_c99=%v",
+		info.WorkspaceRoot, info.AuthEnabled, info.AllowAIFullAccess,
+		info.Capabilities.HasMuseScore4, info.SoundFont.Found, info.AI.HasAgy, info.Capabilities.HasSvpC)
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatalf("http server error: %v", err)
+	}
+	return 0
+}

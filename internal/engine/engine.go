@@ -1,0 +1,427 @@
+package engine
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Engine struct {
+	coreDir string
+
+	mu     sync.Mutex
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	stdout *bufio.Reader
+
+	instOnce sync.Once
+	instJSON json.RawMessage
+	instErr  error
+}
+
+type NewScoreSpec struct {
+	Title       string           `json:"title"`
+	Author      string           `json:"author"`
+	Key         string           `json:"key"`     // e.g. "C", "G", "#Fm"
+	Beats       int              `json:"beats"`   // e.g. 4
+	BeatType    int              `json:"beatType"` // e.g. 4
+	Tempo       float64          `json:"tempo"`   // e.g. 120
+	Accu        int              `json:"accu"`    // cols per quarter, default 4
+	Measures    int              `json:"measures"` // ruler width in measures, default 16
+	Harmonies   int              `json:"harmonies"`
+	MelodyOct   int              `json:"melodyOct"`
+	Tuning      [6]string        `json:"tuning"` // empty => standard E2..E4
+	Instruments []NewInstSpec    `json:"instruments"`
+}
+
+type NewInstSpec struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Program int    `json:"program"`
+	Octave  int    `json:"octave"`
+}
+
+func binName(base string) string {
+	if runtime.GOOS == "windows" {
+		return base + ".exe"
+	}
+	return base
+}
+
+func FindCoreDir(hint string) string {
+	candidates := []string{hint}
+	if exe, err := os.Executable(); err == nil {
+		ed := filepath.Dir(exe)
+		candidates = append(candidates,
+			filepath.Join(ed, "core"),
+			filepath.Join(ed, "..", "core"),
+			filepath.Join(ed, "..", "..", "core"),
+		)
+	}
+	if wd, err := os.Getwd(); err == nil {
+		candidates = append(candidates,
+			filepath.Join(wd, "core"),
+			filepath.Join(wd, "..", "core"),
+			filepath.Join(wd, "..", "..", "core"),
+		)
+	}
+	for _, c := range candidates {
+		if c == "" {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(c, binName("tymp2musicxml"))); err == nil {
+			abs, err := filepath.Abs(c)
+			if err == nil {
+				return abs
+			}
+			return c
+		}
+	}
+	return hint
+}
+
+func New(coreDir string) *Engine {
+	return &Engine{coreDir: FindCoreDir(coreDir)}
+}
+
+func (e *Engine) BinPath(base string) string {
+	return filepath.Join(e.coreDir, binName(base))
+}
+
+func (e *Engine) startDaemonLocked() error {
+	if e.cmd != nil && e.cmd.Process != nil {
+		return nil
+	}
+	exe := e.BinPath("tymp2musicxml")
+	if _, err := os.Stat(exe); err != nil {
+		return fmt.Errorf("missing C core binary %s: %w", exe, err)
+	}
+	cmd := exec.Command(exe, "-daemon")
+	hideWindow(cmd)
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		in.Close()
+		return err
+	}
+	cmd.Stderr = io.Discard
+	if err := cmd.Start(); err != nil {
+		in.Close()
+		return err
+	}
+	e.cmd = cmd
+	e.stdin = in
+	e.stdout = bufio.NewReaderSize(out, 1<<20)
+	return nil
+}
+
+func (e *Engine) resetDaemonLocked() {
+	if e.stdin != nil {
+		_ = e.stdin.Close()
+		e.stdin = nil
+	}
+	if e.cmd != nil {
+		if e.cmd.Process != nil {
+			_ = e.cmd.Process.Kill()
+		}
+		_ = e.cmd.Wait()
+		e.cmd = nil
+	}
+	e.stdout = nil
+}
+
+func (e *Engine) Close() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.stdin != nil {
+		_, _ = io.WriteString(e.stdin, "-1 0\n")
+	}
+	e.resetDaemonLocked()
+}
+
+// ParseAST sends raw UTF-8 .tymp text to the persistent C daemon and returns raw JSON AST.
+func (e *Engine) ParseAST(ctx context.Context, text string, nolyrics bool) (json.RawMessage, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := e.startDaemonLocked(); err != nil {
+			return nil, err
+		}
+		nl := 0
+		if nolyrics {
+			nl = 1
+		}
+		raw := []byte(text)
+		hdr := fmt.Sprintf("%d %d\n", len(raw), nl)
+
+		type resp struct {
+			line []byte
+			err  error
+		}
+		ch := make(chan resp, 1)
+		go func() {
+			if _, err := io.WriteString(e.stdin, hdr); err != nil {
+				ch <- resp{err: err}
+				return
+			}
+			if len(raw) > 0 {
+				if _, err := e.stdin.Write(raw); err != nil {
+					ch <- resp{err: err}
+					return
+				}
+			}
+			line, err := e.stdout.ReadBytes('\n')
+			ch <- resp{line: line, err: err}
+		}()
+
+		timer := time.NewTimer(5 * time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			e.resetDaemonLocked()
+			return nil, ctx.Err()
+		case <-timer.C:
+			e.resetDaemonLocked()
+			return nil, errors.New("C core AST parse timed out")
+		case r := <-ch:
+			timer.Stop()
+			if r.err != nil {
+				e.resetDaemonLocked()
+				if attempt == 0 {
+					continue
+				}
+				return nil, fmt.Errorf("C core daemon failed: %w", r.err)
+			}
+			trimmed := bytes.TrimSpace(r.line)
+			if len(trimmed) == 0 || trimmed[0] != '{' {
+				e.resetDaemonLocked()
+				return nil, fmt.Errorf("invalid AST response from C core")
+			}
+			return json.RawMessage(trimmed), nil
+		}
+	}
+	return nil, errors.New("C core daemon failed after retry")
+}
+
+func (e *Engine) ListInstruments() (json.RawMessage, error) {
+	e.instOnce.Do(func() {
+		cmd := exec.Command(e.BinPath("tymp2musicxml"), "-list-instruments")
+		hideWindow(cmd)
+		out, err := cmd.Output()
+		if err != nil {
+			e.instErr = err
+			return
+		}
+		e.instJSON = json.RawMessage(bytes.TrimSpace(out))
+	})
+	return e.instJSON, e.instErr
+}
+
+func (e *Engine) ExportMusicXML(ctx context.Context, srcPath, dstPath string, nolyrics, dumpExpanded, verbose bool) (string, error) {
+	args := []string{srcPath, dstPath}
+	if nolyrics {
+		args = append(args, "-nolyrics")
+	}
+	if !dumpExpanded {
+		args = append(args, "-nodump")
+	}
+	if verbose {
+		args = append(args, "-v")
+	}
+	cmd := exec.CommandContext(ctx, e.BinPath("tymp2musicxml"), args...)
+	hideWindow(cmd)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return stderr.String(), fmt.Errorf("tymp2musicxml failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
+	}
+	return stderr.String(), nil
+}
+
+func (e *Engine) ImportMusicXML(ctx context.Context, xmlPath, outTymp string, parts string) (string, error) {
+	args := []string{xmlPath, outTymp}
+	if strings.TrimSpace(parts) != "" {
+		args = append(args, "-p", strings.TrimSpace(parts))
+	}
+	cmd := exec.CommandContext(ctx, e.BinPath("musicxml2tymp"), args...)
+	hideWindow(cmd)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Run(); err != nil {
+		return out.String(), fmt.Errorf("musicxml2tymp failed: %w (%s)", err, strings.TrimSpace(out.String()))
+	}
+	return out.String(), nil
+}
+
+// RunTool executes tympTools subcommand against in-memory text (via temp file) and returns the updated .tymp text.
+func (e *Engine) RunToolOnText(ctx context.Context, content string, subcmd string, extraArgs ...string) (string, string, error) {
+	tmpDir, err := os.MkdirTemp("", "tymptool-*")
+	if err != nil {
+		return "", "", err
+	}
+	defer os.RemoveAll(tmpDir)
+	inF := filepath.Join(tmpDir, "in.tymp")
+	outF := filepath.Join(tmpDir, "out.tymp")
+	if err := os.WriteFile(inF, []byte(content), 0o644); err != nil {
+		return "", "", err
+	}
+	args := append([]string{subcmd, inF}, extraArgs...)
+	args = append(args, "-o", outF)
+	cmd := exec.CommandContext(ctx, e.BinPath("tympTools"), args...)
+	hideWindow(cmd)
+	var logBuf bytes.Buffer
+	cmd.Stdout = &logBuf
+	cmd.Stderr = &logBuf
+	if err := cmd.Run(); err != nil {
+		return "", logBuf.String(), fmt.Errorf("tympTools %s failed: %w (%s)", subcmd, err, strings.TrimSpace(logBuf.String()))
+	}
+	b, err := os.ReadFile(outF)
+	if err != nil {
+		return "", logBuf.String(), err
+	}
+	return string(b), strings.TrimSpace(logBuf.String()), nil
+}
+
+// GenerateNewScore builds a clean, spec-compliant .tymp template matching rule.md & newfileMaker_full0_1.
+func GenerateNewScore(spec NewScoreSpec) string {
+	if strings.TrimSpace(spec.Title) == "" {
+		spec.Title = "Untitled Score"
+	}
+	if strings.TrimSpace(spec.Author) == "" {
+		spec.Author = "Composer"
+	}
+	if strings.TrimSpace(spec.Key) == "" {
+		spec.Key = "C"
+	}
+	if spec.Beats <= 0 {
+		spec.Beats = 4
+	}
+	if spec.BeatType <= 0 {
+		spec.BeatType = 4
+	}
+	if spec.Tempo <= 0 {
+		spec.Tempo = 120
+	}
+	if spec.Accu <= 0 {
+		spec.Accu = 4
+	}
+	if spec.Measures <= 0 {
+		spec.Measures = 16
+	}
+	if spec.MelodyOct <= 0 || spec.MelodyOct > 8 {
+		spec.MelodyOct = 4
+	}
+	std := [6]string{"E2", "A2", "D3", "G3", "B3", "E4"}
+	for i := 0; i < 6; i++ {
+		if strings.TrimSpace(spec.Tuning[i]) == "" {
+			spec.Tuning[i] = std[i]
+		}
+	}
+	if len(spec.Instruments) == 0 {
+		spec.Instruments = []NewInstSpec{{ID: "PNO", Name: "Acoustic Grand Piano", Program: 1, Octave: 4}}
+	}
+
+	gt := fmt.Sprintf("&gt: {a=%s,b=%s,c=%s,d=%s,e=%s,f=%s}",
+		spec.Tuning[0], spec.Tuning[1], spec.Tuning[2], spec.Tuning[3], spec.Tuning[4], spec.Tuning[5])
+	tempoStr := fmt.Sprintf("%g", spec.Tempo)
+	firstHead := fmt.Sprintf("{ |%d/%d |=%s |vb%s %s}", spec.Beats, spec.BeatType, spec.Key, tempoStr, gt)
+
+	chaBef := 64
+	if len(firstHead)+2 > chaBef {
+		chaBef = ((len(firstHead) + 5) / 4) * 4
+	}
+	for i, ins := range spec.Instruments {
+		oct := ins.Octave
+		if oct <= 0 {
+			oct = 4
+		}
+		h := fmt.Sprintf("(Accomponiment#%d:%s<%s; >%d", i, ins.ID, ins.Name, oct)
+		if len(h)+2 > chaBef {
+			chaBef = ((len(h) + 5) / 4) * 4
+		}
+	}
+	pad := func(h, m string) string {
+		if len(h) < chaBef {
+			h += strings.Repeat(" ", chaBef-len(h))
+		}
+		return h + "||" + m + "\n"
+	}
+
+	beatCols := spec.Accu * 4 / spec.BeatType
+	if beatCols < 1 {
+		beatCols = 1
+	}
+	var ruler strings.Builder
+	for m := 0; m < spec.Measures; m++ {
+		for b := 0; b < spec.Beats; b++ {
+			if b == 0 {
+				ruler.WriteByte('|')
+			} else {
+				ruler.WriteByte('.')
+			}
+			for k := 1; k < beatCols; k++ {
+				ruler.WriteByte(' ')
+			}
+		}
+	}
+	rulerStr := ruler.String()
+
+	var instNames []string
+	for _, ins := range spec.Instruments {
+		instNames = append(instNames, ins.ID)
+	}
+
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("%s by %s\n", spec.Title, spec.Author))
+	sb.WriteString(fmt.Sprintf("instruments: %s\n", strings.Join(instNames, ", ")))
+	sb.WriteString(pad("#timestamp:", rulerStr))
+	sb.WriteString(pad(firstHead, ""))
+	sb.WriteString(pad("chords,eg.C,Am,Bmin7:", ""))
+	sb.WriteString(pad("", ""))
+	sb.WriteString(pad(fmt.Sprintf("/*LV.pitch range of 1st note:*/ >%d", spec.MelodyOct), ""))
+	sb.WriteString(pad("/*lyrics*/", ""))
+	for h := 0; h < spec.Harmonies; h++ {
+		sb.WriteString(pad("", ""))
+		sb.WriteString(pad("[/*Harmony*/", ""))
+		sb.WriteString(pad("/*lyrics*/", ""))
+	}
+	sb.WriteString(pad("#timestamp:", rulerStr))
+	for i, ins := range spec.Instruments {
+		oct := ins.Octave
+		if oct <= 0 {
+			oct = 4
+		}
+		id := ins.ID
+		if id == "" {
+			id = fmt.Sprintf("INST%d", i+1)
+		}
+		name := ins.Name
+		if name == "" {
+			name = id
+		}
+		h := fmt.Sprintf("(Accomponiment#%d:%s<%s; >%d", i, id, name, oct)
+		sb.WriteString(pad("", ""))
+		sb.WriteString(pad(h, ""))
+		sb.WriteString(pad("", ""))
+		if i != 0 && i%5 == 0 {
+			sb.WriteString(pad("#timestamp:", rulerStr))
+		}
+	}
+	sb.WriteString(pad("}", ""))
+	return sb.String()
+}

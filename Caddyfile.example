@@ -1,0 +1,20 @@
+# Tymp Studio Web Workstation HTTPS Reverse Proxy Template (Caddy)
+# Replace studio.example.com with your domain or Tailscale MagicDNS hostname.
+studio.example.com {
+    encode gzip zstd
+
+    # Stream SoundFont (.sf3) & WAV audio smoothly with range support
+    reverse_proxy 127.0.0.1:8080 {
+        header_up Host {host}
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-For {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+        flush_interval -1
+    }
+
+    header {
+        X-Content-Type-Options nosniff
+        X-Frame-Options SAMEORIGIN
+        Referrer-Policy strict-origin-when-cross-origin
+    }
+}

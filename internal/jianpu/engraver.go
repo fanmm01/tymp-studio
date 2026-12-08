@@ -1,0 +1,602 @@
+package jianpu
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"encoding/xml"
+	"fmt"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+// Subset of C core JSON AST needed for crisp A4 vector Jianpu engraving.
+type AstDoc struct {
+	Works    []AstWork    `json:"works"`
+	TimeSegs []AstTimeSeg `json:"timeSegs"`
+	Voices   []AstVoice   `json:"voices"`
+	Chords   []AstChord   `json:"chords"`
+}
+
+type AstWork struct {
+	Index      int    `json:"index"`
+	Title      string `json:"title"`
+	Author     string `json:"author"`
+	MaxCol     int    `json:"maxCol"`
+	MaxMeasure int    `json:"maxMeasure"`
+}
+
+type AstTimeSeg struct {
+	Work        int     `json:"work"`
+	StartCol    int     `json:"startCol"`
+	MeasureBase int     `json:"measureBase"`
+	MCols       int     `json:"mcols"`
+	Beats       int     `json:"beats"`
+	BeatType    int     `json:"beatType"`
+	Accu        int     `json:"accu"`
+	Fifths      int     `json:"fifths"`
+	IsMinor     bool    `json:"isMinor"`
+	Tempo       float64 `json:"tempo"`
+}
+
+type AstVoice struct {
+	Index      int       `json:"index"`
+	ID         string    `json:"id"`
+	NameEn     string    `json:"nameEn"`
+	NameZh     string    `json:"nameZh"`
+	WorkIdx    int       `json:"workIdx"`
+	IsMelody   bool      `json:"isMelody"`
+	IsHarmony  bool      `json:"isHarmony"`
+	IsAccomp   bool      `json:"isAccomp"`
+	Kind       int       `json:"kind"`
+	OctaveBase int       `json:"octaveBase"`
+	Notes      []AstNote `json:"notes"`
+}
+
+type AstNote struct {
+	Col       int     `json:"col"`
+	Dur       int     `json:"dur"`
+	DurNum    int     `json:"durNum"`
+	DurDen    int     `json:"durDen"`
+	Step      string  `json:"step"`
+	Alter     int     `json:"alter"`
+	Octave    int     `json:"octave"`
+	Degree    int     `json:"degree"`
+	IsRest    bool    `json:"isRest"`
+	IsChord   bool    `json:"isChord"`
+	TmActual  int     `json:"tmActual"`
+	TmNormal  int     `json:"tmNormal"`
+	TupletPos int     `json:"tupletPos"`
+	TieStart  bool    `json:"tieStart"`
+	TieStop   bool    `json:"tieStop"`
+	TieLyric  bool    `json:"tieLyric"`
+	Lyric     *string `json:"lyric"`
+}
+
+type AstChord struct {
+	Work   int    `json:"work"`
+	Col    int    `json:"col"`
+	Raw    string `json:"raw"`
+	IsNone bool   `json:"isNone"`
+}
+
+type Options struct {
+	WorkIdx        int   `json:"workIdx"`
+	VoiceIndices   []int `json:"voiceIndices,omitempty"` // empty => vocals or first 4 voices
+	MeasuresPerRow int   `json:"measuresPerRow"`         // default 4
+	ShowChords     bool  `json:"showChords"`
+	ShowLyrics     bool  `json:"showLyrics"`
+}
+
+type Result struct {
+	Pages []string `json:"pages"` // A4 SVG strings (viewBox 0 0 794 1123)
+	HTML  string   `json:"html"`  // print-ready standalone HTML document
+}
+
+func escXML(s string) string {
+	var b bytes.Buffer
+	_ = xml.EscapeText(&b, []byte(s))
+	return b.String()
+}
+
+func keyLabel(fifths int, isMinor bool) string {
+	maj := [15]string{"bC", "bG", "bD", "bA", "bE", "bB", "F", "C", "G", "D", "A", "E", "B", "#F", "#C"}
+	idx := fifths + 7
+	if idx < 0 {
+		idx = 0
+	}
+	if idx > 14 {
+		idx = 14
+	}
+	k := maj[idx]
+	if isMinor {
+		return "1=" + k + " (小调)"
+	}
+	return "1=" + k
+}
+
+func keyRootAlter(fifths int, step byte) int {
+	sharp := "FCGDAEB"
+	flat := "BEADGCF"
+	if fifths > 0 {
+		for i := 0; i < fifths && i < 7; i++ {
+			if sharp[i] == step {
+				return 1
+			}
+		}
+	} else if fifths < 0 {
+		for i := 0; i < -fifths && i < 7; i++ {
+			if flat[i] == step {
+				return -1
+			}
+		}
+	}
+	return 0
+}
+
+func stepIdx(step string) int {
+	if len(step) == 0 {
+		return 0
+	}
+	switch step[0] {
+	case 'C':
+		return 0
+	case 'D':
+		return 1
+	case 'E':
+		return 2
+	case 'F':
+		return 3
+	case 'G':
+		return 4
+	case 'A':
+		return 5
+	case 'B':
+		return 6
+	}
+	return 0
+}
+
+func keyRootStepIdx(fifths int) int {
+	// C=0, G=4, D=1, A=5, E=2, B=6, F=3
+	return ((fifths * 4) % 7 + 7) % 7
+}
+
+// RenderSVG generates paginated A4 vector Jianpu (简谱) SVG pages from C core JSON AST.
+func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
+	var doc AstDoc
+	if err := json.Unmarshal(astRaw, &doc); err != nil {
+		return nil, err
+	}
+	if opts.MeasuresPerRow <= 0 {
+		opts.MeasuresPerRow = 4
+	}
+	w := AstWork{Title: "Untitled", MaxMeasure: 1, MaxCol: 16}
+	if opts.WorkIdx >= 0 && opts.WorkIdx < len(doc.Works) {
+		w = doc.Works[opts.WorkIdx]
+	}
+	seg := AstTimeSeg{MCols: 16, Beats: 4, BeatType: 4, Accu: 4, Tempo: 120}
+	for _, ts := range doc.TimeSegs {
+		if ts.Work == opts.WorkIdx {
+			seg = ts
+			break
+		}
+	}
+	if seg.MCols <= 0 {
+		seg.MCols = 16
+	}
+	if seg.Tempo <= 0 {
+		seg.Tempo = 120
+	}
+
+	// Select voices
+	var voices []AstVoice
+	if len(opts.VoiceIndices) > 0 {
+		want := map[int]bool{}
+		for _, vi := range opts.VoiceIndices {
+			want[vi] = true
+		}
+		for _, v := range doc.Voices {
+			if v.WorkIdx == opts.WorkIdx && want[v.Index] {
+				voices = append(voices, v)
+			}
+		}
+	} else {
+		for _, v := range doc.Voices {
+			if v.WorkIdx == opts.WorkIdx && (v.IsMelody || v.IsHarmony) {
+				voices = append(voices, v)
+			}
+		}
+		if len(voices) == 0 {
+			for _, v := range doc.Voices {
+				if v.WorkIdx == opts.WorkIdx && len(voices) < 4 {
+					voices = append(voices, v)
+				}
+			}
+		}
+	}
+	if len(voices) == 0 {
+		voices = append(voices, AstVoice{ID: "P0", NameZh: "旋律"})
+	}
+
+	// Sort each voice notes by (col, isChord)
+	for vi := range voices {
+		sort.SliceStable(voices[vi].Notes, func(i, j int) bool {
+			if voices[vi].Notes[i].Col != voices[vi].Notes[j].Col {
+				return voices[vi].Notes[i].Col < voices[vi].Notes[j].Col
+			}
+			return !voices[vi].Notes[i].IsChord && voices[vi].Notes[j].IsChord
+		})
+	}
+
+	totalMeasures := w.MaxMeasure
+	if totalMeasures < 1 {
+		totalMeasures = 1
+	}
+
+	const (
+		pageW      = 794.0
+		pageH      = 1123.0
+		marginL    = 52.0
+		marginR    = 38.0
+		marginTop  = 44.0
+		marginBot  = 46.0
+		labelW     = 58.0
+		staffH     = 56.0
+		chordRowH  = 18.0
+		sysGap     = 26.0
+	)
+	contentW := pageW - marginL - marginR - labelW
+	sysH := float64(len(voices))*staffH + sysGap
+	if opts.ShowChords {
+		sysH += chordRowH
+	}
+	rootSI := keyRootStepIdx(seg.Fifths)
+
+	var pages []string
+	var cur strings.Builder
+	pageNo := 0
+	y := 0.0
+
+	startPage := func() {
+		pageNo++
+		cur.Reset()
+		cur.WriteString(fmt.Sprintf(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %.0f %.0f" width="210mm" height="297mm" style="background:#ffffff;font-family:'Noto Sans SC','Microsoft YaHei','PingFang SC',sans-serif">`, pageW, pageH))
+		cur.WriteString(`<defs><style>.jp-num{font-family:'JetBrains Mono','Consolas','Noto Sans SC',monospace;font-weight:600;fill:#111827}.jp-lyr{font-size:11px;fill:#1f2937}.jp-chd{font-family:'Inter','Segoe UI',sans-serif;font-size:10.5px;font-weight:700;fill:#374151}.jp-meta{font-size:12px;fill:#374151}.jp-bar{stroke:#111827;stroke-width:1.1}.jp-ul{stroke:#111827;stroke-width:1.15;stroke-linecap:square}.jp-tie{fill:none;stroke:#111827;stroke-width:1}</style></defs>`)
+		if pageNo == 1 {
+			cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="72" text-anchor="middle" font-size="24" font-weight="700" fill="#111827">%s</text>`, pageW/2, escXML(w.Title)))
+			if strings.TrimSpace(w.Author) != "" {
+				cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="96" text-anchor="end" class="jp-meta">%s</text>`, pageW-marginR, escXML(w.Author)))
+			}
+			cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="98" class="jp-meta" font-weight="600">%s   %d/%d   ♩=%.0f</text>`,
+				marginL, escXML(keyLabel(seg.Fifths, seg.IsMinor)), seg.Beats, seg.BeatType, seg.Tempo))
+			y = 122.0
+		} else {
+			cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="34" text-anchor="middle" font-size="11" fill="#6b7280">%s</text>`, pageW/2, escXML(w.Title)))
+			y = marginTop + 14
+		}
+	}
+	finishPage := func() {
+		cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" font-size="10.5" fill="#6b7280">— %d —</text></svg>`,
+			pageW/2, pageH-22, pageNo))
+		pages = append(pages, cur.String())
+	}
+
+	startPage()
+	mpr := opts.MeasuresPerRow
+	for mStart := 0; mStart < totalMeasures; mStart += mpr {
+		if y+sysH > pageH-marginBot {
+			finishPage()
+			startPage()
+		}
+		mEnd := mStart + mpr
+		if mEnd > totalMeasures {
+			mEnd = totalMeasures
+		}
+		nColsInSys := (mEnd - mStart) * seg.MCols
+		colW := contentW / float64(mpr*seg.MCols)
+		if mEnd-mStart < mpr && mStart > 0 {
+			// Stretch short final system gently up to 1.25x for balanced engraving
+			stretched := contentW / float64(nColsInSys)
+			if stretched < colW*1.25 {
+				colW = stretched
+			}
+		}
+		sysX := marginL + labelW
+		sysW := colW * float64(nColsInSys)
+
+		// Measure number tag
+		cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" font-size="9.5" fill="#6b7280">%d</text>`,
+			sysX+2, y+9, mStart+1))
+
+		// Chords strip
+		staffBaseY := y + 12
+		if opts.ShowChords {
+			cLo := mStart * seg.MCols
+			cHi := mEnd * seg.MCols
+			for _, ch := range doc.Chords {
+				if ch.Work != opts.WorkIdx || ch.IsNone || ch.Col < cLo || ch.Col >= cHi {
+					continue
+				}
+				cx := sysX + float64(ch.Col-cLo)*colW + 4
+				cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" class="jp-chd">%s</text>`, cx, y+13, escXML(ch.Raw)))
+			}
+			staffBaseY += chordRowH
+		}
+
+		// Multi-voice left bracket
+		if len(voices) > 1 {
+			topY := staffBaseY + 6
+			botY := staffBaseY + float64(len(voices)-1)*staffH + 26
+			cur.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" stroke="#111827" stroke-width="2"/>`,
+				sysX-4, topY, sysX-4, botY))
+		}
+
+		cLo := mStart * seg.MCols
+		cHi := mEnd * seg.MCols
+		for vi, v := range voices {
+			vy := staffBaseY + float64(vi)*staffH
+			noteY := vy + 22
+			lbl := v.NameZh
+			if lbl == "" {
+				lbl = v.NameEn
+			}
+			if lbl == "" {
+				lbl = v.ID
+			}
+			if len([]rune(lbl)) > 6 {
+				lbl = string([]rune(lbl)[:6])
+			}
+			cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="end" font-size="10.5" fill="#374151">%s</text>`,
+				sysX-9, noteY-1, escXML(lbl)))
+
+			// Barlines
+			for m := mStart; m <= mEnd; m++ {
+				bx := sysX + float64((m-mStart)*seg.MCols)*colW
+				if m == totalMeasures {
+					cur.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" stroke="#111827" stroke-width="1"/>`, bx-3.5, vy+7, bx-3.5, vy+27))
+					cur.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" stroke="#111827" stroke-width="2.6"/>`, bx, vy+7, bx, vy+27))
+				} else {
+					cur.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" class="jp-bar"/>`, bx, vy+7, bx, vy+27))
+				}
+			}
+
+			// Render non-chord notes inside [cLo, cHi)
+			type ulSpan struct{ x1, x2 float64; lines int; beat int }
+			var uls []ulSpan
+			for _, nt := range v.Notes {
+				if nt.IsChord || nt.Col >= cHi || nt.Col+nt.Dur <= cLo {
+					continue
+				}
+				visCol := nt.Col
+				visDur := nt.Dur
+				if visCol < cLo {
+					visDur -= (cLo - visCol)
+					visCol = cLo
+				}
+				if visCol+visDur > cHi {
+					visDur = cHi - visCol
+				}
+				if visDur <= 0 {
+					continue
+				}
+				nx := sysX + float64(visCol-cLo)*colW + math.Max(4, colW*0.42)
+
+				// Movable-do digit & relative octave dots (C4-centered in key)
+				dig := "0"
+				octDiff := 0
+				accStr := ""
+				if !nt.IsRest {
+					si := stepIdx(nt.Step)
+					solm := ((si - rootSI) % 7 + 7) % 7 + 1
+					dig = fmt.Sprintf("%d", solm)
+					baseOct := 4
+					if si < rootSI {
+						octDiff = nt.Octave - (baseOct + 1)
+					} else {
+						octDiff = nt.Octave - baseOct
+					}
+					if len(nt.Step) > 0 {
+						diatAl := keyRootAlter(seg.Fifths, nt.Step[0])
+						if nt.Alter != diatAl {
+							switch nt.Alter {
+							case 2:
+								accStr = "𝄪"
+							case 1:
+								accStr = "♯"
+							case 0:
+								accStr = "♮"
+							case -1:
+								accStr = "♭"
+							case -2:
+								accStr = "𝄫"
+							}
+						}
+					}
+				}
+
+				if accStr != "" {
+					cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" font-size="8.5" fill="#111827">%s</text>`, nx-9.5, noteY-5, accStr))
+				}
+				cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" font-size="14.5" class="jp-num">%s</text>`, nx, noteY, dig))
+
+				// Determine duration underlines / dot / prolongation dashes (1 quarter = 4 cols)
+				qRatio := float64(visDur) / 4.0
+				if nt.DurNum > 0 && nt.DurDen > 0 && nt.TmActual > 0 {
+					qRatio = float64(nt.DurNum) / (60.0 * float64(nt.DurDen))
+				}
+				nUL := 0
+				hasDot := false
+				if qRatio <= 0.16 {
+					nUL = 3
+				} else if qRatio <= 0.30 {
+					nUL = 2
+				} else if qRatio <= 0.42 {
+					nUL = 2
+					hasDot = true
+				} else if qRatio <= 0.60 {
+					nUL = 1
+				} else if qRatio <= 0.85 {
+					nUL = 1
+					hasDot = true
+				} else if math.Abs(qRatio-1.5) < 0.08 {
+					hasDot = true
+				}
+				if hasDot {
+					cur.WriteString(fmt.Sprintf(`<circle cx="%.1f" cy="%.1f" r="1.4" fill="#111827"/>`, nx+7.5, noteY-4))
+				}
+				if nUL > 0 {
+					beatIdx := (visCol - cLo) / 4
+					uls = append(uls, ulSpan{x1: nx - 5.2, x2: nx + 5.2, lines: nUL, beat: beatIdx})
+				}
+				// Prolongation dashes '-' for half / dotted-half / whole notes
+				if !nt.IsRest && visDur >= 8 {
+					nDash := visDur/4 - 1
+					if math.Abs(qRatio-1.5) < 0.08 {
+						nDash = 0
+					}
+					for d := 1; d <= nDash; d++ {
+						dx := sysX + float64(visCol-cLo+d*4)*colW + colW*0.42
+						if dx < sysX+sysW-4 {
+							cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" font-size="14" class="jp-num">-</text>`, dx, noteY-1))
+						}
+					}
+				}
+
+				// High octave dots
+				for d := 0; d < octDiff && d < 3; d++ {
+					cur.WriteString(fmt.Sprintf(`<circle cx="%.1f" cy="%.1f" r="1.35" fill="#111827"/>`, nx, noteY-14-float64(d)*4))
+				}
+				// Low octave dots (clear of underlines)
+				lowBase := noteY + 5 + float64(nUL)*3.4
+				for d := 0; d < -octDiff && d < 3; d++ {
+					cur.WriteString(fmt.Sprintf(`<circle cx="%.1f" cy="%.1f" r="1.35" fill="#111827"/>`, nx, lowBase+float64(d)*4))
+				}
+
+				// Tuplet label
+				if nt.TmActual > 0 && (nt.TupletPos == 1 || nt.TupletPos == 3) {
+					cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" font-size="8.5" font-style="italic" fill="#374151">%d</text>`, nx+4, noteY-16, nt.TmActual))
+				}
+				// Tie arc
+				if nt.TieStart {
+					tx2 := math.Min(sysX+sysW, nx+float64(visDur)*colW)
+					cur.WriteString(fmt.Sprintf(`<path d="M %.1f %.1f Q %.1f %.1f %.1f %.1f" class="jp-tie"/>`,
+						nx+3, noteY-12, (nx+tx2)/2, noteY-19, tx2-2, noteY-12))
+				}
+				// Lyric syllable
+				if opts.ShowLyrics && nt.Col >= cLo {
+					lyr := ""
+					if nt.Lyric != nil {
+						lyr = *nt.Lyric
+					} else if nt.TieLyric {
+						lyr = "—"
+					}
+					if lyr != "" {
+						cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="jp-lyr">%s</text>`,
+							nx, noteY+25, escXML(lyr)))
+					}
+				}
+			}
+
+			// Draw beamed duration underlines grouped by beat
+			for lvl := 1; lvl <= 3; lvl++ {
+				ly := noteY + 3.2 + float64(lvl-1)*3.2
+				i := 0
+				for i < len(uls) {
+					if uls[i].lines < lvl {
+						i++
+						continue
+					}
+					j := i
+					for j+1 < len(uls) && uls[j+1].lines >= lvl && uls[j+1].beat == uls[i].beat {
+						j++
+					}
+					cur.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" class="jp-ul"/>`,
+						uls[i].x1, ly, uls[j].x2, ly))
+					i = j + 1
+				}
+			}
+		}
+		y += sysH
+	}
+	finishPage()
+
+	var html strings.Builder
+	html.WriteString("<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"UTF-8\"><title>")
+	html.WriteString(escXML(w.Title))
+	html.WriteString("</title><style>@page{size:A4 portrait;margin:0}body{margin:0;background:#e5e7eb;display:flex;flex-direction:column;align-items:center;gap:16px;padding:16px}.page{box-shadow:0 4px 18px rgba(0,0,0,.15);background:#fff;line-height:0}@media print{body{background:#fff;padding:0;gap:0}.page{box-shadow:none;page-break-after:always}.page:last-child{page-break-after:auto}}</style></head><body>")
+	for _, pg := range pages {
+		html.WriteString("<div class=\"page\">")
+		html.WriteString(pg)
+		html.WriteString("</div>")
+	}
+	html.WriteString("</body></html>")
+
+	return &Result{Pages: pages, HTML: html.String()}, nil
+}
+
+// FindHeadlessBrowser locates Edge or Chrome for vector HTML/SVG -> PDF printing.
+func FindHeadlessBrowser() string {
+	candidates := []string{
+		`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`,
+		`C:\Program Files\Microsoft\Edge\Application\msedge.exe`,
+		`C:\Program Files\Google\Chrome\Application\chrome.exe`,
+		`C:\Program Files (x86)\Google\Chrome\Application\chrome.exe`,
+		`/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`,
+		`/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge`,
+	}
+	for _, c := range candidates {
+		if _, err := os.Stat(c); err == nil {
+			return c
+		}
+	}
+	for _, name := range []string{"msedge", "google-chrome", "chromium", "chromium-browser"} {
+		if p, err := exec.LookPath(name); err == nil {
+			return p
+		}
+	}
+	return ""
+}
+
+// ExportPDF renders Jianpu HTML+SVG pages to a vector A4 PDF via headless Edge/Chrome.
+func ExportPDF(ctx context.Context, astRaw json.RawMessage, opts Options, outPDF string) error {
+	res, err := RenderSVG(astRaw, opts)
+	if err != nil {
+		return err
+	}
+	browser := FindHeadlessBrowser()
+	if browser == "" {
+		return fmt.Errorf("未找到 Edge/Chrome 无头浏览器；请在前端预览页使用原生打印导出矢量 PDF")
+	}
+	tmpDir, err := os.MkdirTemp("", "tymp-jp-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+	htmlPath := filepath.Join(tmpDir, "score.html")
+	if err := os.WriteFile(htmlPath, []byte(res.HTML), 0o644); err != nil {
+		return err
+	}
+	absOut, err := filepath.Abs(outPDF)
+	if err != nil {
+		absOut = outPDF
+	}
+	fileURL := "file:///" + filepath.ToSlash(htmlPath)
+	cmd := exec.CommandContext(ctx, browser,
+		"--headless=new", "--disable-gpu", "--no-pdf-header-footer",
+		"--print-to-pdf="+absOut, fileURL)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("headless PDF export failed: %w (%s)", err, strings.TrimSpace(out.String()))
+	}
+	if _, err := os.Stat(absOut); err != nil {
+		return fmt.Errorf("PDF output missing after headless print: %w", err)
+	}
+	return nil
+}

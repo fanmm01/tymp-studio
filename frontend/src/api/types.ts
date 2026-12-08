@@ -1,0 +1,330 @@
+export interface AstWork {
+  index: number;
+  title: string;
+  author: string;
+  maxCol: number;
+  maxMeasure: number;
+}
+
+export interface AstTimeSeg {
+  work: number;
+  group: number;
+  startCol: number;
+  measureBase: number;
+  mcols: number;
+  beats: number;
+  beatType: number;
+  accu: number;
+  fifths: number;
+  isMinor: boolean;
+  tempo: number;
+}
+
+export interface AstGroup {
+  index: number;
+  work: number;
+  headLine: number;
+  tailLine: number;
+  accompSplitLine: number;
+}
+
+export type RowRole =
+  | 'meta'
+  | 'group_head'
+  | 'group_tail'
+  | 'timestamp'
+  | 'chord'
+  | 'lyric'
+  | 'numeric'
+  | 'aux'
+  | 'blank';
+
+export interface AstRow {
+  line: number; // 1-based
+  role: RowRole;
+  headLen: number;
+  groupIdx: number;
+  voiceIdx: number;
+  ownerVoiceIdx: number;
+  pipeSpans: [number, number][];
+}
+
+export interface AstNote {
+  col: number;
+  dur: number;
+  durNum: number;
+  durDen: number;
+  grpId: number;
+  grpOrd: number;
+  step: string;
+  alter: number;
+  octave: number;
+  midi: number;
+  degree: number;
+  isRest: boolean;
+  isChord: boolean;
+  noLyric: boolean;
+  pct: number;
+  tmActual: number;
+  tmNormal: number;
+  tupletPos: number;
+  tieStart: boolean;
+  tieStop: boolean;
+  tieLyric: boolean;
+  lyricSlot: number; // 0..M-1 for attachable notes; -1 for rest/chord/noLyric
+  originKind: number; // 0=direct, 1=mark, 2=@lN copy, 3=@lN^M harmony, 4=eq
+  srcLine: number;
+  srcSym: number;
+  extraOct: number;
+  lyric: string | null;
+  auxMarks: string[];
+}
+
+export interface AstVoice {
+  index: number;
+  id: string;
+  protoId: string;
+  nameEn: string;
+  nameZh: string;
+  line: number; // 1-based physical line number
+  groupIdx: number;
+  workIdx: number;
+  isMelody: boolean;
+  isHarmony: boolean;
+  isAccomp: boolean;
+  program: number;
+  kind: number; // 0=pitched, 1=unpitched, 2=drumkit
+  unpitched: number;
+  clef: 'G' | 'F' | 'percussion';
+  transpose: number;
+  octaveBase: number;
+  auxAboveLines: number[]; // nearest-to-voice first (1-based)
+  auxBelowLines: number[]; // nearest-to-voice first (1-based)
+  lyricLines: number[];    // 1-based
+  notes: AstNote[];
+}
+
+export interface AstChord {
+  work: number;
+  group: number;
+  line: number;
+  col: number;
+  raw: string;
+  root: string;
+  alter: number;
+  kind: string;
+  isNone: boolean;
+  bassStep: string | null;
+  bassAlter: number;
+}
+
+export interface AstMark {
+  name: string;
+  param: string;
+  kind: number;
+  chordRelative: boolean;
+  voicingG: boolean;
+  nUnits: number;
+  defLine: number;
+  scopeId: string;
+  content: string;
+}
+
+export interface AstDirection {
+  work: number;
+  col: number;
+  kind: 'tempo' | 'words' | 'dynamic' | 'wedge' | 'fermata';
+  level: number;
+  tempo: number;
+  scope: number;
+  partRow: number;
+  text: string;
+}
+
+export interface AstDiagnostic {
+  severity: 'info' | 'warning' | 'error';
+  line: number;
+  col: number;
+  code: string;
+  message: string;
+}
+
+export interface AstResponse {
+  version: number;
+  parseMs: number;
+  headWidth: number;
+  works: AstWork[];
+  timeSegs: AstTimeSeg[];
+  groups: AstGroup[];
+  rows: AstRow[];
+  voices: AstVoice[];
+  chords: AstChord[];
+  marks: AstMark[];
+  directions: AstDirection[];
+  diagnostics: AstDiagnostic[];
+}
+
+export interface InstrumentProto {
+  id: string;
+  name: string;
+  chinese: string;
+  program: number;
+  kind: number;
+  unpitched: number;
+  clef: string;
+  transpose: number;
+}
+
+export interface InstrumentCatalog {
+  groups: { name: string; chinese: string; start: number; end: number }[];
+  prototypes: InstrumentProto[];
+}
+
+export interface WorkspaceEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  size: number;
+  modTime: string;
+  isScore: boolean;
+}
+
+export interface MixerChannel {
+  volume: number;
+  pan: number;
+  mute: boolean;
+  solo: boolean;
+}
+
+export interface SparseLyricDraft {
+  voiceLine: number;
+  slot: number;
+  col: number;
+  text: string;
+}
+
+export interface ProjectMeta {
+  version: number;
+  pitchMode?: PitchMode;
+  auxMode?: AuxMode;
+  collapsedVoices?: number[];
+  mixer?: Record<string, MixerChannel>;
+  conversationId?: string;
+  sv2InstanceId?: string;
+  sv2ProjectFilter?: string;
+  lyricDrafts?: SparseLyricDraft[];
+  customKeymap?: Record<string, string>;
+}
+
+export type PitchMode = 'octave-band' | 'diatonic-roll' | 'chromatic-roll';
+export type AuxMode = 'auto' | 'expanded' | 'compact';
+export type EditMode = 'edit' | 'aux-ins';
+export type PermissionMode = 'plan' | 'patch-review' | 'workspace-auto' | 'host-unrestricted';
+
+export interface AuthStatus {
+  authEnabled: boolean;
+  authenticated: boolean;
+  allowAiFullAccess: boolean;
+  elevated: boolean;
+  elevatedUntil: string;
+}
+
+export interface SystemInfo {
+  version: string;
+  mode: 'desktop' | 'web';
+  workspaceRoot: string;
+  authEnabled: boolean;
+  allowAiFullAccess: boolean;
+  capabilities: {
+    museScore4Path: string;
+    hasMuseScore4: boolean;
+    browserPath: string;
+    hasJianpuPdf: boolean;
+    hasSvpC: boolean;
+  };
+  soundFont: { name: string; path: string; size: number; found: boolean };
+  ai: { hasAgy: boolean; agyPath: string; allowAiFullAccess: boolean; activeTurnId?: string };
+  sv2BridgeDir: string;
+}
+
+export interface FileReadResult {
+  path: string;
+  content: string;
+  sha256: string;
+  meta: ProjectMeta;
+  ast: AstResponse;
+}
+
+export interface PatchProposal {
+  id: string;
+  turnId: string;
+  filePath: string;
+  explanation: string;
+  originalText: string;
+  proposedText: string;
+  originalAst?: AstResponse;
+  previewAst?: AstResponse;
+  status: 'pending' | 'accepted' | 'rejected';
+  createdAt: string;
+}
+
+export interface TurnRecord {
+  turnId: string;
+  conversationId?: string;
+  filePath: string;
+  permission: PermissionMode;
+  prompt: string;
+  startedAt: string;
+  finishedAt?: string;
+  beforeText?: string;
+  afterText?: string;
+  beforeAst?: AstResponse;
+  afterAst?: AstResponse;
+  changed: boolean;
+  rolledBack: boolean;
+  toolCalls?: string[];
+}
+
+export interface AiStreamEvent {
+  type: 'started' | 'thought' | 'delta' | 'tool_call' | 'tool_result' | 'proposal' | 'turn_applied' | 'done' | 'error';
+  turnId: string;
+  conversationId?: string;
+  text?: string;
+  toolName?: string;
+  toolArgs?: unknown;
+  proposal?: PatchProposal;
+  turn?: TurnRecord;
+  error?: string;
+  timestamp: string;
+}
+
+export interface Sv2Instance {
+  instanceId: string;
+  label: string;
+  projectFile: string;
+  online: boolean;
+  allowEval: boolean;
+  updatedAt: number;
+}
+
+export interface Sv2PushPlan {
+  confirmToken: string;
+  instanceId: string;
+  label: string;
+  projectFile: string;
+  fileGuardKey: string;
+  trackMappings: { sourceVoiceIndex: number; sourceName: string; targetTrackIndex: number; noteCount: number }[];
+  totalNotes: number;
+  meterCount: number;
+  tempoCount: number;
+  expiresAt: string;
+  warnings?: string[];
+}
+
+export interface SnapshotInfo {
+  id: string;
+  path: string;
+  created: string;
+  size: number;
+  reason: string;
+}

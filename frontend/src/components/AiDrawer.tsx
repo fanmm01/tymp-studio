@@ -1,0 +1,361 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Check,
+  OctagonX,
+  Play,
+  RotateCcw,
+  Send,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import type { PermissionMode } from '../api/types';
+import { useStudioStore } from '../store/studioStore';
+
+const QUICK_CHIPS = [
+  { label: '配三度和声', prompt: '请为主唱声部设计一条自然贴合当前和弦进行的下方三度/六度和声声部，保持每小节总时值严格守恒。' },
+  { label: '生成伴奏织体', prompt: '请使用和弦相对标记 &r"..." 为当前乐谱的钢琴/吉他伴奏声部补全流畅的伴奏织体。' },
+  { label: '检查歌词/音域', prompt: '请审校当前乐谱的声部音域、标记引用、和弦外音与歌词槽位对齐，并列出改进建议。' },
+  { label: '润色副歌张力', prompt: '请在副歌段落增强力度标记（|s5~|s7 / |si+）和低音推动感，不改变主旋律核心音高。' },
+];
+
+const PERM_META: Record<PermissionMode, { label: string; tag: string; badgeClass: string; desc: string }> = {
+  plan: {
+    label: '① 只读分析 (Plan)',
+    tag: 'READ-ONLY',
+    badgeClass: 'badge-info',
+    desc: '--mode plan --sandbox · 仅分析建议，禁止任何写操作',
+  },
+  'patch-review': {
+    label: '② 审批确认 (Patch Review)',
+    tag: 'REVIEW',
+    badgeClass: 'badge-accent',
+    desc: '--mode accept-edits --sandbox · 写入暂存区，Diff + A/B 试听后人工接受',
+  },
+  'workspace-auto': {
+    label: '③ 工作区自动 (Auto-WS)',
+    tag: 'AUTO-WS',
+    badgeClass: 'badge-warn',
+    desc: '--mode auto --sandbox · 轮前快照 + AI 直写工作区 + 热重载可一键回滚',
+  },
+  'host-unrestricted': {
+    label: '④ 全权限无限制 (Full-Access)',
+    tag: 'FULL-ACCESS',
+    badgeClass: 'badge-danger',
+    desc: '--mode auto --dangerously-skip-permissions · 无沙箱直通宿主机（含审计/快照/急停）',
+  },
+};
+
+export const AiDrawer: React.FC = () => {
+  const rightTab = useStudioStore((s) => s.rightTab);
+  const setRightTab = useStudioStore((s) => s.setRightTab);
+  const system = useStudioStore((s) => s.system);
+  const auth = useStudioStore((s) => s.auth);
+  const permissionMode = useStudioStore((s) => s.permissionMode);
+  const setPermissionMode = useStudioStore((s) => s.setPermissionMode);
+  const aiModel = useStudioStore((s) => s.aiModel);
+  const setAiModel = useStudioStore((s) => s.setAiModel);
+  const aiEffort = useStudioStore((s) => s.aiEffort);
+  const setAiEffort = useStudioStore((s) => s.setAiEffort);
+  const sv2AutoPush = useStudioStore((s) => s.sv2AutoPush);
+  const setSv2AutoPush = useStudioStore((s) => s.setSv2AutoPush);
+  const activeTurnId = useStudioStore((s) => s.activeTurnId);
+  const messages = useStudioStore((s) => s.messages);
+  const proposals = useStudioStore((s) => s.proposals);
+  const turns = useStudioStore((s) => s.turns);
+  const activeDiffProposalId = useStudioStore((s) => s.activeDiffProposalId);
+  const activeDiffTurnId = useStudioStore((s) => s.activeDiffTurnId);
+  const sendAiPrompt = useStudioStore((s) => s.sendAiPrompt);
+  const killAiTurn = useStudioStore((s) => s.killAiTurn);
+  const acceptProposal = useStudioStore((s) => s.acceptProposal);
+  const rejectProposal = useStudioStore((s) => s.rejectProposal);
+  const rollbackTurn = useStudioStore((s) => s.rollbackTurn);
+  const setActiveDiffProposal = useStudioStore((s) => s.setActiveDiffProposal);
+  const setActiveDiffTurn = useStudioStore((s) => s.setActiveDiffTurn);
+  const auditionDiff = useStudioStore((s) => s.auditionDiff);
+  const setModal = useStudioStore((s) => s.setModal);
+
+  const [input, setInput] = useState('');
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [messages, proposals, turns]);
+
+  if (rightTab !== 'ai') return null;
+  const pm = PERM_META[permissionMode];
+
+  const handleSend = () => {
+    if (!input.trim() || activeTurnId) return;
+    const text = input.trim();
+    setInput('');
+    void sendAiPrompt(text);
+  };
+
+  return (
+    <aside className="sidebar sidebar-right">
+      <div className="tab-strip" style={{ justifyContent: 'space-between', padding: '0 10px' }}>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 700, fontSize: 12 }}>
+          <Sparkles size={13} color="var(--accent)" /> Antigravity AI 编曲
+          <span className={`badge ${pm.badgeClass}`}>{pm.tag}</span>
+        </span>
+        <button className="btn btn-icon btn-sm" onClick={() => setRightTab(null)} title="隐藏 AI 面板">
+          <X size={13} />
+        </button>
+      </div>
+
+      {/* 4-tier Permission & Model Bar */}
+      <div
+        style={{
+          padding: '8px 10px',
+          borderBottom: '1px solid var(--border-subtle)',
+          background: permissionMode === 'host-unrestricted' ? 'var(--danger-soft)' : 'var(--bg-panel-alt)',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 6,
+          flexShrink: 0,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          {permissionMode === 'host-unrestricted' ? (
+            <ShieldAlert size={14} color="var(--danger)" />
+          ) : permissionMode === 'workspace-auto' ? (
+            <Shield size={14} color="var(--warn)" />
+          ) : (
+            <ShieldCheck size={14} color="var(--accent)" />
+          )}
+          <select
+            className="sel-compact"
+            style={{ flex: 1, fontWeight: 600 }}
+            value={permissionMode}
+            onChange={(e) => setPermissionMode(e.target.value as PermissionMode)}
+          >
+            <option value="plan">{PERM_META.plan.label}</option>
+            <option value="patch-review">{PERM_META['patch-review'].label}</option>
+            <option value="workspace-auto">{PERM_META['workspace-auto'].label}</option>
+            <option value="host-unrestricted" disabled={!system?.allowAiFullAccess}>
+              {PERM_META['host-unrestricted'].label}
+              {!system?.allowAiFullAccess ? ' (需启动参数)' : ''}
+            </option>
+          </select>
+        </div>
+
+        <div style={{ fontSize: 10.5, color: 'var(--text-secondary)', lineHeight: 1.35 }}>{pm.desc}</div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <select className="sel-compact" style={{ flex: 1 }} value={aiModel} onChange={(e) => setAiModel(e.target.value)}>
+            <option value="flash_lite">flash_lite（极速）</option>
+            <option value="flash">flash（均衡）</option>
+            <option value="pro">pro（深度编曲）</option>
+          </select>
+          <select className="sel-compact" value={aiEffort} onChange={(e) => setAiEffort(e.target.value)}>
+            <option value="low">低思考</option>
+            <option value="medium">中思考</option>
+            <option value="high">高思考</option>
+            <option value="max">极限</option>
+          </select>
+          <label
+            style={{ fontSize: 10.5, display: 'inline-flex', alignItems: 'center', gap: 3, whiteSpace: 'nowrap', cursor: 'pointer' }}
+            title="独立开关：允许 AI 在全权限模式下直接推送主唱到 SV2（仍受文件名守卫保护）"
+          >
+            <input type="checkbox" checked={sv2AutoPush} onChange={(e) => setSv2AutoPush(e.target.checked)} />
+            SV2直推
+          </label>
+        </div>
+
+        {permissionMode === 'host-unrestricted' && auth?.authEnabled && auth.elevated && (
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 10, color: 'var(--danger)' }}>
+            <span>已提权至 {auth.elevatedUntil.slice(11, 19)}</span>
+            <button className="btn btn-sm" style={{ height: 18, fontSize: 10 }} onClick={() => setModal('elevate')}>
+              续期
+            </button>
+          </div>
+        )}
+        {!system?.ai.hasAgy && (
+          <div style={{ fontSize: 10.5, color: 'var(--warn)' }}>
+            ⚠ 未检测到本机 <code>agy</code> CLI，请先安装 Antigravity CLI。
+          </div>
+        )}
+      </div>
+
+      {/* Scrollable Chat + Patch Proposals + Full-Access Turn Cards */}
+      <div ref={scrollRef} className="panel-scroll">
+        {/* Pending Patch Proposals (Tier 2: patch-review) */}
+        {proposals.filter((p) => p.status === 'pending').map((p) => (
+          <div
+            key={p.id}
+            style={{
+              border: `1.5px solid ${activeDiffProposalId === p.id ? 'var(--success)' : 'var(--accent)'}`,
+              background: 'var(--bg-panel-alt)',
+              borderRadius: 9,
+              padding: 9,
+              marginBottom: 10,
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+              <span className="badge badge-accent">待审批补丁 (REVIEW)</span>
+              <button
+                className="btn btn-sm"
+                style={{ height: 20, fontSize: 10 }}
+                onClick={() => setActiveDiffProposal(activeDiffProposalId === p.id ? null : p.id)}
+              >
+                {activeDiffProposalId === p.id ? '隐藏高亮' : '画布对比'}
+              </button>
+            </div>
+            <div style={{ fontSize: 12, marginBottom: 8 }}>{p.explanation || 'AI 提议修改乐谱'}</div>
+            <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+              <button className="btn btn-sm btn-ghost-border" onClick={() => auditionDiff('A', p.originalAst, p.previewAst)}>
+                <Play size={11} /> 原版 A
+              </button>
+              <button className="btn btn-sm btn-ghost-border" onClick={() => auditionDiff('B', p.originalAst, p.previewAst)}>
+                <Play size={11} /> AI 版 B
+              </button>
+              <button className="btn btn-sm btn-success" style={{ marginLeft: 'auto' }} onClick={() => void acceptProposal(p.id)}>
+                <Check size={11} /> 接受
+              </button>
+              <button className="btn btn-sm btn-danger" onClick={() => void rejectProposal(p.id)}>
+                <X size={11} /> 拒绝
+              </button>
+            </div>
+          </div>
+        ))}
+
+        {/* Applied Turns (Tier 3/4: workspace-auto / host-unrestricted) */}
+        {turns.filter((t) => t.changed).slice(0, 5).map((t) => (
+          <div
+            key={t.turnId}
+            style={{
+              border: '1px solid var(--border-strong)',
+              background: 'var(--bg-panel-alt)',
+              borderRadius: 8,
+              padding: 8,
+              marginBottom: 8,
+              opacity: t.rolledBack ? 0.55 : 1,
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+              <span className={`badge ${t.permission === 'host-unrestricted' ? 'badge-danger' : 'badge-warn'}`}>
+                {t.rolledBack ? '已回滚' : `已自动写入 (${t.permission === 'host-unrestricted' ? 'FULL' : 'AUTO'})`}
+              </span>
+              <button
+                className="btn btn-sm"
+                style={{ height: 20, fontSize: 10 }}
+                onClick={() => setActiveDiffTurn(activeDiffTurnId === t.turnId ? null : t.turnId)}
+              >
+                {activeDiffTurnId === t.turnId ? '隐藏对比' : 'Diff'}
+              </button>
+            </div>
+            <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginBottom: 6 }}>
+              {t.prompt.slice(0, 80)}
+            </div>
+            <div style={{ display: 'flex', gap: 4 }}>
+              <button className="btn btn-sm btn-ghost-border" onClick={() => auditionDiff('A', t.beforeAst, t.afterAst)}>
+                ▶ A
+              </button>
+              <button className="btn btn-sm btn-ghost-border" onClick={() => auditionDiff('B', t.beforeAst, t.afterAst)}>
+                ▶ B
+              </button>
+              {!t.rolledBack && (
+                <button
+                  className="btn btn-sm btn-danger"
+                  style={{ marginLeft: 'auto' }}
+                  onClick={() => void rollbackTurn(t.turnId)}
+                >
+                  <RotateCcw size={11} /> 一键回滚本轮
+                </button>
+              )}
+            </div>
+          </div>
+        ))}
+
+        {messages.length === 0 && (
+          <div style={{ padding: '12px 4px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+              直接调用服务端 <strong>Antigravity CLI (<code>agy</code>)</strong> 搭配 Tymp MCP 工具（音域检查、规则校验、自动快照），支持<strong>审批确认</strong>与<strong>全权限直写</strong>双轨模式。
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+              {QUICK_CHIPS.map((c) => (
+                <button
+                  key={c.label}
+                  className="btn btn-sm btn-ghost-border"
+                  onClick={() => setInput(c.prompt)}
+                >
+                  ✦ {c.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {messages.map((m) => (
+          <div key={m.id} className={`chat-msg ${m.role}`}>
+            {m.thoughts.length > 0 && (
+              <details style={{ marginBottom: 5 }}>
+                <summary style={{ cursor: 'pointer', fontSize: 10.5, color: 'var(--text-muted)' }}>
+                  思考过程 ({m.thoughts.length} 段)
+                </summary>
+                <div className="chat-thought">{m.thoughts.join('\n')}</div>
+              </details>
+            )}
+            {m.tools.length > 0 && (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginBottom: 5 }}>
+                {m.tools.map((tn, i) => (
+                  <span key={i} className="badge badge-info">⚙ {tn}</span>
+                ))}
+              </div>
+            )}
+            {m.text && <div>{m.text}</div>}
+            {m.pending && !m.text && (
+              <span style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>Antigravity 正在思考与编曲…</span>
+            )}
+            {m.error && <div style={{ color: 'var(--danger)', fontSize: 11.5 }}>错误: {m.error}</div>}
+          </div>
+        ))}
+      </div>
+
+      {/* Input / Kill Switch Footer */}
+      <div style={{ padding: 8, borderTop: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <textarea
+          rows={3}
+          placeholder="输入编曲指令… (Ctrl+Enter 发送)"
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          onKeyDown={(e) => {
+            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+              e.preventDefault();
+              handleSend();
+            }
+          }}
+          style={{
+            width: '100%',
+            resize: 'none',
+            background: 'var(--bg-input)',
+            border: '1px solid var(--border-subtle)',
+            borderRadius: 7,
+            padding: '7px 9px',
+            fontSize: 12,
+            outline: 'none',
+          }}
+        />
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>
+            审计日志: .tymp-audit.jsonl
+          </span>
+          {activeTurnId ? (
+            <button className="btn btn-sm btn-danger" onClick={() => void killAiTurn()}>
+              <OctagonX size={13} /> 终止 AI (Kill)
+            </button>
+          ) : (
+            <button className="btn btn-sm btn-primary" onClick={handleSend} disabled={!input.trim()}>
+              <Send size={12} /> 发送
+            </button>
+          )}
+        </div>
+      </div>
+    </aside>
+  );
+};

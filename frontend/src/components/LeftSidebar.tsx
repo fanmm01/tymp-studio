@@ -1,0 +1,327 @@
+import React, { useEffect, useState } from 'react';
+import {
+  FileMusic,
+  Folder,
+  Hash,
+  History,
+  Layers,
+  Music2,
+  Plus,
+  RefreshCw,
+  Trash2,
+  Upload,
+  Volume2,
+} from 'lucide-react';
+import { api } from '../api/client';
+import type { SnapshotInfo } from '../api/types';
+import { audioEngine } from '../audio/AudioEngine';
+import { detectHeadWidth, splitDocLines } from '../editor/documentModel';
+import { diatonicChordsForKey } from '../intellisense/providers';
+import { useStudioStore } from '../store/studioStore';
+import { FretboardSvg } from './AutocompletePopup';
+
+const NOTE_SEMI: Record<string, number> = {
+  C: 0, 'C#': 1, Db: 1, D: 2, 'D#': 3, Eb: 3, E: 4, F: 5, 'F#': 6, Gb: 6, G: 7, 'G#': 8, Ab: 8, A: 9, 'A#': 10, Bb: 10, B: 11,
+};
+
+const QUICK_VOICINGS = [
+  { name: 'C', frets: 'x32010' },
+  { name: 'G', frets: '320003' },
+  { name: 'D', frets: 'xx0232' },
+  { name: 'Am', frets: 'x02210' },
+  { name: 'Em', frets: '022000' },
+  { name: 'F', frets: '133211' },
+  { name: 'Dm', frets: 'xx0231' },
+  { name: 'Bm', frets: 'x24432' },
+];
+
+function chordToMidi(tok: string): number[] {
+  const m = tok.match(/^([A-G][#b]?)(.*)$/);
+  if (!m) return [60, 64, 67];
+  const root = 48 + (NOTE_SEMI[m[1]] ?? 0);
+  const q = m[2];
+  if (q === 'm') return [root, root + 3, root + 7];
+  if (q === 'm7') return [root, root + 3, root + 7, root + 10];
+  if (q === 'maj7') return [root, root + 4, root + 7, root + 11];
+  if (q === '7') return [root, root + 4, root + 7, root + 10];
+  if (q === 'min') return [root, root + 3, root + 6];
+  if (q === 'min7') return [root, root + 3, root + 6, root + 10];
+  return [root, root + 4, root + 7];
+}
+
+export const LeftSidebar: React.FC<{ onPickImport: () => void }> = ({ onPickImport }) => {
+  const leftTab = useStudioStore((s) => s.leftTab);
+  const files = useStudioStore((s) => s.files);
+  const filePath = useStudioStore((s) => s.filePath);
+  const content = useStudioStore((s) => s.content);
+  const ast = useStudioStore((s) => s.ast);
+  const caret = useStudioStore((s) => s.caret);
+
+  const setLeftTab = useStudioStore((s) => s.setLeftTab);
+  const refreshFiles = useStudioStore((s) => s.refreshFiles);
+  const openFile = useStudioStore((s) => s.openFile);
+  const setCaret = useStudioStore((s) => s.setCaret);
+  const setModal = useStudioStore((s) => s.setModal);
+  const commitTransaction = useStudioStore((s) => s.commitTransaction);
+  const showToast = useStudioStore((s) => s.showToast);
+
+  const [snaps, setSnaps] = useState<SnapshotInfo[]>([]);
+  const [showSnaps, setShowSnaps] = useState(false);
+
+  useEffect(() => {
+    if (!showSnaps || !filePath) return;
+    void api.listSnapshots(filePath).then(setSnaps).catch(() => setSnaps([]));
+  }, [showSnaps, filePath]);
+
+  const insertAtCaret = async (text: string, targetLine?: number) => {
+    const lines = splitDocLines(content).lines;
+    const hw = ast && ast.headWidth > 0 ? ast.headWidth : detectHeadWidth(lines);
+    const ln = targetLine ?? caret.line;
+    await commitTransaction({
+      label: `插入 ${text}`,
+      ops: [{ kind: 'splice_music', line: ln, start: caret.col, deleteCount: 0, insert: text, headWidth: hw }],
+      prevCaret: caret,
+      nextCaret: { line: ln, col: caret.col + text.length },
+    });
+  };
+
+  const seg0 = ast?.timeSegs?.[0];
+  const diatList = [...diatonicChordsForKey(seg0?.fifths ?? 0, seg0?.isMinor ?? false)];
+  const chordLine = ast?.rows.find((r) => r.role === 'chord')?.line;
+
+  return (
+    <aside className="sidebar">
+      <div className="tab-strip">
+        <button className={`tab-btn ${leftTab === 'files' ? 'active' : ''}`} onClick={() => setLeftTab('files')}>
+          <Folder size={12} /> 文件
+        </button>
+        <button className={`tab-btn ${leftTab === 'outline' ? 'active' : ''}`} onClick={() => setLeftTab('outline')}>
+          <Layers size={12} /> 大纲
+        </button>
+        <button className={`tab-btn ${leftTab === 'marks' ? 'active' : ''}`} onClick={() => setLeftTab('marks')}>
+          <Hash size={12} /> 标记
+        </button>
+        <button className={`tab-btn ${leftTab === 'chords' ? 'active' : ''}`} onClick={() => setLeftTab('chords')}>
+          <Music2 size={12} /> 和弦
+        </button>
+      </div>
+
+      <div className="panel-scroll">
+        {leftTab === 'files' && (
+          <div>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+              <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase' }}>
+                Workspace
+              </span>
+              <div style={{ display: 'flex', gap: 2 }}>
+                <button className="btn btn-icon btn-sm" onClick={() => setModal('new-score')} title="新建">
+                  <Plus size={12} />
+                </button>
+                <button className="btn btn-icon btn-sm" onClick={onPickImport} title="导入文件">
+                  <Upload size={12} />
+                </button>
+                <button className="btn btn-icon btn-sm" onClick={() => void refreshFiles()} title="刷新">
+                  <RefreshCw size={12} />
+                </button>
+              </div>
+            </div>
+
+            {files.map((f) => (
+              <div
+                key={f.path}
+                className={`tree-item ${f.path === filePath ? 'active' : ''}`}
+                onClick={() => !f.isDir && void openFile(f.path)}
+                style={{ justifyContent: 'space-between' }}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                  {f.isDir ? <Folder size={13} /> : <FileMusic size={13} color={f.isScore ? 'var(--accent)' : undefined} />}
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{f.name}</span>
+                </span>
+                {!f.isDir && (
+                  <button
+                    className="btn btn-icon btn-sm"
+                    style={{ width: 20, height: 20, opacity: 0.55 }}
+                    title="删除文件"
+                    onClick={async (e) => {
+                      e.stopPropagation();
+                      if (!confirm(`确定删除 ${f.name}？`)) return;
+                      await api.deleteFile(f.path);
+                      await refreshFiles();
+                      showToast(`已删除 ${f.name}`, 'info');
+                    }}
+                  >
+                    <Trash2 size={11} />
+                  </button>
+                )}
+              </div>
+            ))}
+
+            {filePath && (
+              <div style={{ marginTop: 14, borderTop: '1px solid var(--border-subtle)', paddingTop: 8 }}>
+                <button
+                  className="btn btn-sm"
+                  style={{ width: '100%', justifyContent: 'space-between' }}
+                  onClick={() => setShowSnaps((v) => !v)}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    <History size={12} /> 历史快照 (.tymp-snapshots)
+                  </span>
+                  <span style={{ fontSize: 10 }}>{showSnaps ? '▾' : '▸'}</span>
+                </button>
+                {showSnaps && (
+                  <div style={{ marginTop: 4, display: 'flex', flexDirection: 'column', gap: 3 }}>
+                    {snaps.length === 0 && (
+                      <div style={{ fontSize: 11, color: 'var(--text-muted)', padding: '4px 8px' }}>暂无历史快照</div>
+                    )}
+                    {snaps.slice(0, 12).map((sp) => (
+                      <div
+                        key={sp.id}
+                        className="tree-item"
+                        style={{ justifyContent: 'space-between', fontSize: 11 }}
+                        onClick={async () => {
+                          if (!confirm(`恢复快照 ${sp.id}？当前未保存改动将被替换。`)) return;
+                          await api.restoreSnapshot(filePath, sp.id);
+                          await openFile(filePath);
+                          showToast('已恢复历史快照', 'success');
+                        }}
+                      >
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {sp.reason || 'save'} · {sp.created.slice(11, 19)}
+                        </span>
+                        <span className="badge badge-info">恢复</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {leftTab === 'outline' && (
+          <div>
+            <div style={{ display: 'flex', gap: 4, marginBottom: 8 }}>
+              <button className="btn btn-sm btn-ghost-border" style={{ flex: 1 }} onClick={() => setModal('add-track')}>
+                + 声部/段落
+              </button>
+              <button className="btn btn-sm btn-ghost-border" style={{ flex: 1 }} onClick={() => setModal('remeter')}>
+                重排拍号
+              </button>
+            </div>
+            {ast?.works.map((w) => (
+              <div key={w.index} style={{ marginBottom: 10 }}>
+                <div style={{ fontSize: 11.5, fontWeight: 700, padding: '2px 4px', color: 'var(--text-primary)' }}>
+                  {w.title || `Work #${w.index + 1}`}{' '}
+                  <span style={{ color: 'var(--text-muted)', fontWeight: 400 }}>({w.maxMeasure} 小节)</span>
+                </div>
+                {ast.voices
+                  .filter((v) => v.workIdx === w.index)
+                  .map((v) => (
+                    <div
+                      key={`${v.index}-${v.line}`}
+                      className={`tree-item ${caret.line === v.line ? 'active' : ''}`}
+                      onClick={() => setCaret({ line: v.line, col: caret.col })}
+                      style={{ justifyContent: 'space-between' }}
+                    >
+                      <span>{v.isMelody ? '主唱' : v.isHarmony ? `和声 ${v.id}` : v.nameZh || v.nameEn || v.id}</span>
+                      <span className="badge badge-info">
+                        L{v.line} · {v.notes.filter((n) => !n.isRest).length}
+                      </span>
+                    </div>
+                  ))}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {leftTab === 'marks' && (
+          <div>
+            <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 6 }}>
+              已定义标记 ({ast?.marks.length ?? 0}) · 点击插入光标处
+            </div>
+            {(!ast || ast.marks.length === 0) && (
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', padding: 6 }}>
+                当前段落暂无标记。可在组头按 <kbd>Ctrl+Space</kbd> 插入 <code>X&amp;r&quot;...&quot;</code> 模板。
+              </div>
+            )}
+            {ast?.marks.map((m, i) => (
+              <div
+                key={`${m.name}-${m.scopeId}-${i}`}
+                className="tree-item"
+                style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 2 }}
+                onClick={() => void insertAtCaret(m.param ? `${m.name}(1)` : m.name)}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 5, width: '100%', justifyContent: 'space-between' }}>
+                  <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 700, color: 'var(--text-primary)' }}>
+                    {m.name}
+                    {m.param ? `(${m.param})` : ''}
+                  </span>
+                  <span className={`badge ${m.scopeId ? 'badge-warn' : 'badge-accent'}`}>
+                    {m.scopeId ? m.scopeId : '全局'}
+                  </span>
+                </div>
+                <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10.5, color: 'var(--text-muted)', wordBreak: 'break-all' }}>
+                  {m.chordRelative ? '&r ' : m.voicingG ? '&g ' : ''}&quot;{m.content}&quot;
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {leftTab === 'chords' && (
+          <div>
+            <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 6 }}>
+              当前调顺阶和弦（点击写入和弦行，喇叭试听）
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 5, marginBottom: 14 }}>
+              {diatList.map((ch) => {
+                const midi = chordToMidi(ch);
+                return (
+                  <div
+                    key={ch}
+                    className="btn btn-ghost-border btn-sm"
+                    style={{ justifyContent: 'space-between', padding: '0 6px', fontFamily: 'var(--font-mono)' }}
+                    onClick={() => {
+                      audioEngine.auditionChord(midi);
+                      if (chordLine) void insertAtCaret(ch + ' ', chordLine);
+                      else showToast('当前段落未检测到和弦行', 'warn');
+                    }}
+                  >
+                    <span>{ch}</span>
+                    <Volume2 size={11} style={{ opacity: 0.6 }} />
+                  </div>
+                );
+              })}
+            </div>
+
+            <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 6 }}>常用吉他把位（点击插入）</div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+              {QUICK_VOICINGS.map((v) => (
+                <div
+                  key={v.name}
+                  style={{
+                    background: 'var(--bg-panel-alt)',
+                    border: '1px solid var(--border-subtle)',
+                    borderRadius: 7,
+                    padding: 6,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    alignItems: 'center',
+                    cursor: 'pointer',
+                  }}
+                  onClick={() => void insertAtCaret(`{${v.name}/${v.frets}}`)}
+                >
+                  <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, fontWeight: 700 }}>{v.name}</span>
+                  <FretboardSvg frets={v.frets} width={66} />
+                  <span style={{ fontFamily: 'var(--font-mono)', fontSize: 9.5, color: 'var(--text-muted)' }}>
+                    {v.frets}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+};
