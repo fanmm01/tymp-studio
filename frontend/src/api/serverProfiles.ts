@@ -15,6 +15,7 @@ export interface ServerProfile {
   url: string; // e.g. "https://music.example.com" or "http://192.168.1.20:8765"
   authKind: 'none' | 'bearer';
   useWasmAccel?: boolean;
+  workspaceRoot?: string;
   lastPingMs?: number;
   lastCapabilities?: {
     ms4: boolean;

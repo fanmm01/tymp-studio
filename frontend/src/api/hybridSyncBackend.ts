@@ -1,15 +1,25 @@
 /**
  * HybridSyncBackend — First-class Offline + Online Dual-Mode Engine (Decision B):
- *   - AST parsing, tympTools, Jianpu SVG, SMF MIDI, MusicXML, pure C99 `.svp` v196:
- *     ALWAYS run locally in `tymp-core.wasm` Worker (0ms lag, zero 3 MB uploads per keystroke!).
- *   - Files: cached locally in `LocalWorkspaceStore` + SHA-256 incremental bidirectional sync
- *     with `tymp-studio-server` (`/api/v1/sync/manifest` + `If-Match` `409 Conflict` guard).
- *   - Offline edits: automatically queued into `syncOutbox` and replayed in order on reconnect!
- *   - AI (`agy`), MuseScore 4 (`.mscz`/PDF/WAV/MP3 & `.mscz`/`.mid` import), SV2 Bridge:
- *     proxied seamlessly to the active paired `--serve` server!
+ *   - Strict per-node & workspace isolation: every local cache, syncIndex, file outbox,
+ *     sidecar metaOutbox, delete tombstone, and conflict list is bound to its source `scopeKey`,
+ *     and every sync/upload pins its `RemoteTargetConfig` upfront so switching nodes mid-flight
+ *     NEVER leaks Node A's edits onto Node B.
+ *   - Atomic create-only (`If-None-Match: *` / `createOnly: true`) for online & offline score creation.
+ *   - Monotonic `revisionId` outbox acknowledgements so a delayed v1 upload completion NEVER deletes
+ *     a newer v2 edit queued while v1 was in flight (v2's `baseSha256` advances automatically).
+ *   - Scoped sidecar metadata queue (`metaOutbox`) so offline lyric drafts & mixer settings survive
+ *     reconnect and remote reloads.
+ *   - Scoped `delete` tombstones with `If-Match` 409 conflict checks so offline deletes replay cleanly
+ *     and are never resurrected by `syncNow()`.
  */
 import { getNetworkStatus, subscribeNetworkStatus } from '../platform/mobileBridge';
-import { localWorkspace, normalizeRelPath, type SyncOutboxItem } from '../storage/opfsStore';
+import {
+  buildSyncScopeKey,
+  localWorkspace,
+  normalizeRelPath,
+  type SyncMetaOutboxItem,
+  type SyncOutboxItem,
+} from '../storage/opfsStore';
 import type {
   ApiError,
   EventHandlers,
@@ -18,7 +28,7 @@ import type {
   SyncSummary,
 } from './backend';
 import { LocalWasmBackend } from './localWasmBackend';
-import { RemoteDirectBackend } from './remoteDirectBackend';
+import { RemoteDirectBackend, type RemoteTargetConfig } from './remoteDirectBackend';
 import type { FileReadResult, ProjectMeta, SystemInfo, WorkspaceEntry } from './types';
 
 function isNetworkFailure(err: unknown): boolean {
@@ -26,14 +36,22 @@ function isNetworkFailure(err: unknown): boolean {
   const apiErr = err as ApiError;
   if (typeof apiErr.status === 'number') return apiErr.status >= 502 && apiErr.status <= 504;
   const msg = err instanceof Error ? err.message : String(err);
-  return /failed to fetch|networkerror|load failed|abort|timeout|offline|ecconn/i.test(msg);
+  return /failed to fetch|fetch failed|networkerror|load failed|abort|timeout|offline|ecconn|econnrefused/i.test(msg);
+}
+
+interface PinnedContext {
+  target: RemoteTargetConfig;
+  scopeKey: string;
+  workspaceRoot?: string;
+  remote: RemoteDirectBackend;
 }
 
 export class HybridSyncBackend implements StudioBackend {
   public readonly kind = 'hybrid' as const;
-  private syncing = false;
+  private syncingScopes = new Set<string>();
   private onStateChanged?: () => void;
-  private conflicts: SyncConflictInfo[] = [];
+  private conflictsByScope = new Map<string, SyncConflictInfo[]>();
+  private lastScopeKey = 'node:same-origin';
 
   constructor(
     private readonly local: LocalWasmBackend,
@@ -43,12 +61,39 @@ export class HybridSyncBackend implements StudioBackend {
     this.onStateChanged = onStateChanged;
   }
 
-  public getConflicts(): SyncConflictInfo[] {
-    return this.conflicts.slice();
+  private async pinContext(): Promise<PinnedContext> {
+    const target = await this.remote.snapshotTarget();
+    const scopeKey = buildSyncScopeKey(target.profileId, target.baseUrl, target.workspaceRoot);
+    this.lastScopeKey = scopeKey;
+    return {
+      target,
+      scopeKey,
+      workspaceRoot: target.workspaceRoot || undefined,
+      remote: this.remote.withPinnedTarget(target),
+    };
   }
 
-  public async getPendingCount(): Promise<number> {
-    return (await localWorkspace.getOutbox()).length;
+  private setScopeConflict(scopeKey: string, info: SyncConflictInfo): void {
+    const cur = this.conflictsByScope.get(scopeKey) ?? [];
+    const next = [...cur.filter((c) => c.path !== info.path), { ...info, scopeKey }];
+    this.conflictsByScope.set(scopeKey, next);
+  }
+
+  private clearScopeConflict(scopeKey: string, path: string): void {
+    const norm = normalizeRelPath(path);
+    const cur = this.conflictsByScope.get(scopeKey);
+    if (!cur) return;
+    this.conflictsByScope.set(scopeKey, cur.filter((c) => c.path !== norm));
+  }
+
+  public getConflicts(scopeKey?: string): SyncConflictInfo[] {
+    const k = scopeKey || this.lastScopeKey;
+    return (this.conflictsByScope.get(k) ?? []).slice();
+  }
+
+  public async getPendingCount(scopeKey?: string): Promise<number> {
+    const k = scopeKey || (await this.pinContext()).scopeKey;
+    return localWorkspace.getPendingCount(k);
   }
 
   public soundFontRequest() {
@@ -92,12 +137,19 @@ export class HybridSyncBackend implements StudioBackend {
   }
 
   public async listFiles(dir = ''): Promise<WorkspaceEntry[]> {
-    const localList = await this.local.listFiles(dir);
+    const ctx = await this.pinContext();
+    const outbox = await localWorkspace.getOutbox(ctx.scopeKey);
+    const deletedSet = new Set(outbox.filter((x) => x.op === 'delete').map((x) => x.path));
+    const localList = (await this.local.listFiles(dir, ctx.scopeKey)).filter((e) => !deletedSet.has(e.path));
     try {
-      const remoteList = await this.remote.listFiles(dir);
+      const remoteList = await ctx.remote.listFiles(dir);
       const byPath = new Map<string, WorkspaceEntry>();
       for (const e of localList) byPath.set(e.path, e);
-      for (const e of remoteList) byPath.set(e.path, e);
+      for (const e of remoteList) {
+        if (!deletedSet.has(e.path)) {
+          byPath.set(e.path, e);
+        }
+      }
       return [...byPath.values()].sort((a, b) =>
         a.isDir !== b.isDir ? (a.isDir ? -1 : 1) : a.name.localeCompare(b.name)
       );
@@ -107,98 +159,158 @@ export class HybridSyncBackend implements StudioBackend {
   }
 
   public async openFile(path: string): Promise<FileReadResult> {
+    const ctx = await this.pinContext();
     const norm = normalizeRelPath(path);
-    const outbox = await localWorkspace.getOutbox();
-    const hasPendingLocal = outbox.some((x) => x.path === norm);
-    const localRec = await localWorkspace.readFile(norm);
+    const [outbox, metaOutbox] = await Promise.all([
+      localWorkspace.getOutbox(ctx.scopeKey),
+      localWorkspace.getMetaOutbox(ctx.scopeKey),
+    ]);
+    const pendingFile = outbox.find((x) => x.path === norm);
+    if (pendingFile?.op === 'delete') {
+      const err = new Error(`文件已在本地删除（等待同步至远端）: ${norm}`) as ApiError;
+      err.status = 404;
+      throw err;
+    }
+    const pendingMeta = metaOutbox.find((x) => x.path === norm);
+    const localRec = await localWorkspace.readFile(norm, ctx.scopeKey);
 
-    if (!hasPendingLocal) {
+    if (!pendingFile) {
       try {
         const net = await getNetworkStatus();
         if (net.connected) {
-          const remoteRes = await this.remote.openFile(norm);
-          await localWorkspace.writeFile(norm, remoteRes.content, 'sync-pull', Boolean(localRec && localRec.content !== remoteRes.content));
-          if (remoteRes.meta) await localWorkspace.writeMeta(norm, remoteRes.meta);
-          await localWorkspace.setSyncRecord({
-            path: norm,
-            baseSha256: remoteRes.sha256,
-            localSha256: remoteRes.sha256,
-            remoteSha256: remoteRes.sha256,
-            updatedAt: new Date().toISOString(),
-          });
-          // Parse locally via WASM for consistent instant cache (fallback to remote AST)
-          const ast = await this.local.parseAST(remoteRes.content, false).catch(() => remoteRes.ast);
-          return { ...remoteRes, ast };
+          const remoteRes = await ctx.remote.openFileRaw(norm).catch(() => ctx.remote.openFile(norm));
+          // Re-check outbox after await so we don't clobber an edit/delete saved while fetching!
+          const [latestBox, latestMetaBox] = await Promise.all([
+            localWorkspace.getOutbox(ctx.scopeKey),
+            localWorkspace.getMetaOutbox(ctx.scopeKey),
+          ]);
+          const latestPendingFile = latestBox.find((x) => x.path === norm);
+          const latestPendingMeta = latestMetaBox.find((x) => x.path === norm) ?? pendingMeta;
+          if (!latestPendingFile) {
+            await localWorkspace.writeFile(
+              norm,
+              remoteRes.content,
+              'sync-pull',
+              Boolean(localRec && localRec.content !== remoteRes.content),
+              ctx.scopeKey
+            );
+            let effectiveMeta: ProjectMeta;
+            let metaShaUpdate: { baseMetaSha256?: string; localMetaSha256?: string; remoteMetaSha256?: string } = {};
+            if (latestPendingMeta) {
+              // Preserve unsynced local sidecar changes (e.g. offline lyric drafts / mixer tweaks)!
+              effectiveMeta = latestPendingMeta.meta;
+            } else {
+              effectiveMeta = remoteRes.meta ?? { version: 1 };
+              if (remoteRes.meta) {
+                const wm = await localWorkspace.writeMeta(norm, remoteRes.meta, ctx.scopeKey);
+                metaShaUpdate = {
+                  baseMetaSha256: wm.sha256,
+                  localMetaSha256: wm.sha256,
+                  remoteMetaSha256: wm.sha256,
+                };
+              }
+            }
+            await localWorkspace.setSyncRecord(
+              {
+                path: norm,
+                scopeKey: ctx.scopeKey,
+                workspaceRoot: ctx.workspaceRoot,
+                baseSha256: remoteRes.sha256,
+                localSha256: remoteRes.sha256,
+                remoteSha256: remoteRes.sha256,
+                ...metaShaUpdate,
+                updatedAt: new Date().toISOString(),
+              },
+              ctx.scopeKey
+            );
+            const ast = await this.local.parseAST(remoteRes.content, false).catch(() => remoteRes.ast);
+            return { ...remoteRes, meta: effectiveMeta, ast, parseError: undefined };
+          }
         }
       } catch {
         // Offline or transient failure — seamlessly serve cached local file!
       }
     }
-    return this.local.openFile(norm);
+    return this.local.openFile(norm, ctx.scopeKey);
   }
 
   public async saveFile(
     path: string,
     content: string,
     reason = 'save',
-    opts?: { expectedSha256?: string; workspaceRoot?: string; force?: boolean }
+    opts?: { expectedSha256?: string; workspaceRoot?: string; force?: boolean; createOnly?: boolean }
   ): Promise<{ ok: boolean; sha256: string; queued?: boolean }> {
+    const ctx = await this.pinContext();
     const norm = normalizeRelPath(path);
-    // 1. Always persist locally first so no keystroke is ever lost!
-    const localSaved = await localWorkspace.writeFile(norm, content, reason, true);
-    const syncIdx = await localWorkspace.getSyncIndex();
+    const effectiveWs = opts?.workspaceRoot || ctx.workspaceRoot;
+
+    // 1. Always persist locally first & enqueue atomically with a unique revisionId!
+    const localSaved = await localWorkspace.writeFile(norm, content, reason, true, ctx.scopeKey);
+    const syncIdx = await localWorkspace.getSyncIndex(ctx.scopeKey);
     const baseSha = opts?.force ? '' : opts?.expectedSha256 || syncIdx[norm]?.baseSha256 || '';
+
+    const queued = await localWorkspace.enqueueOutbox(
+      {
+        path: norm,
+        op: opts?.createOnly && !opts.force ? 'create' : 'save',
+        content,
+        localSha256: localSaved.sha256,
+        baseSha256: baseSha,
+        reason,
+        workspaceRoot: effectiveWs,
+      },
+      ctx.scopeKey
+    );
+    const rev = queued?.revisionId ?? '';
+    const op = queued?.op ?? 'save';
+    const sendBase = opts?.force ? '' : queued?.baseSha256 ?? baseSha;
+
+    await localWorkspace.setSyncRecord(
+      {
+        path: norm,
+        scopeKey: ctx.scopeKey,
+        workspaceRoot: effectiveWs,
+        baseSha256: syncIdx[norm]?.baseSha256 ?? baseSha,
+        localSha256: localSaved.sha256,
+        remoteSha256: syncIdx[norm]?.remoteSha256 ?? baseSha,
+        updatedAt: new Date().toISOString(),
+      },
+      ctx.scopeKey
+    );
 
     const net = await getNetworkStatus();
     if (!net.connected) {
-      await localWorkspace.enqueueOutbox({ path: norm, content, baseSha256: baseSha, reason });
-      await localWorkspace.setSyncRecord({
-        path: norm,
-        baseSha256: baseSha,
-        localSha256: localSaved.sha256,
-        remoteSha256: syncIdx[norm]?.remoteSha256 || baseSha,
-        updatedAt: new Date().toISOString(),
-      });
       this.onStateChanged?.();
       return { ok: true, sha256: localSaved.sha256, queued: true };
     }
 
     try {
-      const pushed = await this.remote.saveFile(norm, content, reason, {
-        expectedSha256: baseSha || undefined,
+      const pushed = await ctx.remote.saveFile(norm, content, reason, {
+        expectedSha256: op === 'create' || opts?.force ? undefined : (sendBase || undefined),
+        workspaceRoot: effectiveWs,
         force: opts?.force,
+        createOnly: op === 'create' && !opts?.force,
       });
-      await localWorkspace.removeOutbox(norm);
-      this.conflicts = this.conflicts.filter((c) => c.path !== norm);
-      await localWorkspace.setSyncRecord({
-        path: norm,
-        baseSha256: pushed.sha256,
-        localSha256: localSaved.sha256,
-        remoteSha256: pushed.sha256,
-        updatedAt: new Date().toISOString(),
-      });
+      await localWorkspace.ackOutboxRevision(norm, rev, op, pushed.sha256, ctx.scopeKey, effectiveWs);
+      this.clearScopeConflict(ctx.scopeKey, norm);
       this.onStateChanged?.();
       return { ok: true, sha256: pushed.sha256, queued: false };
     } catch (err) {
       const ae = err as ApiError;
       if (ae.status === 409) {
-        // Record conflict so user gets 3-way resolution dialog (keep local / use remote / save copy)
-        this.conflicts = [
-          ...this.conflicts.filter((c) => c.path !== norm),
-          {
-            path: norm,
-            localSha256: localSaved.sha256,
-            remoteSha256: ae.currentSha256 || '',
-            baseSha256: baseSha,
-            remoteMtime: ae.mtime,
-            localContent: content,
-          },
-        ];
+        this.setScopeConflict(ctx.scopeKey, {
+          path: norm,
+          kind: op === 'create' || ae.code === 'file_exists' ? 'create-exists' : 'modify',
+          localSha256: localSaved.sha256,
+          remoteSha256: ae.currentSha256 || '',
+          baseSha256: sendBase,
+          remoteMtime: ae.mtime,
+          localContent: content,
+        });
         this.onStateChanged?.();
         throw err;
       }
       if (isNetworkFailure(err)) {
-        await localWorkspace.enqueueOutbox({ path: norm, content, baseSha256: baseSha, reason });
         this.onStateChanged?.();
         return { ok: true, sha256: localSaved.sha256, queued: true };
       }
@@ -206,42 +318,63 @@ export class HybridSyncBackend implements StudioBackend {
     }
   }
 
-  public async flushOutbox(): Promise<{ pushed: number; conflicts: SyncConflictInfo[]; errors: string[] }> {
-    const items: SyncOutboxItem[] = await localWorkspace.getOutbox();
+  public async flushOutbox(pinnedCtx?: PinnedContext): Promise<{ pushed: number; conflicts: SyncConflictInfo[]; errors: string[] }> {
+    const ctx = pinnedCtx ?? (await this.pinContext());
+    const items: SyncOutboxItem[] = await localWorkspace.getOutbox(ctx.scopeKey);
     let pushed = 0;
     const conflicts: SyncConflictInfo[] = [];
     const errors: string[] = [];
 
     for (const item of items) {
+      // Strictly never flush an entry belonging to another node/workspace scope
+      if (item.scopeKey && item.scopeKey !== ctx.scopeKey) continue;
+      const ws = item.workspaceRoot || ctx.workspaceRoot;
+
       try {
-        const res = await this.remote.saveFile(item.path, item.content, item.reason || 'outbox-sync', {
-          expectedSha256: item.baseSha256 || undefined,
+        if (item.op === 'delete') {
+          await ctx.remote.deleteFile(item.path, {
+            expectedSha256: item.baseSha256 || undefined,
+            workspaceRoot: ws,
+          });
+          await localWorkspace.ackOutboxRevision(item.path, item.revisionId, 'delete', '', ctx.scopeKey, ws);
+          this.clearScopeConflict(ctx.scopeKey, item.path);
+          pushed++;
+          continue;
+        }
+
+        const isCreate = item.op === 'create';
+        const res = await ctx.remote.saveFile(item.path, item.content, item.reason || 'outbox-sync', {
+          expectedSha256: isCreate ? undefined : (item.baseSha256 || undefined),
+          workspaceRoot: ws,
+          createOnly: isCreate,
         });
         if (item.meta) {
-          await this.remote.saveMeta(item.path, item.meta).catch(() => {});
+          await ctx.remote.saveMeta(item.path, item.meta, { workspaceRoot: ws }).catch(() => {});
         }
-        await localWorkspace.removeOutbox(item.path);
-        await localWorkspace.setSyncRecord({
-          path: item.path,
-          baseSha256: res.sha256,
-          localSha256: res.sha256,
-          remoteSha256: res.sha256,
-          updatedAt: new Date().toISOString(),
-        });
+        // Only remove if no newer edit superseded `item.revisionId` while the upload was in flight!
+        await localWorkspace.ackOutboxRevision(item.path, item.revisionId, item.op, res.sha256, ctx.scopeKey, ws);
+        this.clearScopeConflict(ctx.scopeKey, item.path);
         pushed++;
       } catch (err) {
         const ae = err as ApiError;
         if (ae.status === 409) {
           const info: SyncConflictInfo = {
             path: item.path,
-            localSha256: (await localWorkspace.readFile(item.path))?.sha256 || '',
+            kind:
+              item.op === 'delete'
+                ? 'delete-modified'
+                : item.op === 'create' || ae.code === 'file_exists'
+                ? 'create-exists'
+                : 'modify',
+            scopeKey: ctx.scopeKey,
+            localSha256: item.op === 'delete' ? '' : (await localWorkspace.readFile(item.path, ctx.scopeKey))?.sha256 || item.localSha256,
             remoteSha256: ae.currentSha256 || '',
             baseSha256: item.baseSha256,
             remoteMtime: ae.mtime,
             localContent: item.content,
           };
           conflicts.push(info);
-          this.conflicts = [...this.conflicts.filter((c) => c.path !== item.path), info];
+          this.setScopeConflict(ctx.scopeKey, info);
         } else if (isNetworkFailure(err)) {
           errors.push(`网络中断，保留 ${item.path} 待重连补传`);
           break;
@@ -250,120 +383,236 @@ export class HybridSyncBackend implements StudioBackend {
         }
       }
     }
+
+    // Flush scoped sidecar metadata queue (.tympproj.json: lyric drafts, mixer, view prefs)
+    const metaItems: SyncMetaOutboxItem[] = await localWorkspace.getMetaOutbox(ctx.scopeKey);
+    const activeFileOutbox = await localWorkspace.getOutbox(ctx.scopeKey);
+    const deletedPaths = new Set(activeFileOutbox.filter((x) => x.op === 'delete').map((x) => x.path));
+    const conflictPaths = new Set(conflicts.map((c) => c.path));
+
+    for (const mi of metaItems) {
+      if (mi.scopeKey && mi.scopeKey !== ctx.scopeKey) continue;
+      if (deletedPaths.has(mi.path) || conflictPaths.has(mi.path)) continue;
+      const ws = mi.workspaceRoot || ctx.workspaceRoot;
+      try {
+        await ctx.remote.saveMeta(mi.path, mi.meta, { workspaceRoot: ws });
+        await localWorkspace.ackMetaOutboxRevision(mi.path, mi.revisionId, mi.metaSha256, ctx.scopeKey);
+        pushed++;
+      } catch (err) {
+        if (isNetworkFailure(err)) {
+          errors.push(`网络中断，保留 ${mi.path} 侧车元数据待补传`);
+          break;
+        }
+        errors.push(`${mi.path} 元数据同步失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
     this.onStateChanged?.();
     return { pushed, conflicts, errors };
   }
 
   /** Performs full bidirectional SHA-256 incremental sync using `GET /api/v1/sync/manifest`. */
   public async syncNow(): Promise<SyncSummary> {
-    if (this.syncing) {
+    const ctx = await this.pinContext();
+    if (this.syncingScopes.has(ctx.scopeKey)) {
       return {
         pushed: 0,
         pulled: 0,
-        queued: await this.getPendingCount(),
-        conflicts: this.getConflicts(),
+        queued: await localWorkspace.getPendingCount(ctx.scopeKey),
+        conflicts: this.getConflicts(ctx.scopeKey),
         errors: [],
         syncedAt: new Date().toISOString(),
       };
     }
-    this.syncing = true;
+    this.syncingScopes.add(ctx.scopeKey);
     try {
       const net = await getNetworkStatus();
       if (!net.connected) {
         return {
           pushed: 0,
           pulled: 0,
-          queued: await this.getPendingCount(),
-          conflicts: this.getConflicts(),
+          queued: await localWorkspace.getPendingCount(ctx.scopeKey),
+          conflicts: this.getConflicts(ctx.scopeKey),
           errors: ['当前处于离线状态，已保留本地待同步队列'],
           syncedAt: new Date().toISOString(),
         };
       }
-      const ob = await this.flushOutbox();
+
+      const manifest = await ctx.remote.syncManifest();
+      const wsRoot = ctx.workspaceRoot || manifest.workspaceRoot || undefined;
+      const boundCtx: PinnedContext = { ...ctx, workspaceRoot: wsRoot };
+
+      const ob = await this.flushOutbox(boundCtx);
       let pulled = 0;
       const errors = [...ob.errors];
       const conflicts = [...ob.conflicts];
 
-      const manifest = await this.remote.syncManifest();
-      const idx = await localWorkspace.getSyncIndex();
-      const pendingSet = new Set((await localWorkspace.getOutbox()).map((x) => x.path));
+      // Refresh manifest after flushing only if we pushed something, or reuse & map meta SHAs
+      const freshManifest = ob.pushed > 0 ? await ctx.remote.syncManifest().catch(() => manifest) : manifest;
+      const metaShaByScore = new Map<string, string>();
+      for (const e of freshManifest.entries) {
+        if (e.path.toLowerCase().endsWith('.tympproj.json')) {
+          metaShaByScore.set(normalizeRelPath(e.path.slice(0, -'.tympproj.json'.length)), e.sha256);
+        }
+      }
 
-      for (const re of manifest.entries) {
-        if (!re.path.toLowerCase().endsWith('.tymp')) continue;
-        if (pendingSet.has(re.path)) continue;
-        const localRec = await localWorkspace.readFile(re.path);
-        const srec = idx[re.path];
+      const [idx, curOutbox, curMetaOutbox] = await Promise.all([
+        localWorkspace.getSyncIndex(ctx.scopeKey),
+        localWorkspace.getOutbox(ctx.scopeKey),
+        localWorkspace.getMetaOutbox(ctx.scopeKey),
+      ]);
+      const pendingSet = new Set(curOutbox.map((x) => x.path));
+      const pendingMetaSet = new Set(curMetaOutbox.map((x) => x.path));
+
+      for (const re of freshManifest.entries) {
+        const norm = normalizeRelPath(re.path);
+        if (!norm.toLowerCase().endsWith('.tymp')) continue;
+        // Skip anything with an unconfirmed local save, create, or DELETE tombstone!
+        if (pendingSet.has(norm)) continue;
+
+        const localRec = await localWorkspace.readFile(norm, ctx.scopeKey);
+        const srec = idx[norm];
+        const remoteMetaSha = metaShaByScore.get(norm) || '';
 
         if (!localRec) {
           // New remote file -> pull down
           try {
-            const opened = await this.remote.openFile(re.path);
-            await localWorkspace.writeFile(re.path, opened.content, 'sync-pull', false);
-            if (opened.meta) await localWorkspace.writeMeta(re.path, opened.meta);
-            await localWorkspace.setSyncRecord({
-              path: re.path,
-              baseSha256: opened.sha256,
-              localSha256: opened.sha256,
-              remoteSha256: opened.sha256,
-              updatedAt: new Date().toISOString(),
-            });
+            const opened = await ctx.remote.openFileRaw(norm).catch(() => ctx.remote.openFile(norm));
+            const latestBox = await localWorkspace.getOutbox(ctx.scopeKey);
+            if (latestBox.some((x) => x.path === norm)) continue;
+            await localWorkspace.writeFile(norm, opened.content, 'sync-pull', false, ctx.scopeKey);
+            let metaFields: Partial<SyncSummary> & { baseMetaSha256?: string; localMetaSha256?: string; remoteMetaSha256?: string } = {};
+            if (opened.meta && !pendingMetaSet.has(norm)) {
+              const wm = await localWorkspace.writeMeta(norm, opened.meta, ctx.scopeKey);
+              metaFields = {
+                baseMetaSha256: remoteMetaSha || wm.sha256,
+                localMetaSha256: remoteMetaSha || wm.sha256,
+                remoteMetaSha256: remoteMetaSha || wm.sha256,
+              };
+            }
+            await localWorkspace.setSyncRecord(
+              {
+                path: norm,
+                scopeKey: ctx.scopeKey,
+                workspaceRoot: wsRoot,
+                baseSha256: opened.sha256,
+                localSha256: opened.sha256,
+                remoteSha256: opened.sha256,
+                baseMetaSha256: metaFields.baseMetaSha256,
+                localMetaSha256: metaFields.localMetaSha256,
+                remoteMetaSha256: metaFields.remoteMetaSha256,
+                updatedAt: new Date().toISOString(),
+              },
+              ctx.scopeKey
+            );
             pulled++;
           } catch (e) {
-            errors.push(`拉取 ${re.path} 失败: ${e instanceof Error ? e.message : String(e)}`);
+            errors.push(`拉取 ${norm} 失败: ${e instanceof Error ? e.message : String(e)}`);
           }
           continue;
         }
 
         if (localRec.sha256 === re.sha256) {
-          if (!srec || srec.baseSha256 !== re.sha256) {
-            await localWorkspace.setSyncRecord({
-              path: re.path,
-              baseSha256: re.sha256,
-              localSha256: re.sha256,
-              remoteSha256: re.sha256,
-              updatedAt: new Date().toISOString(),
-            });
+          // Score body matches — check whether remote sidecar metadata changed (while respecting pending local meta!).
+          let metaFields: { baseMetaSha256?: string; localMetaSha256?: string; remoteMetaSha256?: string } = {};
+          if (remoteMetaSha && !pendingMetaSet.has(norm) && srec?.remoteMetaSha256 !== remoteMetaSha) {
+            try {
+              const opened = await ctx.remote.openFileRaw(norm).catch(() => ctx.remote.openFile(norm));
+              const latestMeta = await localWorkspace.getMetaOutbox(ctx.scopeKey);
+              if (opened.meta && !latestMeta.some((x) => x.path === norm)) {
+                await localWorkspace.writeMeta(norm, opened.meta, ctx.scopeKey);
+                metaFields = {
+                  baseMetaSha256: remoteMetaSha,
+                  localMetaSha256: remoteMetaSha,
+                  remoteMetaSha256: remoteMetaSha,
+                };
+              }
+            } catch { /* non-fatal meta refresh */ }
+          }
+          if (!srec || srec.baseSha256 !== re.sha256 || metaFields.remoteMetaSha256) {
+            await localWorkspace.setSyncRecord(
+              {
+                path: norm,
+                scopeKey: ctx.scopeKey,
+                workspaceRoot: wsRoot,
+                baseSha256: re.sha256,
+                localSha256: re.sha256,
+                remoteSha256: re.sha256,
+                ...metaFields,
+                updatedAt: new Date().toISOString(),
+              },
+              ctx.scopeKey
+            );
           }
           continue;
         }
 
         const base = srec?.baseSha256 || '';
         if (base && localRec.sha256 === base) {
-          // Remote advanced cleanly -> pull
+          // Remote advanced cleanly -> pull (preserving any unsynced local sidecar meta!)
           try {
-            const opened = await this.remote.openFile(re.path);
-            await localWorkspace.writeFile(re.path, opened.content, 'sync-pull', true);
-            if (opened.meta) await localWorkspace.writeMeta(re.path, opened.meta);
-            await localWorkspace.setSyncRecord({
-              path: re.path,
-              baseSha256: opened.sha256,
-              localSha256: opened.sha256,
-              remoteSha256: opened.sha256,
-              updatedAt: new Date().toISOString(),
-            });
+            const opened = await ctx.remote.openFileRaw(norm).catch(() => ctx.remote.openFile(norm));
+            const [latestBox, latestMeta] = await Promise.all([
+              localWorkspace.getOutbox(ctx.scopeKey),
+              localWorkspace.getMetaOutbox(ctx.scopeKey),
+            ]);
+            if (latestBox.some((x) => x.path === norm)) continue;
+            await localWorkspace.writeFile(norm, opened.content, 'sync-pull', true, ctx.scopeKey);
+            let metaFields: { baseMetaSha256?: string; localMetaSha256?: string; remoteMetaSha256?: string } = {};
+            if (opened.meta && !latestMeta.some((x) => x.path === norm)) {
+              const wm = await localWorkspace.writeMeta(norm, opened.meta, ctx.scopeKey);
+              metaFields = {
+                baseMetaSha256: remoteMetaSha || wm.sha256,
+                localMetaSha256: remoteMetaSha || wm.sha256,
+                remoteMetaSha256: remoteMetaSha || wm.sha256,
+              };
+            }
+            await localWorkspace.setSyncRecord(
+              {
+                path: norm,
+                scopeKey: ctx.scopeKey,
+                workspaceRoot: wsRoot,
+                baseSha256: opened.sha256,
+                localSha256: opened.sha256,
+                remoteSha256: opened.sha256,
+                ...metaFields,
+                updatedAt: new Date().toISOString(),
+              },
+              ctx.scopeKey
+            );
             pulled++;
           } catch (e) {
-            errors.push(`更新 ${re.path} 失败: ${e instanceof Error ? e.message : String(e)}`);
+            errors.push(`更新 ${norm} 失败: ${e instanceof Error ? e.message : String(e)}`);
           }
         } else if (base && re.sha256 === base) {
           // Local advanced cleanly -> push
           try {
-            const res = await this.remote.saveFile(re.path, localRec.content, 'sync-push', { expectedSha256: base });
-            await localWorkspace.setSyncRecord({
-              path: re.path,
-              baseSha256: res.sha256,
-              localSha256: res.sha256,
-              remoteSha256: res.sha256,
-              updatedAt: new Date().toISOString(),
+            const res = await ctx.remote.saveFile(norm, localRec.content, 'sync-push', {
+              expectedSha256: base,
+              workspaceRoot: wsRoot,
             });
+            await localWorkspace.setSyncRecord(
+              {
+                path: norm,
+                scopeKey: ctx.scopeKey,
+                workspaceRoot: wsRoot,
+                baseSha256: res.sha256,
+                localSha256: res.sha256,
+                remoteSha256: res.sha256,
+                updatedAt: new Date().toISOString(),
+              },
+              ctx.scopeKey
+            );
             ob.pushed++;
           } catch (e) {
-            errors.push(`推送 ${re.path} 失败: ${e instanceof Error ? e.message : String(e)}`);
+            errors.push(`推送 ${norm} 失败: ${e instanceof Error ? e.message : String(e)}`);
           }
         } else {
           // Diverged on both sides -> surface 3-way conflict!
           const ci: SyncConflictInfo = {
-            path: re.path,
+            path: norm,
+            kind: base ? 'modify' : 'create-exists',
+            scopeKey: ctx.scopeKey,
             localSha256: localRec.sha256,
             remoteSha256: re.sha256,
             baseSha256: base,
@@ -371,7 +620,7 @@ export class HybridSyncBackend implements StudioBackend {
             localContent: localRec.content,
           };
           conflicts.push(ci);
-          this.conflicts = [...this.conflicts.filter((c) => c.path !== re.path), ci];
+          this.setScopeConflict(ctx.scopeKey, ci);
         }
       }
 
@@ -379,13 +628,13 @@ export class HybridSyncBackend implements StudioBackend {
       return {
         pushed: ob.pushed,
         pulled,
-        queued: await this.getPendingCount(),
+        queued: await localWorkspace.getPendingCount(ctx.scopeKey),
         conflicts,
         errors,
         syncedAt: new Date().toISOString(),
       };
     } finally {
-      this.syncing = false;
+      this.syncingScopes.delete(ctx.scopeKey);
     }
   }
 
@@ -394,115 +643,310 @@ export class HybridSyncBackend implements StudioBackend {
     path: string,
     choice: 'keep-local' | 'use-remote' | 'save-copy'
   ): Promise<{ conflictCopyPath?: string; content: string; sha256: string }> {
+    const ctx = await this.pinContext();
     const norm = normalizeRelPath(path);
-    const localRec = await localWorkspace.readFile(norm);
+    const conflict = this.getConflicts(ctx.scopeKey).find((c) => c.path === norm);
+    const localRec = await localWorkspace.readFile(norm, ctx.scopeKey);
+
     if (choice === 'keep-local') {
+      if (conflict?.kind === 'delete-modified' && !localRec) {
+        await ctx.remote.deleteFile(norm, { workspaceRoot: ctx.workspaceRoot });
+        await localWorkspace.removeOutbox(norm, ctx.scopeKey);
+        await localWorkspace.removeMetaOutbox(norm, ctx.scopeKey);
+        await localWorkspace.deleteSyncRecord(norm, ctx.scopeKey);
+        this.clearScopeConflict(ctx.scopeKey, norm);
+        this.onStateChanged?.();
+        return { content: '', sha256: '' };
+      }
       if (!localRec) throw new Error(`本地文件不存在: ${norm}`);
-      const res = await this.remote.saveFile(norm, localRec.content, 'conflict-keep-local', { force: true });
-      await localWorkspace.removeOutbox(norm);
-      this.conflicts = this.conflicts.filter((c) => c.path !== norm);
-      await localWorkspace.setSyncRecord({
-        path: norm,
-        baseSha256: res.sha256,
-        localSha256: res.sha256,
-        remoteSha256: res.sha256,
-        updatedAt: new Date().toISOString(),
+      const pushed = await ctx.remote.saveFile(norm, localRec.content, 'conflict-keep-local', {
+        force: true,
+        workspaceRoot: ctx.workspaceRoot,
       });
+      await localWorkspace.removeOutbox(norm, ctx.scopeKey);
+      this.clearScopeConflict(ctx.scopeKey, norm);
+      await localWorkspace.setSyncRecord(
+        {
+          path: norm,
+          scopeKey: ctx.scopeKey,
+          workspaceRoot: ctx.workspaceRoot,
+          baseSha256: pushed.sha256,
+          localSha256: pushed.sha256,
+          remoteSha256: pushed.sha256,
+          updatedAt: new Date().toISOString(),
+        },
+        ctx.scopeKey
+      );
       this.onStateChanged?.();
-      return { content: localRec.content, sha256: res.sha256 };
+      return { content: localRec.content, sha256: pushed.sha256 };
     }
 
-    const remoteRes = await this.remote.openFile(norm);
-    if (choice === 'save-copy' && localRec) {
-      const stamp = new Date().toISOString().replace(/[:.T]/g, '-').slice(0, 19);
-      const copyPath = norm.replace(/\.tymp$/i, '') + `_mobile_conflict_${stamp}.tymp`;
-      await localWorkspace.writeFile(copyPath, localRec.content, 'conflict-copy', false);
+    const remoteRes = await ctx.remote.openFileRaw(norm).catch(() => ctx.remote.openFile(norm));
+    if (choice === 'save-copy') {
+      if (!localRec) throw new Error(`本地文件不存在: ${norm}`);
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      const copyPath = norm.replace(/(\.[^.]+)?$/, `.conflict-${stamp}$1`);
+      await localWorkspace.writeFile(copyPath, localRec.content, 'conflict-copy', false, ctx.scopeKey);
       try {
-        await this.remote.saveFile(copyPath, localRec.content, 'conflict-copy', { force: true });
-      } catch { /* saved locally at minimum */ }
-      await localWorkspace.writeFile(norm, remoteRes.content, 'conflict-use-remote', true);
-      await localWorkspace.removeOutbox(norm);
-      this.conflicts = this.conflicts.filter((c) => c.path !== norm);
-      await localWorkspace.setSyncRecord({
-        path: norm,
-        baseSha256: remoteRes.sha256,
-        localSha256: remoteRes.sha256,
-        remoteSha256: remoteRes.sha256,
-        updatedAt: new Date().toISOString(),
-      });
+        const cp = await ctx.remote.saveFile(copyPath, localRec.content, 'conflict-copy', {
+          createOnly: true,
+          workspaceRoot: ctx.workspaceRoot,
+        });
+        await localWorkspace.setSyncRecord(
+          {
+            path: copyPath,
+            scopeKey: ctx.scopeKey,
+            workspaceRoot: ctx.workspaceRoot,
+            baseSha256: cp.sha256,
+            localSha256: cp.sha256,
+            remoteSha256: cp.sha256,
+            updatedAt: new Date().toISOString(),
+          },
+          ctx.scopeKey
+        );
+      } catch {
+        await localWorkspace.enqueueOutbox(
+          {
+            path: copyPath,
+            op: 'create',
+            content: localRec.content,
+            localSha256: localRec.sha256,
+            baseSha256: '',
+            reason: 'conflict-copy',
+            workspaceRoot: ctx.workspaceRoot,
+          },
+          ctx.scopeKey
+        );
+      }
+      await localWorkspace.writeFile(norm, remoteRes.content, 'conflict-use-remote', true, ctx.scopeKey);
+      if (remoteRes.meta) await localWorkspace.writeMeta(norm, remoteRes.meta, ctx.scopeKey);
+      await localWorkspace.removeOutbox(norm, ctx.scopeKey);
+      this.clearScopeConflict(ctx.scopeKey, norm);
+      await localWorkspace.setSyncRecord(
+        {
+          path: norm,
+          scopeKey: ctx.scopeKey,
+          workspaceRoot: ctx.workspaceRoot,
+          baseSha256: remoteRes.sha256,
+          localSha256: remoteRes.sha256,
+          remoteSha256: remoteRes.sha256,
+          updatedAt: new Date().toISOString(),
+        },
+        ctx.scopeKey
+      );
       this.onStateChanged?.();
       return { conflictCopyPath: copyPath, content: remoteRes.content, sha256: remoteRes.sha256 };
     }
 
     // use-remote
-    await localWorkspace.writeFile(norm, remoteRes.content, 'conflict-use-remote', true);
-    if (remoteRes.meta) await localWorkspace.writeMeta(norm, remoteRes.meta);
-    await localWorkspace.removeOutbox(norm);
-    this.conflicts = this.conflicts.filter((c) => c.path !== norm);
-    await localWorkspace.setSyncRecord({
-      path: norm,
-      baseSha256: remoteRes.sha256,
-      localSha256: remoteRes.sha256,
-      remoteSha256: remoteRes.sha256,
-      updatedAt: new Date().toISOString(),
-    });
+    await localWorkspace.writeFile(norm, remoteRes.content, 'conflict-use-remote', true, ctx.scopeKey);
+    if (remoteRes.meta) await localWorkspace.writeMeta(norm, remoteRes.meta, ctx.scopeKey);
+    await localWorkspace.removeOutbox(norm, ctx.scopeKey);
+    await localWorkspace.removeMetaOutbox(norm, ctx.scopeKey);
+    this.clearScopeConflict(ctx.scopeKey, norm);
+    await localWorkspace.setSyncRecord(
+      {
+        path: norm,
+        scopeKey: ctx.scopeKey,
+        workspaceRoot: ctx.workspaceRoot,
+        baseSha256: remoteRes.sha256,
+        localSha256: remoteRes.sha256,
+        remoteSha256: remoteRes.sha256,
+        updatedAt: new Date().toISOString(),
+      },
+      ctx.scopeKey
+    );
     this.onStateChanged?.();
     return { content: remoteRes.content, sha256: remoteRes.sha256 };
   }
 
-  public async deleteFile(path: string) {
-    await this.local.deleteFile(path);
-    await localWorkspace.removeOutbox(path);
+  public async deleteFile(path: string, opts?: { expectedSha256?: string; workspaceRoot?: string }) {
+    const ctx = await this.pinContext();
+    const norm = normalizeRelPath(path);
+    const ws = opts?.workspaceRoot || ctx.workspaceRoot;
+    const syncIdx = await localWorkspace.getSyncIndex(ctx.scopeKey);
+    const baseSha = opts?.expectedSha256 || syncIdx[norm]?.baseSha256 || syncIdx[norm]?.remoteSha256 || '';
+
+    await this.local.deleteFile(norm, undefined, ctx.scopeKey);
+    await localWorkspace.removeMetaOutbox(norm, ctx.scopeKey);
+
+    // Enqueue a delete tombstone first; if it cancels an unpushed local `create`, we're done!
+    const tombstone = await localWorkspace.enqueueOutbox(
+      {
+        path: norm,
+        op: 'delete',
+        content: '',
+        localSha256: '',
+        baseSha256: baseSha,
+        reason: 'delete',
+        workspaceRoot: ws,
+      },
+      ctx.scopeKey
+    );
+    if (!tombstone) {
+      await localWorkspace.deleteSyncRecord(norm, ctx.scopeKey);
+      this.clearScopeConflict(ctx.scopeKey, norm);
+      this.onStateChanged?.();
+      return { ok: true, queued: false };
+    }
+
+    const net = await getNetworkStatus();
+    if (!net.connected) {
+      this.onStateChanged?.();
+      return { ok: true, queued: true };
+    }
+
     try {
-      await this.remote.deleteFile(path);
-    } catch { /* remote delete best-effort when offline */ }
-    this.onStateChanged?.();
-    return { ok: true };
+      const r = await ctx.remote.deleteFile(norm, {
+        expectedSha256: tombstone.baseSha256 || undefined,
+        workspaceRoot: ws,
+      });
+      await localWorkspace.ackOutboxRevision(norm, tombstone.revisionId, 'delete', '', ctx.scopeKey, ws);
+      this.clearScopeConflict(ctx.scopeKey, norm);
+      this.onStateChanged?.();
+      return { ok: true, alreadyDeleted: r.alreadyDeleted, queued: false };
+    } catch (err) {
+      const ae = err as ApiError;
+      if (ae.status === 409) {
+        this.setScopeConflict(ctx.scopeKey, {
+          path: norm,
+          kind: 'delete-modified',
+          scopeKey: ctx.scopeKey,
+          localSha256: '',
+          remoteSha256: ae.currentSha256 || '',
+          baseSha256: tombstone.baseSha256,
+          remoteMtime: ae.mtime,
+          localContent: '',
+        });
+        this.onStateChanged?.();
+        throw err;
+      }
+      if (isNetworkFailure(err)) {
+        this.onStateChanged?.();
+        return { ok: true, queued: true };
+      }
+      throw err;
+    }
   }
 
   public async createScore(path: string, spec: Record<string, unknown>) {
-    const res = await this.local.createScore(path, spec);
-    try {
-      const pushed = await this.remote.saveFile(res.path, res.content, 'new', { force: false });
-      await localWorkspace.setSyncRecord({
+    const ctx = await this.pinContext();
+    const res = await this.local.createScore(path, spec, ctx.scopeKey);
+    const queued = await localWorkspace.enqueueOutbox(
+      {
         path: res.path,
-        baseSha256: pushed.sha256,
+        op: 'create',
+        content: res.content,
         localSha256: res.sha256,
-        remoteSha256: pushed.sha256,
-        updatedAt: new Date().toISOString(),
-      });
-    } catch {
-      await localWorkspace.enqueueOutbox({ path: res.path, content: res.content, baseSha256: '', reason: 'new' });
+        baseSha256: '',
+        reason: 'new',
+        workspaceRoot: ctx.workspaceRoot,
+      },
+      ctx.scopeKey
+    );
+    const rev = queued?.revisionId ?? '';
+
+    const net = await getNetworkStatus();
+    if (!net.connected) {
       this.onStateChanged?.();
+      return res;
     }
-    return res;
+
+    try {
+      // Atomic create-only (`If-None-Match: *`) — NEVER overwrites an existing remote original!
+      const pushed = await ctx.remote.saveFile(res.path, res.content, 'new', {
+        createOnly: true,
+        workspaceRoot: ctx.workspaceRoot,
+      });
+      await localWorkspace.ackOutboxRevision(res.path, rev, 'create', pushed.sha256, ctx.scopeKey, ctx.workspaceRoot);
+      this.clearScopeConflict(ctx.scopeKey, res.path);
+      this.onStateChanged?.();
+      return res;
+    } catch (err) {
+      const ae = err as ApiError;
+      if (ae.status === 409) {
+        // Keep local draft intact & surface explicit conflict so user can rename or confirm overwrite!
+        this.setScopeConflict(ctx.scopeKey, {
+          path: res.path,
+          kind: 'create-exists',
+          scopeKey: ctx.scopeKey,
+          localSha256: res.sha256,
+          remoteSha256: ae.currentSha256 || '',
+          baseSha256: '',
+          remoteMtime: ae.mtime,
+          localContent: res.content,
+        });
+        this.onStateChanged?.();
+        const conflictErr = new Error(
+          `服务器已存在同名文件 "${res.path}"，已保护服务器原稿并保留本地新稿；请改名另存或在同步冲突面板中明确确认覆盖`
+        ) as ApiError;
+        conflictErr.status = 409;
+        conflictErr.code = 'file_exists';
+        conflictErr.currentSha256 = ae.currentSha256;
+        conflictErr.mtime = ae.mtime;
+        throw conflictErr;
+      }
+      if (isNetworkFailure(err)) {
+        this.onStateChanged?.();
+        return res;
+      }
+      throw err;
+    }
   }
 
   public async saveMeta(path: string, meta: ProjectMeta, opts?: { workspaceRoot?: string; keepalive?: boolean }) {
-    await this.local.saveMeta(path, meta);
+    const ctx = await this.pinContext();
+    const norm = normalizeRelPath(path);
+    const ws = opts?.workspaceRoot || ctx.workspaceRoot;
+    const saved = await localWorkspace.writeMeta(norm, meta, ctx.scopeKey);
+    const syncIdx = await localWorkspace.getSyncIndex(ctx.scopeKey);
+    const queued = await localWorkspace.enqueueMetaOutbox(
+      {
+        path: norm,
+        meta,
+        metaSha256: saved.sha256,
+        baseMetaSha256: syncIdx[norm]?.baseMetaSha256 || '',
+        workspaceRoot: ws,
+      },
+      ctx.scopeKey
+    );
+
+    const net = await getNetworkStatus();
+    if (!net.connected) {
+      this.onStateChanged?.();
+      return { ok: true };
+    }
+
     try {
-      await this.remote.saveMeta(path, meta, opts);
-    } catch { /* keep local copy when offline */ }
+      await ctx.remote.saveMeta(norm, meta, { ...opts, workspaceRoot: ws });
+      await localWorkspace.ackMetaOutboxRevision(norm, queued.revisionId, saved.sha256, ctx.scopeKey);
+      this.onStateChanged?.();
+    } catch {
+      // Retain queued sidecar revision for replay on reconnect / syncNow!
+      this.onStateChanged?.();
+    }
     return { ok: true };
   }
 
   public async listSnapshots(path: string) {
+    const ctx = await this.pinContext();
     try {
-      const remoteSnaps = await this.remote.listSnapshots(path);
+      const remoteSnaps = await ctx.remote.listSnapshots(path);
       if (remoteSnaps.length > 0) return remoteSnaps;
     } catch { /* fallback to local snapshots */ }
-    return this.local.listSnapshots(path);
+    return this.local.listSnapshots(path, ctx.scopeKey);
   }
 
   public async restoreSnapshot(path: string, snapId: string) {
-    const localSnaps = await this.local.listSnapshots(path);
+    const ctx = await this.pinContext();
+    const localSnaps = await this.local.listSnapshots(path, ctx.scopeKey);
     if (localSnaps.some((s) => s.id === snapId)) {
-      const r = await this.local.restoreSnapshot(path, snapId);
+      const r = await this.local.restoreSnapshot(path, snapId, ctx.scopeKey);
       await this.saveFile(path, r.content, 'restore', { force: true }).catch(() => {});
       return r;
     }
-    const r = await this.remote.restoreSnapshot(path, snapId);
-    await localWorkspace.writeFile(r.path, r.content, 'restore', true);
+    const r = await ctx.remote.restoreSnapshot(path, snapId);
+    await localWorkspace.writeFile(r.path, r.content, 'restore', true, ctx.scopeKey);
     return r;
   }
 
@@ -535,21 +979,41 @@ export class HybridSyncBackend implements StudioBackend {
 
   public async exportDownload(srcPath: string, content: string, request: Record<string, unknown>, fallbackName: string) {
     const fmt = String(request.format || 'tymp');
-    if (this.local.canExportOffline(fmt) && !request.allWorks) {
+    if (this.local.canExportOffline(fmt)) {
       return this.local.exportDownload(srcPath, content, request, fallbackName);
     }
     return this.remote.exportDownload(srcPath, content, request, fallbackName);
   }
 
   public async importUpload(file: File, targetPath = '', parts = '') {
+    const ctx = await this.pinContext();
     const low = file.name.toLowerCase();
     if (low.endsWith('.mid') || low.endsWith('.midi') || low.endsWith('.mscz') || low.endsWith('.mscx')) {
-      const r = await this.remote.importUpload(file, targetPath, parts);
-      await localWorkspace.writeFile(r.file.path, r.file.content, 'import', false);
+      const r = await ctx.remote.importUpload(file, targetPath, parts);
+      await localWorkspace.writeFile(r.file.path, r.file.content, 'import', false, ctx.scopeKey);
+      await localWorkspace.setSyncRecord(
+        {
+          path: r.file.path,
+          scopeKey: ctx.scopeKey,
+          workspaceRoot: ctx.workspaceRoot,
+          baseSha256: r.file.sha256,
+          localSha256: r.file.sha256,
+          remoteSha256: r.file.sha256,
+          updatedAt: new Date().toISOString(),
+        },
+        ctx.scopeKey
+      );
       return r;
     }
-    const r = await this.local.importUpload(file, targetPath, parts);
-    await this.saveFile(r.file.path, r.file.content, 'import').catch(() => {});
+    const prevScope = localWorkspace.getActiveScope();
+    localWorkspace.setActiveScope(ctx.scopeKey);
+    let r: { file: FileReadResult; log: string };
+    try {
+      r = await this.local.importUpload(file, targetPath, parts);
+    } finally {
+      localWorkspace.setActiveScope(prevScope);
+    }
+    await this.saveFile(r.file.path, r.file.content, 'import', { createOnly: true }).catch(() => {});
     return r;
   }
 
@@ -567,20 +1031,21 @@ export class HybridSyncBackend implements StudioBackend {
   public aiRollbackTurn(turnId: string) { return this.remote.aiRollbackTurn(turnId); }
 
   public subscribeEvents(handlers: EventHandlers): () => void {
+    let disposed = false;
     const unsubWs = this.remote.subscribeEvents({
-      onAi: handlers.onAi,
-      onWorkspaceChanged: handlers.onWorkspaceChanged,
-      onFileChanged: (info) => {
-        handlers.onFileChanged?.(info);
-      },
+      onAi: (ev) => { if (!disposed) handlers.onAi?.(ev); },
+      onWorkspaceChanged: (info) => { if (!disposed) handlers.onWorkspaceChanged?.(info); },
+      onFileChanged: (info) => { if (!disposed) handlers.onFileChanged?.(info); },
     });
     const unsubNet = subscribeNetworkStatus((status) => {
+      if (disposed) return;
       if (status.connected) {
         void this.flushOutbox().catch(() => {});
       }
       this.onStateChanged?.();
     });
     return () => {
+      disposed = true;
       unsubWs();
       unsubNet();
     };

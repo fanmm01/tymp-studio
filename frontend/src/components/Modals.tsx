@@ -181,12 +181,14 @@ const NewScoreModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
       onClose();
     } catch (e) {
       const apiErr = e as Partial<ApiError> | null;
+      const targetName = trimmed.endsWith('.tymp') || trimmed.endsWith('.txt') ? trimmed : trimmed + '.tymp';
+      const rawMsg = e instanceof Error ? e.message : String(e);
       const msg =
         apiErr?.status === 409
-          ? `同名乐谱 "${trimmed.endsWith('.tymp') || trimmed.endsWith('.txt') ? trimmed : trimmed + '.tymp'}" 已存在，已拒绝覆盖原稿，请更换文件名。`
-          : e instanceof Error
-          ? e.message
-          : String(e);
+          ? rawMsg && rawMsg.includes('保留本地新稿')
+            ? rawMsg
+            : `同名乐谱 "${targetName}" 已存在，已拒绝覆盖原稿，请更换文件名。`
+          : rawMsg;
       setErr(msg);
       showToast(`创建失败: ${msg}`, 'danger');
     } finally {
@@ -382,9 +384,13 @@ const ExportModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
         if (actual) showToast(`已下载 ${actual}`, 'success');
       } else {
         const res = await api.exportToWorkspace(filePath, content, buildReq());
-        setLog(res.log || `已写入 ${res.outPath}`);
-        await refreshFiles();
-        showToast(`已导出至工作区: ${res.outPath}`, 'success');
+        if (res.cancelled || !res.ok) {
+          setLog(res.log || '已取消导出');
+        } else {
+          setLog(res.log || `已写入 ${res.outPath}`);
+          await refreshFiles();
+          showToast(`已导出至工作区: ${res.outPath}`, 'success');
+        }
       }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);

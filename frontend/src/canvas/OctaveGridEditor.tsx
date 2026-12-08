@@ -29,6 +29,10 @@ import {
   smartBackspaceTarget,
 } from '../editor/beatNavigation';
 import {
+  resolveGridPastePayload,
+  TYMP_BUNDLE_MIME,
+} from '../editor/clipboardPaste';
+import {
   detectHeadWidth,
   musicOfLine,
   splitDocLines,
@@ -275,7 +279,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
   const imeInputRef = useRef<HTMLInputElement>(null);
   const composingRef = useRef(false);
   const keydownDedupRef = useRef<{ ch: string; ts: number }>({ ch: '', ts: 0 });
-  const lastCopiedPlainRef = useRef<string | null>(null);
+  const copyHandledTsRef = useRef(0);
   const pastePlainOnlyRef = useRef(false);
   const pasteHandledTsRef = useRef(0);
   const [gridFocused, setGridFocused] = useState(false);
@@ -2937,23 +2941,27 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
 
     // Copy / Cut / Paste voice bundle (supports single-line & multi-line rectangular selections + aux rows!)
     if (ctrl && (e.key.toLowerCase() === 'c' || e.key.toLowerCase() === 'x')) {
-      e.preventDefault();
+      // Do NOT preventDefault: let native `copy`/`cut` run handleCopyEvent so both `text/plain`
+      // and `application/x-tymp-bundle` are placed cleanly on the OS clipboard (#16).
       const ranges: SelectionRange[] =
         curSels.length > 0
           ? curSels
           : [{ line: curCaret.line, colStart: curCaret.col, colEnd: curCaret.col + 1 }];
 
       const isCut = e.key.toLowerCase() === 'x';
+      const copyStartTs = performance.now();
+      let plainForFallback = '';
       if (ranges.length === 1) {
         const r = ranges[0];
         const bundle = copyVoiceBundle(curContent, r.line, r.colStart, r.colEnd, curAst);
-        lastCopiedPlainRef.current = bundle.numericSlice;
+        plainForFallback = bundle.numericSlice;
         setClipboardBundle(bundle);
-        try {
-          await navigator.clipboard.writeText(bundle.numericSlice);
-        } catch { /* ignore */ }
+        if (imeInputRef.current) {
+          imeInputRef.current.value = bundle.numericSlice || ' ';
+          imeInputRef.current.select();
+        }
         if (isCut) {
-          await commitTransaction({
+          void commitTransaction({
             label: `剪切 ${bundle.width} 列`,
             ops: [{ kind: 'splice_music', line: r.line, start: r.colStart, deleteCount: bundle.width, insert: ' '.repeat(bundle.width), headWidth }],
             prevCaret: curCaret,
@@ -2988,11 +2996,12 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           multiRows,
         };
         const plainMulti = multiRows.map((m) => m.bundle.numericSlice).join('\n');
-        lastCopiedPlainRef.current = plainMulti;
+        plainForFallback = plainMulti;
         setClipboardBundle(composite);
-        try {
-          await navigator.clipboard.writeText(plainMulti);
-        } catch { /* ignore */ }
+        if (imeInputRef.current) {
+          imeInputRef.current.value = plainMulti || ' ';
+          imeInputRef.current.select();
+        }
         if (isCut) {
           const ops: DocOp[] = ranges.map((r) => ({
             kind: 'splice_music',
@@ -3002,7 +3011,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
             insert: ' '.repeat(r.colEnd - r.colStart),
             headWidth,
           }));
-          await commitTransaction({
+          void commitTransaction({
             label: `批量剪切 ${ranges.length} 处`,
             ops,
             prevCaret: curCaret,
@@ -3013,6 +3022,16 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         const stats = selectionStats(ranges);
         showToast(`${isCut ? '已批量剪切' : '已批量复制'} ${stats.lines} 行 · ${stats.spans} 处（${stats.cols} 列）`, 'info');
       }
+      window.setTimeout(() => {
+        if (imeInputRef.current && imeInputRef.current.value) {
+          imeInputRef.current.value = '';
+        }
+        if (copyHandledTsRef.current < copyStartTs) {
+          try {
+            void navigator.clipboard.writeText(plainForFallback);
+          } catch { /* ignore */ }
+        }
+      }, 0);
       return;
     }
     if (ctrl && e.key.toLowerCase() === 'v') {
@@ -3329,18 +3348,21 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
   );
 
   const handleCopyEvent = useCallback((e: React.ClipboardEvent) => {
+    const target = e.target as HTMLElement | null;
+    if (target && target !== imeInputRef.current && target !== hostRef.current) return;
     const st = useStudioStore.getState();
     if (!st.clipboardBundle || !e.clipboardData) return;
     e.preventDefault();
+    copyHandledTsRef.current = performance.now();
+    if (imeInputRef.current) imeInputRef.current.value = '';
     const cb = st.clipboardBundle;
     const plain =
       cb.multiRows && cb.multiRows.length > 1
         ? cb.multiRows.map((m) => m.bundle.numericSlice).join('\n')
         : cb.numericSlice;
-    lastCopiedPlainRef.current = plain;
     e.clipboardData.setData('text/plain', plain);
     try {
-      e.clipboardData.setData('application/x-tymp-bundle', JSON.stringify(cb));
+      e.clipboardData.setData(TYMP_BUNDLE_MIME, JSON.stringify(cb));
     } catch { /* ignore unsupported custom MIME */ }
   }, []);
 
@@ -3360,34 +3382,13 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
       const includeAux = !pastePlainOnlyRef.current;
       pastePlainOnlyRef.current = false;
 
-      const rawCustom = e.clipboardData?.getData('application/x-tymp-bundle') ?? '';
-      if (rawCustom) {
-        try {
-          const parsed = JSON.parse(rawCustom) as Partial<VoiceClipboardBundle>;
-          if (
-            parsed &&
-            parsed.kind === 'tymp-voice-bundle' &&
-            typeof parsed.numericSlice === 'string' &&
-            typeof parsed.width === 'number' &&
-            Array.isArray(parsed.auxAboveSlices)
-          ) {
-            void applyPasteBundle(parsed as VoiceClipboardBundle, includeAux);
-            return;
-          }
-        } catch { /* fall through to plain text */ }
-      }
-
-      const rawPlain = e.clipboardData?.getData('text/plain') ?? '';
-      if (
-        st.clipboardBundle &&
-        lastCopiedPlainRef.current !== null &&
-        rawPlain === lastCopiedPlainRef.current
-      ) {
-        void applyPasteBundle(st.clipboardBundle, includeAux);
+      const resolved = resolveGridPastePayload((mime) => e.clipboardData?.getData(mime), includeAux);
+      if (resolved.kind === 'bundle') {
+        void applyPasteBundle(resolved.bundle, resolved.includeAux);
         return;
       }
-
-      if (!rawPlain) return;
+      if (resolved.kind === 'empty') return;
+      const rawPlain = resolved.text;
       const norm = rawPlain.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\t/g, '    ');
       const pasteLines = norm.split('\n');
       if (pasteLines.length > 1 && pasteLines[pasteLines.length - 1] === '') {
@@ -3688,6 +3689,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         if (e.target === hostRef.current) focusGrid();
       }}
       onCopy={handleCopyEvent}
+      onCut={handleCopyEvent}
       onPaste={handlePasteEvent}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
@@ -3718,6 +3720,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         onBlur={() => setGridFocused(false)}
         onKeyDown={handleKeyDown}
         onCopy={handleCopyEvent}
+        onCut={handleCopyEvent}
         onPaste={handlePasteEvent}
         onCompositionStart={() => {
           composingRef.current = true;

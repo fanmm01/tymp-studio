@@ -120,16 +120,23 @@ export const AiDrawer: React.FC = () => {
   };
   const hasSelectedInList = !aiModel || aiModels.some((m) => m.id === aiModel);
   const activeRunMsg = activeTurnId ? messages.find((m) => m.role === 'ai' && m.turnId === activeTurnId) : undefined;
-  const effectiveModelId = activeRunMsg?.model || aiModel || aiLastUsedModel || aiDefaultModel;
+  const lastDoneAiMsg = [...messages].reverse().find((m) => m.role === 'ai' && !m.pending);
+  const confirmedModelId = activeRunMsg?.model || aiLastUsedModel || '';
+  const selectedModelId = aiModel || '';
+  const effectiveModelId = confirmedModelId || selectedModelId || aiDefaultModel;
   const effectiveModelSource = activeRunMsg?.model
-    ? '运行中'
-    : aiModel
-      ? '已指定'
-      : aiLastUsedModel
-        ? '最近实际调用'
-        : aiDefaultModel
-          ? 'agy 默认配置'
-          : '';
+    ? '运行时已确认'
+    : selectedModelId && confirmedModelId === selectedModelId
+      ? '已选择 · 运行时已确认'
+      : selectedModelId
+        ? '已选择（待运行时确认）'
+        : confirmedModelId
+          ? '最近运行时已确认'
+          : aiDefaultModel
+            ? 'agy 默认配置（未运行）'
+            : lastDoneAiMsg && !lastDoneAiMsg.model
+              ? '运行时未报告'
+              : '';
 
   const handleSend = () => {
     if (!input.trim() || activeTurnId) return;
@@ -402,9 +409,15 @@ export const AiDrawer: React.FC = () => {
 
         {messages.map((m) => (
           <div key={m.id} className={`chat-msg ${m.role}`}>
-            {m.role === 'ai' && m.model && (
+            {m.role === 'ai' && (m.model || m.requestedModel || !m.pending) && (
               <div style={{ fontSize: 9.5, color: 'var(--text-muted)', marginBottom: 3, fontFamily: 'var(--font-mono)' }}>
-                model: {m.model}
+                {m.model ? (
+                  <>实际模型: {m.model}</>
+                ) : m.pending ? (
+                  <>{m.requestedModel ? `已请求: ${m.requestedModel}（等待运行时确认）` : '等待运行时报告模型…'}</>
+                ) : (
+                  <>{m.requestedModel ? `已请求: ${m.requestedModel} · 运行时未报告实际模型` : '实际模型: 运行时未报告'}</>
+                )}
               </div>
             )}
             {m.thoughts.length > 0 && (

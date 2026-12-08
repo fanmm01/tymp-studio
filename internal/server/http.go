@@ -112,7 +112,7 @@ func (s *HTTPServer) Handler() http.Handler {
 			if orig := r.Header.Get("Origin"); isAllowedDesktopOrigin(orig) {
 				w.Header().Set("Access-Control-Allow-Origin", orig)
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, If-Match, X-Tymp-Desktop-Token, X-Filename, X-Parts, X-Target-Path, Range")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, If-Match, If-None-Match, X-Tymp-Desktop-Token, X-Filename, X-Parts, X-Target-Path, Range")
 				w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, Content-Length, Content-Range, Accept-Ranges, ETag")
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
 				w.Header().Set("Vary", "Origin")
@@ -132,7 +132,7 @@ func (s *HTTPServer) Handler() http.Handler {
 			if s.svc.Auth.CheckOrigin(r) {
 				w.Header().Set("Access-Control-Allow-Origin", orig)
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, If-Match, X-Filename, X-Parts, X-Target-Path, Range")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, If-Match, If-None-Match, X-Filename, X-Parts, X-Target-Path, Range")
 				w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, Content-Length, Content-Range, Accept-Ranges, ETag")
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
 				w.Header().Set("Vary", "Origin")
@@ -320,6 +320,29 @@ func (s *HTTPServer) routes() {
 		writeJSON(w, 200, map[string]string{"id": out.ID, "status": out.Status})
 	})
 
+	// Internal loopback endpoint returning the live unsaved editor buffer for the active AI turn
+	s.mux.HandleFunc("/internal/ai/draft", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if r.Header.Get("X-Tymp-Internal-Token") != s.svc.AI.InternalToken() {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		turnID := strings.TrimSpace(r.URL.Query().Get("turnId"))
+		if turnID == "" {
+			writeErr(w, 400, fmt.Errorf("turnId is required"))
+			return
+		}
+		draft, ok := s.svc.AI.GetTurnDraft(turnID)
+		if !ok {
+			writeErr(w, 404, ai.ErrTurnNotFound)
+			return
+		}
+		writeJSON(w, 200, draft)
+	})
+
 	// System info & instruments
 	s.mux.HandleFunc("/api/v1/system", s.requireAuth(func(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
 		writeJSON(w, 200, s.svc.GetSystemInfo())
@@ -490,9 +513,47 @@ func (s *HTTPServer) routes() {
 				ExpectedSHA256 string `json:"expectedSha256"`
 				WorkspaceRoot  string `json:"workspaceRoot"`
 				Force          bool   `json:"force"`
+				CreateOnly     bool   `json:"createOnly"`
 			}
 			if err := json.Unmarshal(rawBody, &body); err != nil {
 				writeErr(w, 400, err)
+				return
+			}
+			createOnly := body.CreateOnly || strings.TrimSpace(r.Header.Get("If-None-Match")) == "*"
+			if createOnly && !body.Force {
+				sha, err := s.svc.CreateScoreRawExclusive(body.Path, body.Content, body.WorkspaceRoot)
+				if err != nil {
+					if errors.Is(err, workspace.ErrAlreadyExists) {
+						_, curSHA, _ := s.svc.Store.ReadFile(body.Path)
+						mtime := ""
+						if resolved, rerr := s.svc.Store.SafePath(body.Path); rerr == nil {
+							if st, serr := os.Stat(resolved); serr == nil {
+								mtime = st.ModTime().UTC().Format(time.RFC3339)
+							}
+						}
+						writeJSON(w, http.StatusConflict, map[string]any{
+							"error":         fmt.Sprintf("远端已存在同名文件 %q，已拒绝覆盖", body.Path),
+							"code":          "file_exists",
+							"currentSha256": curSHA,
+							"mtime":         mtime,
+						})
+						return
+					}
+					if errors.Is(err, app.ErrWorkspaceMismatch) {
+						writeJSON(w, http.StatusConflict, map[string]any{
+							"error": err.Error(),
+							"code":  "workspace_mismatch",
+						})
+						return
+					}
+					code := 500
+					if errors.Is(err, workspace.ErrPathEscape) {
+						code = 403
+					}
+					writeErr(w, code, err)
+					return
+				}
+				writeJSON(w, 200, map[string]any{"ok": true, "sha256": sha, "created": true})
 				return
 			}
 			expSHA := body.ExpectedSHA256
@@ -541,8 +602,45 @@ func (s *HTTPServer) routes() {
 			writeJSON(w, 200, map[string]any{"ok": true, "sha256": sha})
 		case http.MethodDelete:
 			p := r.URL.Query().Get("path")
-			if err := s.svc.Store.DeleteFile(p); err != nil {
-				writeErr(w, 400, err)
+			wsRoot := r.URL.Query().Get("workspaceRoot")
+			expSHA := strings.TrimSpace(r.URL.Query().Get("expectedSha256"))
+			if expSHA == "" {
+				if im := strings.TrimSpace(r.Header.Get("If-Match")); im != "" && im != "*" {
+					im = strings.TrimPrefix(im, "W/")
+					expSHA = strings.Trim(im, `"`)
+				}
+			}
+			if err := s.svc.DeleteScoreChecked(p, expSHA, wsRoot); err != nil {
+				var ce *workspace.ConflictError
+				if errors.As(err, &ce) {
+					mtime := ""
+					if resolved, rerr := s.svc.Store.SafePath(p); rerr == nil {
+						if st, serr := os.Stat(resolved); serr == nil {
+							mtime = st.ModTime().UTC().Format(time.RFC3339)
+						}
+					}
+					writeJSON(w, http.StatusConflict, map[string]any{
+						"error":          ce.Error(),
+						"code":           "conflict",
+						"expectedSha256": ce.ExpectedSHA,
+						"currentSha256":  ce.CurrentSHA,
+						"mtime":          mtime,
+					})
+					return
+				}
+				if errors.Is(err, workspace.ErrNotFound) && expSHA != "" {
+					writeJSON(w, 200, map[string]any{"ok": true, "alreadyDeleted": true})
+					return
+				}
+				if errors.Is(err, app.ErrWorkspaceMismatch) {
+					writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "workspace_mismatch"})
+					return
+				}
+				code := 400
+				if errors.Is(err, workspace.ErrPathEscape) {
+					code = 403
+				}
+				writeErr(w, code, err)
 				return
 			}
 			writeJSON(w, 200, map[string]bool{"ok": true})

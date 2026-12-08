@@ -34,7 +34,8 @@ export interface ChatMessage {
   id: string;
   role: 'user' | 'ai';
   turnId?: string;
-  model?: string;
+  requestedModel?: string;
+  model?: string; // strictly runtime-confirmed model reported by server stream events
   text: string;
   thoughts: string[];
   tools: string[];
@@ -239,6 +240,7 @@ interface StudioState {
 let parseTimer: ReturnType<typeof setTimeout> | null = null;
 let parseSeq = 0;
 let docGeneration = 0;
+let editVersion = 0;
 let saveSeq = 0;
 let lastAckedSaveSeq = 0;
 let openSeq = 0;
@@ -324,6 +326,7 @@ export function __resetStoreInternalTimersForTest() {
   }
   pendingMetaMap.clear();
   docGeneration = 0;
+  editVersion = 0;
   saveSeq = 0;
   lastAckedSaveSeq = 0;
   openSeq = 0;
@@ -536,19 +539,31 @@ export const useStudioStore = create<StudioState>((set, get) => {
           set({ booted: true });
           return;
         }
-        const [system, instruments, files] = await Promise.all([
+        const [sysRes, instRes, filesRes] = await Promise.allSettled([
           api.systemInfo(),
           api.instruments(),
           api.listFiles(''),
         ]);
+        const system = sysRes.status === 'fulfilled' ? sysRes.value : get().system;
+        const instruments = instRes.status === 'fulfilled' ? instRes.value : get().instruments;
+        const files = filesRes.status === 'fulfilled' ? filesRes.value : [];
+        if (filesRes.status === 'rejected') {
+          get().showToast(
+            `读取文件列表失败: ${filesRes.reason instanceof Error ? filesRes.reason.message : String(filesRes.reason)}`,
+            'danger'
+          );
+        } else if (instRes.status === 'rejected') {
+          // Optional catalog failure (e.g. headless `--core none` node without local WASM) must NOT block startup!
+          get().showToast('未获取到远端乐器目录（无核心节点可正常浏览与同步乐谱）', 'info');
+        }
         set({
-          system,
-          instruments,
+          system: system ?? null,
+          instruments: instruments ?? null,
           files,
           booted: true,
-          aiDefaultModel: system.ai?.defaultModel ?? '',
-          aiLastUsedModel: system.ai?.lastUsedModel ?? '',
-          aiModels: system.ai?.models?.length ? system.ai.models : [],
+          aiDefaultModel: system?.ai?.defaultModel ?? '',
+          aiLastUsedModel: system?.ai?.lastUsedModel ?? '',
+          aiModels: system?.ai?.models?.length ? system.ai.models : [],
         });
 
         // Auto-open first score file in workspace
@@ -628,6 +643,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
     clearActiveDocument: () => {
       docGeneration++;
+      editVersion++;
       openSeq++;
       lastAckedSaveSeq = saveSeq;
       cancelPendingParse();
@@ -684,6 +700,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
     loadOpenedResult: (res) => {
       docGeneration++;
+      editVersion++;
       lastAckedSaveSeq = saveSeq;
       cancelPendingParse();
       audioEngine.stop(true);
@@ -855,6 +872,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
     setContentRaw: (next, label = 'Edit', nextCaret) => {
       const st = get();
       if (next === st.content) return;
+      editVersion++;
       const entry: AppliedUndo = {
         label,
         beforeText: st.content,
@@ -875,6 +893,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
     applyToolResult: (next, ast, label, nextCaret, expandGroupIdx) => {
       const st = get();
+      editVersion++;
       const entry: AppliedUndo = {
         label,
         beforeText: st.content,
@@ -917,6 +936,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
       const st = get();
       const next = applyTransactionText(st.content, tx.ops);
       if (next === st.content) return st.ast;
+      editVersion++;
       const entry: AppliedUndo = {
         label: tx.label,
         beforeText: st.content,
@@ -963,6 +983,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
     undo: () => {
       const st = get();
       if (!st.undoStack.length) return;
+      editVersion++;
       const last = st.undoStack[st.undoStack.length - 1];
       set({
         content: last.beforeText,
@@ -978,6 +999,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
     redo: () => {
       const st = get();
       if (!st.redoStack.length) return;
+      editVersion++;
       const next = st.redoStack[st.redoStack.length - 1];
       set({
         content: next.afterText,
@@ -1236,18 +1258,38 @@ export const useStudioStore = create<StudioState>((set, get) => {
           sv2AutoPush: st.sv2AutoPush,
           selectionNote,
         });
-        const aiMsg: ChatMessage = {
-          id: 'a-' + res.turnId,
-          role: 'ai',
-          turnId: res.turnId,
-          model: st.aiModel || st.aiDefaultModel || undefined,
-          text: '',
-          thoughts: [],
-          tools: [],
-          pending: true,
-          timestamp: new Date().toISOString(),
-        };
-        set((s) => ({ activeTurnId: res.turnId, messages: [...s.messages, aiMsg] }));
+        const requestedModel = st.aiModel || undefined;
+        set((s) => {
+          const existingIdx = s.messages.findIndex((m) => m.role === 'ai' && m.turnId === res.turnId);
+          if (existingIdx >= 0) {
+            // Fast WebSocket events (`delta`/`done`/`error`) arrived BEFORE HTTP `/ai/chat` returned!
+            // Preserve streamed text, runtime-confirmed model, and terminal pending state — never duplicate or lock activeTurnId.
+            const messages = [...s.messages];
+            const prev = messages[existingIdx];
+            messages[existingIdx] = {
+              ...prev,
+              requestedModel: prev.requestedModel || requestedModel,
+            };
+            const stillRunning = prev.pending !== false && !prev.error;
+            return {
+              messages,
+              activeTurnId: stillRunning ? res.turnId : s.activeTurnId,
+            };
+          }
+          const aiMsg: ChatMessage = {
+            id: 'a-' + res.turnId,
+            role: 'ai',
+            turnId: res.turnId,
+            requestedModel,
+            // model remains undefined until server stream reports a runtime-confirmed model!
+            text: '',
+            thoughts: [],
+            tools: [],
+            pending: true,
+            timestamp: new Date().toISOString(),
+          };
+          return { activeTurnId: res.turnId, messages: [...s.messages, aiMsg] };
+        });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         set((s) => ({
@@ -1353,11 +1395,16 @@ export const useStudioStore = create<StudioState>((set, get) => {
         return;
       }
       const reqGen = docGeneration;
+      const reqEditVer = editVersion;
+      const reqContent = before.content;
       try {
         const p = await api.aiAcceptProposal(id);
         const st = get();
-        if (p.filePath === st.filePath && docGeneration === reqGen) {
+        const sameDoc = p.filePath === st.filePath && docGeneration === reqGen;
+        const editedInFlight = sameDoc && (editVersion !== reqEditVer || st.content !== reqContent);
+        if (sameDoc && !editedInFlight) {
           cancelPendingParse();
+          editVersion++;
           const entry: AppliedUndo = {
             label: `AI 补丁: ${p.explanation.slice(0, 24)}`,
             beforeText: st.content,
@@ -1376,13 +1423,26 @@ export const useStudioStore = create<StudioState>((set, get) => {
             activeDiffProposalId: st.activeDiffProposalId === id ? null : st.activeDiffProposalId,
             proposals: st.proposals.map((x) => (x.id === id ? { ...x, status: 'accepted' } : x)),
           });
+          get().showToast('已接受 AI 补丁并写入 Undo 栈', 'success');
+        } else if (editedInFlight) {
+          // User continued editing while accept request was in flight: preserve newer local buffer!
+          set({
+            savedContent: p.proposedText,
+            dirty: true,
+            activeDiffProposalId: st.activeDiffProposalId === id ? null : st.activeDiffProposalId,
+            proposals: st.proposals.map((x) => (x.id === id ? { ...x, status: 'accepted' } : x)),
+          });
+          get().showToast(
+            '服务端已应用该 AI 补丁，但检测到审批期间您有新输入，已保留当前未保存内容（保存时可对比处理冲突）',
+            'warn'
+          );
         } else {
           set({
             activeDiffProposalId: st.activeDiffProposalId === id ? null : st.activeDiffProposalId,
             proposals: st.proposals.map((x) => (x.id === id ? { ...x, status: 'accepted' } : x)),
           });
+          get().showToast('已接受 AI 补丁并写入 Undo 栈', 'success');
         }
-        get().showToast('已接受 AI 补丁并写入 Undo 栈', 'success');
       } catch (e) {
         get().showToast(`接受补丁失败: ${e instanceof Error ? e.message : String(e)}`, 'danger');
       }

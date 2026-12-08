@@ -556,6 +556,12 @@ func (s *Store) RestoreSnapshot(rel, snapID string) (string, error) {
 }
 
 func (s *Store) DeleteFile(rel string) error {
+	return s.DeleteFileIfMatch(rel, "")
+}
+
+// DeleteFileIfMatch removes a file after verifying expectedSHA (when non-empty) under store mutex.
+// Returns *ConflictError if disk content differs from expectedSHA, or ErrNotFound if already missing.
+func (s *Store) DeleteFileIfMatch(rel, expectedSHA string) error {
 	p, err := s.SafePath(rel)
 	if err != nil {
 		return err
@@ -563,7 +569,29 @@ func (s *Store) DeleteFile(rel string) error {
 	if strings.EqualFold(p, s.realRoot) {
 		return ErrPathEscape
 	}
-	return os.Remove(p)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if strings.TrimSpace(expectedSHA) != "" {
+		cur, rerr := os.ReadFile(p)
+		if rerr != nil {
+			if errors.Is(rerr, os.ErrNotExist) {
+				return ErrNotFound
+			}
+			return rerr
+		}
+		sum := sha256.Sum256(cur)
+		curSHA := hex.EncodeToString(sum[:])
+		if !strings.EqualFold(curSHA, strings.TrimSpace(expectedSHA)) {
+			return &ConflictError{ExpectedSHA: expectedSHA, CurrentSHA: curSHA}
+		}
+	}
+	if err := os.Remove(p); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ErrNotFound
+		}
+		return err
+	}
+	return nil
 }
 
 func (s *Store) CreateDir(rel string) error {

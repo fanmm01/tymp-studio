@@ -39,6 +39,8 @@ export interface SyncManifestEntry {
 
 export interface SyncConflictInfo {
   path: string;
+  kind?: 'modify' | 'create-exists' | 'delete-modified';
+  scopeKey?: string;
   localSha256: string;
   remoteSha256: string;
   baseSha256: string;
@@ -70,9 +72,9 @@ export interface StudioBackend {
     path: string,
     content: string,
     reason?: string,
-    opts?: { expectedSha256?: string; workspaceRoot?: string; force?: boolean }
+    opts?: { expectedSha256?: string; workspaceRoot?: string; force?: boolean; createOnly?: boolean }
   ): Promise<{ ok: boolean; sha256: string; queued?: boolean }>;
-  deleteFile(path: string): Promise<{ ok: boolean }>;
+  deleteFile(path: string, opts?: { expectedSha256?: string; workspaceRoot?: string }): Promise<{ ok: boolean; alreadyDeleted?: boolean; queued?: boolean }>;
   createScore(path: string, spec: Record<string, unknown>): Promise<FileReadResult>;
   saveMeta(
     path: string,
@@ -89,7 +91,7 @@ export interface StudioBackend {
     options: { workIdx?: number; voiceIndices?: number[]; measuresPerRow?: number; showChords?: boolean; showLyrics?: boolean }
   ): Promise<{ pages: string[]; html: string }>;
 
-  exportToWorkspace(srcPath: string, content: string, request: Record<string, unknown>): Promise<{ ok: boolean; outPath: string; log: string }>;
+  exportToWorkspace(srcPath: string, content: string, request: Record<string, unknown>): Promise<{ ok: boolean; outPath: string; log: string; cancelled?: boolean }>;
   exportDownload(srcPath: string, content: string, request: Record<string, unknown>, fallbackName: string): Promise<string>;
   importUpload(file: File, targetPath?: string, parts?: string): Promise<{ file: FileReadResult; log: string }>;
 

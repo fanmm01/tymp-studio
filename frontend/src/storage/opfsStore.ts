@@ -36,22 +36,97 @@ const STARTER_DEMO_CONTENT = [
   '',
 ].join('\n');
 
+export const DEFAULT_SYNC_SCOPE = 'local';
+
+/**
+ * Builds a deterministic, filesystem-safe scope key isolating local caches,
+ * sync indices, sidecar queues, delete tombstones, and outboxes per server node
+ * (and optional workspace root).
+ */
+export function buildSyncScopeKey(
+  serverId?: string | null,
+  baseUrl?: string | null,
+  workspaceRoot?: string | null
+): string {
+  const sid = (serverId || '').trim();
+  const url = (baseUrl || '').trim().replace(/\/+$/, '').toLowerCase();
+  const ws = (workspaceRoot || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  if (!sid && !url && !ws) return DEFAULT_SYNC_SCOPE;
+  const parts = [sid || 'same-origin'];
+  if (url) parts.push(url);
+  if (ws) parts.push(ws);
+  return 'node:' + parts.join('|');
+}
+
+function safeScopeDir(scope: string): string {
+  return scope.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 96) || 'default';
+}
+
+function storageKeyFor(scope: string, normPath: string): string {
+  if (!scope || scope === DEFAULT_SYNC_SCOPE) return normPath;
+  return `@scope/${scope}/${normPath}`;
+}
+
+function mirrorPathFor(scope: string, normPath: string): string {
+  if (!scope || scope === DEFAULT_SYNC_SCOPE) return normPath;
+  return `remotes/${safeScopeDir(scope)}/${normPath}`;
+}
+
+function stripScopePrefix(scope: string, storedPath: string): string | null {
+  if (!scope || scope === DEFAULT_SYNC_SCOPE) {
+    if (storedPath.startsWith('@scope/')) return null;
+    return storedPath;
+  }
+  const pref = `@scope/${scope}/`;
+  if (!storedPath.startsWith(pref)) return null;
+  return storedPath.slice(pref.length);
+}
+
+let revCounter = 0;
+function nextRevisionId(): string {
+  revCounter += 1;
+  return `rev-${Date.now().toString(36)}-${revCounter.toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
 export interface SyncFileRecord {
   path: string;
+  scopeKey?: string;
+  workspaceRoot?: string;
   baseSha256: string;
   localSha256: string;
   remoteSha256: string;
+  baseMetaSha256?: string;
+  localMetaSha256?: string;
+  remoteMetaSha256?: string;
   updatedAt: string;
 }
 
+export type SyncOutboxOp = 'save' | 'create' | 'delete';
+
 export interface SyncOutboxItem {
   id: string;
+  revisionId: string;
+  scopeKey: string;
+  workspaceRoot?: string;
+  op: SyncOutboxOp;
   path: string;
   content: string;
+  localSha256: string;
   baseSha256: string;
   reason: string;
   queuedAt: string;
   meta?: ProjectMeta;
+}
+
+export interface SyncMetaOutboxItem {
+  revisionId: string;
+  scopeKey: string;
+  workspaceRoot?: string;
+  path: string;
+  meta: ProjectMeta;
+  metaSha256: string;
+  baseMetaSha256: string;
+  queuedAt: string;
 }
 
 interface StoredFile {
@@ -246,37 +321,83 @@ async function mirrorOpfsDelete(relPath: string): Promise<void> {
 }
 
 export class LocalWorkspaceStore {
-  private seeded = false;
+  private seededScopes = new Set<string>();
+  private activeScope = DEFAULT_SYNC_SCOPE;
+  private kvLock: Promise<void> = Promise.resolve();
 
-  public async ensureSeeded(): Promise<void> {
-    if (this.seeded) return;
-    this.seeded = true;
-    const all = await this.listAllRaw();
+  private runWithKvLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.kvLock;
+    let release!: () => void;
+    this.kvLock = new Promise<void>((res) => {
+      release = res;
+    });
+    return prev.then(fn).finally(() => release());
+  }
+
+  public setActiveScope(scopeKey: string): void {
+    this.activeScope = (scopeKey || '').trim() || DEFAULT_SYNC_SCOPE;
+  }
+
+  public getActiveScope(): string {
+    return this.activeScope;
+  }
+
+  /** Resets in-memory fallback tables (used exclusively in headless Vitest suites). */
+  public resetMemoryForTest(): void {
+    memFiles.clear();
+    memSnaps.clear();
+    memKv.clear();
+    this.seededScopes.clear();
+    this.activeScope = DEFAULT_SYNC_SCOPE;
+  }
+
+  public async ensureSeeded(scopeKey?: string): Promise<void> {
+    const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
+    // Only seed the starter offline demo inside the standalone 'local' workspace so remote node
+    // caches never fabricate unrequested local scores.
+    if (scope !== DEFAULT_SYNC_SCOPE) return;
+    if (this.seededScopes.has(scope)) return;
+    this.seededScopes.add(scope);
+    const all = await this.listAllRaw(scope);
     if (all.length === 0) {
-      await this.writeFile(STARTER_DEMO_PATH, STARTER_DEMO_CONTENT, 'init', false);
+      await this.writeFile(STARTER_DEMO_PATH, STARTER_DEMO_CONTENT, 'init', false, scope);
     }
   }
 
-  private async listAllRaw(): Promise<StoredFile[]> {
+  private async listAllRaw(scopeKey?: string): Promise<StoredFile[]> {
+    const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
     const db = await openIDB();
-    if (!db) return [...memFiles.values()];
-    try {
-      return await new Promise<StoredFile[]>((resolve) => {
-        const tx = db.transaction(IDB_FILES, 'readonly');
-        const req = tx.objectStore(IDB_FILES).getAll();
-        req.onsuccess = () => resolve((req.result as StoredFile[]) ?? []);
-        req.onerror = () => resolve([]);
-      });
-    } finally {
-      db.close();
+    let raw: StoredFile[];
+    if (!db) {
+      raw = [...memFiles.values()];
+    } else {
+      try {
+        raw = await new Promise<StoredFile[]>((resolve) => {
+          const tx = db.transaction(IDB_FILES, 'readonly');
+          const req = tx.objectStore(IDB_FILES).getAll();
+          req.onsuccess = () => resolve((req.result as StoredFile[]) ?? []);
+          req.onerror = () => resolve([]);
+        });
+      } finally {
+        db.close();
+      }
     }
+    const out: StoredFile[] = [];
+    for (const f of raw) {
+      const stripped = stripScopePrefix(scope, f.path);
+      if (stripped !== null) {
+        out.push({ ...f, path: stripped });
+      }
+    }
+    return out;
   }
 
-  public async listFiles(dir = ''): Promise<WorkspaceEntry[]> {
-    await this.ensureSeeded();
+  public async listFiles(dir = '', scopeKey?: string): Promise<WorkspaceEntry[]> {
+    const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
+    await this.ensureSeeded(scope);
     const normDir = dir ? normalizeRelPath(dir) : '';
     const prefix = normDir ? `${normDir}/` : '';
-    const all = await this.listAllRaw();
+    const all = await this.listAllRaw(scope);
     const seenDirs = new Set<string>();
     const entries: WorkspaceEntry[] = [];
 
@@ -314,20 +435,25 @@ export class LocalWorkspaceStore {
     return entries;
   }
 
-  public async readFile(path: string): Promise<StoredFile | null> {
+  public async readFile(path: string, scopeKey?: string): Promise<StoredFile | null> {
+    const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
     const norm = normalizeRelPath(path);
+    const skey = storageKeyFor(scope, norm);
     const db = await openIDB();
-    if (!db) return memFiles.get(norm) ?? null;
+    if (!db) {
+      const hit = memFiles.get(skey);
+      return hit ? { ...hit, path: norm } : null;
+    }
     try {
       const rec = await new Promise<StoredFile | null>((resolve) => {
         const tx = db.transaction(IDB_FILES, 'readonly');
-        const req = tx.objectStore(IDB_FILES).get(norm);
+        const req = tx.objectStore(IDB_FILES).get(skey);
         req.onsuccess = () => resolve((req.result as StoredFile) ?? null);
         req.onerror = () => resolve(null);
       });
-      if (rec) return rec;
+      if (rec) return { ...rec, path: norm };
       // Fallback: check Capacitor Documents/TympStudio if user placed file directly via file manager
-      const nativeTxt = await mirrorOpfsRead(norm);
+      const nativeTxt = await mirrorOpfsRead(mirrorPathFor(scope, norm));
       if (nativeTxt !== null) {
         const sha = await sha256Hex(nativeTxt);
         return { path: norm, content: nativeTxt, sha256: sha, size: new TextEncoder().encode(nativeTxt).byteLength, modTime: new Date().toISOString() };
@@ -342,23 +468,26 @@ export class LocalWorkspaceStore {
     path: string,
     content: string,
     reason = 'save',
-    createSnapshot = true
+    createSnapshot = true,
+    scopeKey?: string
   ): Promise<{ sha256: string; size: number; modTime: string }> {
+    const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
     const norm = normalizeRelPath(path);
+    const skey = storageKeyFor(scope, norm);
     if (createSnapshot && !norm.endsWith('.tympproj.json')) {
-      const prev = await this.readFile(norm);
+      const prev = await this.readFile(norm, scope);
       if (prev && prev.content !== content) {
-        await this.pushSnapshot(norm, prev.content, reason);
+        await this.pushSnapshot(norm, prev.content, reason, scope);
       }
     }
     const sha256 = await sha256Hex(content);
     const size = new TextEncoder().encode(content).byteLength;
     const modTime = new Date().toISOString();
-    const rec: StoredFile = { path: norm, content, sha256, size, modTime };
+    const rec: StoredFile = { path: skey, content, sha256, size, modTime };
 
     const db = await openIDB();
     if (!db) {
-      memFiles.set(norm, rec);
+      memFiles.set(skey, rec);
     } else {
       try {
         await new Promise<void>((resolve, reject) => {
@@ -371,22 +500,25 @@ export class LocalWorkspaceStore {
         db.close();
       }
     }
-    void mirrorOpfsWrite(norm, content);
+    void mirrorOpfsWrite(mirrorPathFor(scope, norm), content);
     return { sha256, size, modTime };
   }
 
-  public async deleteFile(path: string): Promise<void> {
+  public async deleteFile(path: string, scopeKey?: string): Promise<void> {
+    const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
     const norm = normalizeRelPath(path);
+    const skey = storageKeyFor(scope, norm);
+    const mkey = storageKeyFor(scope, `${norm}.tympproj.json`);
     const db = await openIDB();
     if (!db) {
-      memFiles.delete(norm);
-      memFiles.delete(`${norm}.tympproj.json`);
+      memFiles.delete(skey);
+      memFiles.delete(mkey);
     } else {
       try {
         await new Promise<void>((resolve) => {
           const tx = db.transaction(IDB_FILES, 'readwrite');
-          tx.objectStore(IDB_FILES).delete(norm);
-          tx.objectStore(IDB_FILES).delete(`${norm}.tympproj.json`);
+          tx.objectStore(IDB_FILES).delete(skey);
+          tx.objectStore(IDB_FILES).delete(mkey);
           tx.oncomplete = () => resolve();
           tx.onerror = () => resolve();
         });
@@ -394,13 +526,13 @@ export class LocalWorkspaceStore {
         db.close();
       }
     }
-    void mirrorOpfsDelete(norm);
-    void mirrorOpfsDelete(`${norm}.tympproj.json`);
+    void mirrorOpfsDelete(mirrorPathFor(scope, norm));
+    void mirrorOpfsDelete(mirrorPathFor(scope, `${norm}.tympproj.json`));
   }
 
-  public async readMeta(path: string): Promise<ProjectMeta> {
+  public async readMeta(path: string, scopeKey?: string): Promise<ProjectMeta> {
     const norm = normalizeRelPath(path);
-    const f = await this.readFile(`${norm}.tympproj.json`);
+    const f = await this.readFile(`${norm}.tympproj.json`, scopeKey);
     if (f) {
       try {
         const parsed = JSON.parse(f.content) as ProjectMeta;
@@ -410,19 +542,23 @@ export class LocalWorkspaceStore {
     return { version: 1 };
   }
 
-  public async writeMeta(path: string, meta: ProjectMeta): Promise<void> {
+  public async writeMeta(path: string, meta: ProjectMeta, scopeKey?: string): Promise<{ sha256: string }> {
     const norm = normalizeRelPath(path);
-    await this.writeFile(`${norm}.tympproj.json`, JSON.stringify(meta, null, 2), 'meta', false);
+    const res = await this.writeFile(`${norm}.tympproj.json`, JSON.stringify(meta, null, 2), 'meta', false, scopeKey);
+    return { sha256: res.sha256 };
   }
 
-  private async pushSnapshot(filePath: string, content: string, reason: string): Promise<void> {
-    const list = await this.getRawSnapshots(filePath);
+  private async pushSnapshot(filePath: string, content: string, reason: string, scopeKey?: string): Promise<void> {
+    const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
+    const norm = normalizeRelPath(filePath);
+    const skey = storageKeyFor(scope, norm);
+    const list = await this.getRawSnapshots(norm, scope);
     const now = new Date().toISOString();
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     list.unshift({
       id,
-      filePath,
-      path: `.tymp-snapshots/${filePath}/${id}.tymp`,
+      filePath: norm,
+      path: `.tymp-snapshots/${norm}/${id}.tymp`,
       created: now,
       size: new TextEncoder().encode(content).byteLength,
       reason: reason || 'save',
@@ -431,13 +567,13 @@ export class LocalWorkspaceStore {
     const trimmed = list.slice(0, MAX_SNAPSHOTS_PER_FILE);
     const db = await openIDB();
     if (!db) {
-      memSnaps.set(filePath, trimmed);
+      memSnaps.set(skey, trimmed);
       return;
     }
     try {
       await new Promise<void>((resolve) => {
         const tx = db.transaction(IDB_SNAPS, 'readwrite');
-        tx.objectStore(IDB_SNAPS).put({ filePath, items: trimmed });
+        tx.objectStore(IDB_SNAPS).put({ filePath: skey, items: trimmed });
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
       });
@@ -446,14 +582,16 @@ export class LocalWorkspaceStore {
     }
   }
 
-  private async getRawSnapshots(filePath: string): Promise<StoredSnapshot[]> {
+  private async getRawSnapshots(filePath: string, scopeKey?: string): Promise<StoredSnapshot[]> {
+    const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
     const norm = normalizeRelPath(filePath);
+    const skey = storageKeyFor(scope, norm);
     const db = await openIDB();
-    if (!db) return [...(memSnaps.get(norm) ?? [])];
+    if (!db) return [...(memSnaps.get(skey) ?? [])];
     try {
       return await new Promise<StoredSnapshot[]>((resolve) => {
         const tx = db.transaction(IDB_SNAPS, 'readonly');
-        const req = tx.objectStore(IDB_SNAPS).get(norm);
+        const req = tx.objectStore(IDB_SNAPS).get(skey);
         req.onsuccess = () => resolve(((req.result as { items?: StoredSnapshot[] })?.items ?? []).slice());
         req.onerror = () => resolve([]);
       });
@@ -462,16 +600,16 @@ export class LocalWorkspaceStore {
     }
   }
 
-  public async listSnapshots(filePath: string): Promise<SnapshotInfo[]> {
-    const raw = await this.getRawSnapshots(filePath);
+  public async listSnapshots(filePath: string, scopeKey?: string): Promise<SnapshotInfo[]> {
+    const raw = await this.getRawSnapshots(filePath, scopeKey);
     return raw.map(({ id, path, created, size, reason }) => ({ id, path, created, size, reason }));
   }
 
-  public async restoreSnapshot(filePath: string, snapId: string): Promise<{ content: string; sha256: string }> {
-    const raw = await this.getRawSnapshots(filePath);
+  public async restoreSnapshot(filePath: string, snapId: string, scopeKey?: string): Promise<{ content: string; sha256: string }> {
+    const raw = await this.getRawSnapshots(filePath, scopeKey);
     const hit = raw.find((s) => s.id === snapId);
     if (!hit) throw new Error(`未找到历史快照 ${snapId}`);
-    const saved = await this.writeFile(filePath, hit.content, 'restore', true);
+    const saved = await this.writeFile(filePath, hit.content, 'restore', true, scopeKey);
     return { content: hit.content, sha256: saved.sha256 };
   }
 
@@ -509,49 +647,305 @@ export class LocalWorkspaceStore {
     }
   }
 
-  public async getSyncIndex(): Promise<Record<string, SyncFileRecord>> {
-    return this.getKV<Record<string, SyncFileRecord>>('sync_index', {});
+  private syncIndexKey(scopeKey?: string): string {
+    const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
+    return `sync_index_v2::${scope}`;
   }
 
-  public async setSyncRecord(rec: SyncFileRecord): Promise<void> {
-    const idx = await this.getSyncIndex();
-    idx[normalizeRelPath(rec.path)] = rec;
-    await this.setKV('sync_index', idx);
+  private outboxKey(scopeKey?: string): string {
+    const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
+    return `sync_outbox_v2::${scope}`;
   }
 
-  public async getOutbox(): Promise<SyncOutboxItem[]> {
-    return this.getKV<SyncOutboxItem[]>('sync_outbox', []);
+  private metaOutboxKey(scopeKey?: string): string {
+    const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
+    return `sync_meta_outbox_v2::${scope}`;
   }
 
-  public async enqueueOutbox(item: Omit<SyncOutboxItem, 'id' | 'queuedAt'>): Promise<SyncOutboxItem[]> {
-    const box = await this.getOutbox();
+  public async getSyncIndex(scopeKey?: string): Promise<Record<string, SyncFileRecord>> {
+    return this.getKV<Record<string, SyncFileRecord>>(this.syncIndexKey(scopeKey), {});
+  }
+
+  public async setSyncRecord(rec: SyncFileRecord, scopeKey?: string): Promise<void> {
+    const scope = (scopeKey || rec.scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
+    await this.runWithKvLock(async () => {
+      const k = this.syncIndexKey(scope);
+      const idx = await this.getKV<Record<string, SyncFileRecord>>(k, {});
+      const norm = normalizeRelPath(rec.path);
+      const prev = idx[norm];
+      idx[norm] = {
+        ...prev,
+        ...rec,
+        path: norm,
+        scopeKey: scope,
+      };
+      await this.setKV(k, idx);
+    });
+  }
+
+  public async deleteSyncRecord(path: string, scopeKey?: string): Promise<void> {
+    const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
+    await this.runWithKvLock(async () => {
+      const k = this.syncIndexKey(scope);
+      const idx = await this.getKV<Record<string, SyncFileRecord>>(k, {});
+      delete idx[normalizeRelPath(path)];
+      await this.setKV(k, idx);
+    });
+  }
+
+  public async getOutbox(scopeKey?: string): Promise<SyncOutboxItem[]> {
+    const raw = await this.getKV<SyncOutboxItem[]>(this.outboxKey(scopeKey), []);
+    return raw.slice();
+  }
+
+  /**
+   * Atomically enqueues a scoped score mutation (`save` | `create` | `delete`) with a fresh
+   * monotonic `revisionId`. Preserves create-only semantics and earliest `baseSha256`.
+   * Returns `null` when a `delete` cancels an unpushed local `create`.
+   */
+  public async enqueueOutbox(
+    item: {
+      path: string;
+      op?: SyncOutboxOp;
+      content: string;
+      localSha256?: string;
+      baseSha256: string;
+      reason: string;
+      workspaceRoot?: string;
+      meta?: ProjectMeta;
+    },
+    scopeKey?: string
+  ): Promise<SyncOutboxItem | null> {
+    const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
     const norm = normalizeRelPath(item.path);
-    // Keep earliest baseSha256 for the same path while updating content to latest edit!
-    const existing = box.find((x) => x.path === norm);
-    const next: SyncOutboxItem = {
-      id: existing?.id ?? `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      path: norm,
-      content: item.content,
-      baseSha256: existing?.baseSha256 || item.baseSha256,
-      reason: item.reason,
-      queuedAt: new Date().toISOString(),
-      meta: item.meta ?? existing?.meta,
-    };
-    const filtered = box.filter((x) => x.path !== norm);
-    filtered.push(next);
-    await this.setKV('sync_outbox', filtered);
-    return filtered;
+    const op: SyncOutboxOp = item.op ?? 'save';
+    const computedSha = item.localSha256 ?? (op === 'delete' ? '' : await sha256Hex(item.content));
+
+    return this.runWithKvLock(async () => {
+      const k = this.outboxKey(scope);
+      const box = await this.getKV<SyncOutboxItem[]>(k, []);
+      const existing = box.find((x) => x.path === norm);
+      const filtered = box.filter((x) => x.path !== norm);
+
+      // Deleting a score that was created locally and never uploaded cancels the pending create.
+      if (existing?.op === 'create' && op === 'delete') {
+        await this.setKV(k, filtered);
+        return null;
+      }
+
+      let mergedOp: SyncOutboxOp = op;
+      let mergedBase = existing?.baseSha256 || item.baseSha256;
+
+      if (existing?.op === 'create' && op === 'save') {
+        // Offline create followed by edits MUST stay create-only (If-None-Match: *).
+        mergedOp = 'create';
+        mergedBase = '';
+      } else if (existing?.op === 'delete' && (op === 'create' || op === 'save')) {
+        // Re-creating a path whose remote delete is still unconfirmed becomes a save against old base.
+        mergedOp = existing.baseSha256 ? 'save' : 'create';
+        mergedBase = existing.baseSha256;
+      } else if (op === 'create' && !existing) {
+        mergedBase = '';
+      }
+
+      const next: SyncOutboxItem = {
+        id: existing?.id ?? `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        revisionId: nextRevisionId(),
+        scopeKey: scope,
+        workspaceRoot: item.workspaceRoot || existing?.workspaceRoot,
+        op: mergedOp,
+        path: norm,
+        content: mergedOp === 'delete' ? '' : item.content,
+        localSha256: mergedOp === 'delete' ? '' : computedSha,
+        baseSha256: mergedBase,
+        reason: item.reason,
+        queuedAt: new Date().toISOString(),
+        meta: mergedOp === 'delete' ? undefined : (item.meta ?? existing?.meta),
+      };
+      filtered.push(next);
+      await this.setKV(k, filtered);
+      return next;
+    });
   }
 
-  public async removeOutbox(path: string): Promise<SyncOutboxItem[]> {
+  /**
+   * Atomically acknowledges an uploaded outbox revision.
+   * If a newer revision (`revisionId !== ackedRevisionId`) was queued while the upload was in flight,
+   * the newer entry is PRESERVED and its `baseSha256` advances to `newRemoteSha`!
+   */
+  public async ackOutboxRevision(
+    path: string,
+    ackedRevisionId: string,
+    ackedOp: SyncOutboxOp,
+    newRemoteSha: string,
+    scopeKey?: string,
+    workspaceRoot?: string
+  ): Promise<{ removed: boolean; superseded: boolean }> {
+    const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
     const norm = normalizeRelPath(path);
-    const box = (await this.getOutbox()).filter((x) => x.path !== norm);
-    await this.setKV('sync_outbox', box);
-    return box;
+    return this.runWithKvLock(async () => {
+      const okKey = this.outboxKey(scope);
+      const ikKey = this.syncIndexKey(scope);
+      const box = await this.getKV<SyncOutboxItem[]>(okKey, []);
+      const idx = await this.getKV<Record<string, SyncFileRecord>>(ikKey, {});
+      const cur = box.find((x) => x.path === norm);
+      const now = new Date().toISOString();
+
+      if (cur && cur.revisionId !== ackedRevisionId) {
+        // Newer revision arrived while old upload was in flight — keep it & advance its base!
+        const updated: SyncOutboxItem = { ...cur };
+        if (ackedOp === 'delete') {
+          if (updated.op === 'save') {
+            updated.op = 'create';
+            updated.baseSha256 = '';
+          }
+          delete idx[norm];
+        } else if (newRemoteSha) {
+          updated.baseSha256 = newRemoteSha;
+          if (updated.op === 'create') {
+            updated.op = 'save';
+          }
+          idx[norm] = {
+            ...idx[norm],
+            path: norm,
+            scopeKey: scope,
+            workspaceRoot: workspaceRoot || idx[norm]?.workspaceRoot,
+            baseSha256: newRemoteSha,
+            localSha256: updated.localSha256 || idx[norm]?.localSha256 || newRemoteSha,
+            remoteSha256: newRemoteSha,
+            updatedAt: now,
+          };
+        }
+        await this.setKV(okKey, box.map((x) => (x.path === norm ? updated : x)));
+        await this.setKV(ikKey, idx);
+        return { removed: false, superseded: true };
+      }
+
+      // Current entry matches acknowledged revision (or was already removed).
+      const nextBox = box.filter((x) => x.path !== norm);
+      await this.setKV(okKey, nextBox);
+      if (ackedOp === 'delete') {
+        delete idx[norm];
+      } else if (newRemoteSha) {
+        idx[norm] = {
+          ...idx[norm],
+          path: norm,
+          scopeKey: scope,
+          workspaceRoot: workspaceRoot || idx[norm]?.workspaceRoot,
+          baseSha256: newRemoteSha,
+          localSha256: newRemoteSha,
+          remoteSha256: newRemoteSha,
+          updatedAt: now,
+        };
+      }
+      await this.setKV(ikKey, idx);
+      return { removed: Boolean(cur), superseded: false };
+    });
   }
 
-  public async listAllScoresForSync(): Promise<Array<{ path: string; sha256: string; size: number; modTime: string }>> {
-    const all = await this.listAllRaw();
+  public async removeOutbox(path: string, scopeKey?: string): Promise<SyncOutboxItem[]> {
+    const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
+    const norm = normalizeRelPath(path);
+    return this.runWithKvLock(async () => {
+      const k = this.outboxKey(scope);
+      const box = (await this.getKV<SyncOutboxItem[]>(k, [])).filter((x) => x.path !== norm);
+      await this.setKV(k, box);
+      return box;
+    });
+  }
+
+  // ---- Scoped sidecar metadata (.tympproj.json) outbox ----
+  public async getMetaOutbox(scopeKey?: string): Promise<SyncMetaOutboxItem[]> {
+    const raw = await this.getKV<SyncMetaOutboxItem[]>(this.metaOutboxKey(scopeKey), []);
+    return raw.slice();
+  }
+
+  public async enqueueMetaOutbox(
+    item: {
+      path: string;
+      meta: ProjectMeta;
+      metaSha256?: string;
+      baseMetaSha256?: string;
+      workspaceRoot?: string;
+    },
+    scopeKey?: string
+  ): Promise<SyncMetaOutboxItem> {
+    const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
+    const norm = normalizeRelPath(item.path);
+    const metaSha = item.metaSha256 ?? (await sha256Hex(JSON.stringify(item.meta, null, 2)));
+    return this.runWithKvLock(async () => {
+      const k = this.metaOutboxKey(scope);
+      const box = await this.getKV<SyncMetaOutboxItem[]>(k, []);
+      const existing = box.find((x) => x.path === norm);
+      const filtered = box.filter((x) => x.path !== norm);
+      const next: SyncMetaOutboxItem = {
+        revisionId: nextRevisionId(),
+        scopeKey: scope,
+        workspaceRoot: item.workspaceRoot || existing?.workspaceRoot,
+        path: norm,
+        meta: item.meta,
+        metaSha256: metaSha,
+        baseMetaSha256: existing?.baseMetaSha256 || item.baseMetaSha256 || '',
+        queuedAt: new Date().toISOString(),
+      };
+      filtered.push(next);
+      await this.setKV(k, filtered);
+      return next;
+    });
+  }
+
+  public async ackMetaOutboxRevision(
+    path: string,
+    ackedRevisionId: string,
+    ackedMetaSha: string,
+    scopeKey?: string
+  ): Promise<{ removed: boolean; superseded: boolean }> {
+    const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
+    const norm = normalizeRelPath(path);
+    return this.runWithKvLock(async () => {
+      const mk = this.metaOutboxKey(scope);
+      const ik = this.syncIndexKey(scope);
+      const box = await this.getKV<SyncMetaOutboxItem[]>(mk, []);
+      const idx = await this.getKV<Record<string, SyncFileRecord>>(ik, {});
+      const cur = box.find((x) => x.path === norm);
+      const prev = idx[norm];
+      if (prev) {
+        idx[norm] = {
+          ...prev,
+          baseMetaSha256: ackedMetaSha,
+          remoteMetaSha256: ackedMetaSha,
+          localMetaSha256: cur && cur.revisionId !== ackedRevisionId ? cur.metaSha256 : ackedMetaSha,
+          updatedAt: new Date().toISOString(),
+        };
+        await this.setKV(ik, idx);
+      }
+      if (cur && cur.revisionId !== ackedRevisionId) {
+        const updated = { ...cur, baseMetaSha256: ackedMetaSha };
+        await this.setKV(mk, box.map((x) => (x.path === norm ? updated : x)));
+        return { removed: false, superseded: true };
+      }
+      await this.setKV(mk, box.filter((x) => x.path !== norm));
+      return { removed: Boolean(cur), superseded: false };
+    });
+  }
+
+  public async removeMetaOutbox(path: string, scopeKey?: string): Promise<void> {
+    const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
+    const norm = normalizeRelPath(path);
+    await this.runWithKvLock(async () => {
+      const mk = this.metaOutboxKey(scope);
+      const box = (await this.getKV<SyncMetaOutboxItem[]>(mk, [])).filter((x) => x.path !== norm);
+      await this.setKV(mk, box);
+    });
+  }
+
+  public async getPendingCount(scopeKey?: string): Promise<number> {
+    const [files, metas] = await Promise.all([this.getOutbox(scopeKey), this.getMetaOutbox(scopeKey)]);
+    return files.length + metas.length;
+  }
+
+  public async listAllScoresForSync(scopeKey?: string): Promise<Array<{ path: string; sha256: string; size: number; modTime: string }>> {
+    const all = await this.listAllRaw(scopeKey);
     return all.map(({ path, sha256, size, modTime }) => ({ path, sha256, size, modTime }));
   }
 }

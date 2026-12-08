@@ -43,13 +43,17 @@ function makeFileRes(path: string, content: string, sha256: string, title = path
 }
 
 const mockApi = vi.hoisted(() => ({
+  authStatus: vi.fn(),
   openFile: vi.fn(),
   saveFile: vi.fn(),
   saveMeta: vi.fn(),
   parseAST: vi.fn(),
   listFiles: vi.fn(),
+  instruments: vi.fn(),
   systemInfo: vi.fn(),
   pickWorkspaceDirDesktop: vi.fn(),
+  aiChat: vi.fn(),
+  aiModels: vi.fn(),
   aiAcceptProposal: vi.fn(),
   aiListProposals: vi.fn(),
   aiListTurns: vi.fn(),
@@ -84,9 +88,14 @@ describe('studioStore lifecycle & race condition guards (#2, #3, #4, #8, #9, #11
       clearTimeout: (id?: number) => globalThis.clearTimeout(id),
     });
     __resetStoreInternalTimersForTest();
+    mockApi.authStatus.mockResolvedValue({ authEnabled: false, authenticated: true });
     mockApi.saveMeta.mockResolvedValue({ ok: true });
     mockApi.parseAST.mockImplementation(async (c: string) => stubAst(c.slice(0, 12)));
     mockApi.listFiles.mockResolvedValue([]);
+    mockApi.instruments.mockResolvedValue({ prototypes: [] });
+    mockApi.aiModels.mockResolvedValue({ models: [], defaultModel: '', lastUsedModel: '' });
+    mockApi.aiListProposals.mockResolvedValue([]);
+    mockApi.aiListTurns.mockResolvedValue([]);
     const sys1 = {
       version: '1.0',
       mode: 'desktop' as const,
@@ -301,5 +310,110 @@ describe('studioStore lifecycle & race condition guards (#2, #3, #4, #8, #9, #11
     expect(useStudioStore.getState().savedSha).toBe('sha-ai');
     expect(useStudioStore.getState().content).toBe('v-ai');
     expect(useStudioStore.getState().dirty).toBe(false);
+  });
+
+  it('#4 guardUnsavedChanges cancels dirty backend/mode switch and preserves buffer & undo stack', async () => {
+    useStudioStore.getState().loadOpenedResult(makeFileRes('unsaved.tymp', 'v0', 'sha0'));
+    useStudioStore.getState().setContentRaw('v-edited-locally');
+    useStudioStore.setState({
+      undoStack: [{ label: 'edit', ops: [], prevContent: 'v0', nextContent: 'v-edited-locally', prevCaret: { line: 1, col: 0 }, nextCaret: { line: 1, col: 1 } } as never],
+    });
+
+    const pGuard = useStudioStore.getState().guardUnsavedChanges('切换到离线模式');
+    expect(useStudioStore.getState().unsavedPrompt?.actionLabel).toBe('切换到离线模式');
+    await useStudioStore.getState().resolveUnsavedPrompt('cancel');
+    const proceed = await pGuard;
+
+    expect(proceed).toBe(false);
+    expect(useStudioStore.getState().filePath).toBe('unsaved.tymp');
+    expect(useStudioStore.getState().content).toBe('v-edited-locally');
+    expect(useStudioStore.getState().dirty).toBe(true);
+    expect(useStudioStore.getState().undoStack.length).toBe(1);
+  });
+
+  it('#7 boot() still loads files when optional instruments() returns 500 on --core none server', async () => {
+    mockApi.instruments.mockRejectedValueOnce(new Error('exec: no command'));
+    mockApi.listFiles.mockResolvedValueOnce([{ path: 'song.tymp', name: 'song.tymp', size: 10, mtime: 1 }]);
+    mockApi.openFile.mockResolvedValueOnce(makeFileRes('song.tymp', 'v0', 'sha0'));
+
+    await useStudioStore.getState().boot();
+    expect(useStudioStore.getState().files.map((f) => f.path)).toEqual(['song.tymp']);
+    expect(useStudioStore.getState().filePath).toBe('song.tymp');
+    expect(useStudioStore.getState().booted).toBe(true);
+  });
+
+  it('#10 & #11 merges fast WS delta+done arriving BEFORE /ai/chat HTTP response without duplicate bubble or fake model', async () => {
+    useStudioStore.getState().loadOpenedResult(makeFileRes('ai.tymp', 'v0', 'sha0'));
+    useStudioStore.setState({ messages: [], activeTurnId: null, aiModel: 'gemini-4-neon-high' });
+
+    const deferredChat = makeDeferred<{ turnId: string }>();
+    mockApi.aiChat.mockReturnValueOnce(deferredChat.promise);
+
+    const pSend = useStudioStore.getState().sendAiPrompt('配和声');
+    await Promise.resolve();
+
+    // Fast WS stream finishes BEFORE HTTP /ai/chat returns (and does NOT report a model!)
+    useStudioStore.getState().handleAiEvent({
+      type: 'delta',
+      turnId: 'turn-fast-1',
+      text: '已完成建议',
+      timestamp: new Date().toISOString(),
+    });
+    useStudioStore.getState().handleAiEvent({
+      type: 'done',
+      turnId: 'turn-fast-1',
+      timestamp: new Date().toISOString(),
+    });
+
+    deferredChat.resolve({ turnId: 'turn-fast-1' });
+    await pSend;
+
+    const st = useStudioStore.getState();
+    const aiMsgs = st.messages.filter((m) => m.role === 'ai' && m.turnId === 'turn-fast-1');
+    expect(aiMsgs.length).toBe(1);
+    expect(aiMsgs[0].text).toBe('已完成建议');
+    expect(aiMsgs[0].pending).toBe(false);
+    expect(aiMsgs[0].requestedModel).toBe('gemini-4-neon-high');
+    expect(aiMsgs[0].model).toBeUndefined(); // never fakes requestedModel as confirmed runtime model!
+    expect(st.activeTurnId).toBeNull(); // never re-locks activeTurnId!
+  });
+
+  it('#12 typing during in-flight acceptProposal preserves newer manual edits and keeps dirty=true', async () => {
+    useStudioStore.getState().loadOpenedResult(makeFileRes('ai.tymp', 'v0', 'sha0'));
+    const prop: PatchProposal = {
+      id: 'p-race',
+      turnId: 't-race',
+      filePath: 'ai.tymp',
+      explanation: 'AI edit',
+      originalText: 'v0',
+      proposedText: 'v-ai-patch',
+      status: 'pending',
+      createdAt: '',
+      workspaceRoot: '/ws1',
+      baseSha256: 'sha0',
+    };
+    useStudioStore.setState({ proposals: [prop] });
+
+    const deferredAccept = makeDeferred<PatchProposal>();
+    mockApi.aiAcceptProposal.mockReturnValueOnce(deferredAccept.promise);
+    mockApi.aiListProposals.mockResolvedValueOnce([{ ...prop, status: 'accepted', afterSha256: 'sha-ai' }]);
+    mockApi.aiListTurns.mockResolvedValueOnce([]);
+
+    const pAccept = useStudioStore.getState().acceptProposal('p-race');
+    await Promise.resolve();
+
+    // User continues typing while approval HTTP request is still in flight!
+    useStudioStore.getState().setContentRaw('v-user-typed-during-accept');
+
+    deferredAccept.resolve({ ...prop, status: 'accepted', afterSha256: 'sha-ai' });
+    await pAccept;
+
+    const st = useStudioStore.getState();
+    expect(st.content).toBe('v-user-typed-during-accept');
+    expect(st.savedContent).toBe('v-ai-patch');
+    expect(st.dirty).toBe(true);
+    // Keep pre-accept savedSha ('sha0') so next manual save hits 409 CAS instead of silently clobbering server's accepted AI patch!
+    expect(st.savedSha).toBe('sha0');
+    expect(st.toast?.kind).toBe('warn');
   });
 });

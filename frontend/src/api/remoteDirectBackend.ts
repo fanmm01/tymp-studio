@@ -31,9 +31,11 @@ export interface DesktopConfig {
 }
 
 export interface RemoteTargetConfig {
+  profileId?: string;
   baseUrl: string; // empty = same-origin or Wails loopback
   bearerToken: string;
   useWasmAccel: boolean;
+  workspaceRoot?: string;
 }
 
 export function isWailsDesktopEnv(): boolean {
@@ -76,6 +78,18 @@ export class RemoteDirectBackend implements StudioBackend {
   ) {
     this.getTarget = getTarget;
     this.onTokenIssued = onTokenIssued;
+  }
+
+  /** Captures an immutable snapshot of the active remote server target for a scoped operation. */
+  public async snapshotTarget(): Promise<RemoteTargetConfig> {
+    const t = await this.getTarget();
+    return { ...t };
+  }
+
+  /** Returns a lightweight facade whose requests are strictly pinned to `pinned` (immune to live node switches). */
+  public withPinnedTarget(pinned: RemoteTargetConfig): RemoteDirectBackend {
+    const frozen: RemoteTargetConfig = { ...pinned };
+    return new RemoteDirectBackend(async () => frozen, this.onTokenIssued);
   }
 
   public async rawFetch(path: string, init?: RequestInit): Promise<Response> {
@@ -178,8 +192,21 @@ export class RemoteDirectBackend implements StudioBackend {
     return this.reqJSON<SystemInfo>('/api/v1/system');
   }
 
-  public instruments() {
-    return this.reqJSON<InstrumentCatalog>('/api/v1/instruments');
+  public async instruments(): Promise<InstrumentCatalog> {
+    const tgt = await this.getTarget();
+    if (tgt.useWasmAccel && wasmCore.isSupported()) {
+      try {
+        return await wasmCore.listInstruments();
+      } catch { /* fall back to remote server */ }
+    }
+    try {
+      return await this.reqJSON<InstrumentCatalog>('/api/v1/instruments');
+    } catch (err) {
+      if (wasmCore.isSupported()) {
+        return await wasmCore.listInstruments();
+      }
+      throw err;
+    }
   }
 
   public syncManifest() {
@@ -198,18 +225,41 @@ export class RemoteDirectBackend implements StudioBackend {
     );
   }
 
-  public openFile(path: string) {
-    return this.reqJSON<FileReadResult>(`/api/v1/file?path=${encodeURIComponent(path)}`);
+  public openFileRaw(path: string) {
+    return this.reqJSON<FileReadResult>(`/api/v1/file?path=${encodeURIComponent(path)}&raw=1`);
+  }
+
+  public async openFile(path: string): Promise<FileReadResult> {
+    const tgt = await this.getTarget();
+    if (tgt.useWasmAccel && wasmCore.isSupported()) {
+      try {
+        const raw = await this.openFileRaw(path);
+        const ast = await wasmCore.parseAST(raw.content, false);
+        return { ...raw, ast, parseError: undefined };
+      } catch {
+        // Fallback to standard /api/v1/file if older server or WASM asset unavailable
+      }
+    }
+    const res = await this.reqJSON<FileReadResult>(`/api/v1/file?path=${encodeURIComponent(path)}`);
+    if (res.parseError && wasmCore.isSupported()) {
+      try {
+        const ast = await wasmCore.parseAST(res.content, false);
+        return { ...res, ast, parseError: undefined };
+      } catch { /* keep server parseError */ }
+    }
+    return res;
   }
 
   public saveFile(
     path: string,
     content: string,
     reason = 'save',
-    opts?: { expectedSha256?: string; workspaceRoot?: string; force?: boolean }
+    opts?: { expectedSha256?: string; workspaceRoot?: string; force?: boolean; createOnly?: boolean }
   ) {
     const headers: Record<string, string> = {};
-    if (opts?.expectedSha256 && !opts.force) {
+    if (opts?.createOnly && !opts.force) {
+      headers['If-None-Match'] = '*';
+    } else if (opts?.expectedSha256 && !opts.force) {
       headers['If-Match'] = `"${opts.expectedSha256}"`;
     }
     return this.reqJSON<{ ok: boolean; sha256: string }>('/api/v1/file', {
@@ -219,15 +269,28 @@ export class RemoteDirectBackend implements StudioBackend {
         path,
         content,
         reason,
-        ...(opts?.expectedSha256 ? { expectedSha256: opts.expectedSha256 } : {}),
+        ...(opts?.expectedSha256 && !opts?.createOnly ? { expectedSha256: opts.expectedSha256 } : {}),
         ...(opts?.workspaceRoot ? { workspaceRoot: opts.workspaceRoot } : {}),
         ...(opts?.force ? { force: true } : {}),
+        ...(opts?.createOnly && !opts?.force ? { createOnly: true } : {}),
       }),
     });
   }
 
-  public deleteFile(path: string) {
-    return this.reqJSON<{ ok: boolean }>(`/api/v1/file?path=${encodeURIComponent(path)}`, { method: 'DELETE' });
+  public deleteFile(path: string, opts?: { expectedSha256?: string; workspaceRoot?: string }) {
+    const headers: Record<string, string> = {};
+    const params = new URLSearchParams({ path });
+    if (opts?.expectedSha256) {
+      headers['If-Match'] = `"${opts.expectedSha256}"`;
+      params.set('expectedSha256', opts.expectedSha256);
+    }
+    if (opts?.workspaceRoot) {
+      params.set('workspaceRoot', opts.workspaceRoot);
+    }
+    return this.reqJSON<{ ok: boolean; alreadyDeleted?: boolean }>(`/api/v1/file?${params.toString()}`, {
+      method: 'DELETE',
+      headers,
+    });
   }
 
   public createScore(path: string, spec: Record<string, unknown>) {
@@ -466,7 +529,8 @@ export class RemoteDirectBackend implements StudioBackend {
     const connect = async () => {
       if (closed) return;
       try {
-        const tgt = await this.getTarget();
+        const tgt = await this.snapshotTarget();
+        const pinned = this.withPinnedTarget(tgt);
         let wsUrl: string;
         if (tgt.baseUrl) {
           const u = new URL(tgt.baseUrl);
@@ -476,7 +540,7 @@ export class RemoteDirectBackend implements StudioBackend {
           let qs = '';
           if (tgt.bearerToken) {
             try {
-              const t = await this.issueWsTicket();
+              const t = await pinned.issueWsTicket();
               qs = `?ticket=${encodeURIComponent(t.ticket)}`;
             } catch {
               scheduleRetry();
@@ -489,11 +553,17 @@ export class RemoteDirectBackend implements StudioBackend {
           wsUrl = `${proto}//${location.host}/api/v1/ws`;
         }
         if (closed) return;
-        ws = new WebSocket(wsUrl);
-        ws.onopen = () => {
+        const sock = new WebSocket(wsUrl);
+        ws = sock;
+        sock.onopen = () => {
+          if (closed) {
+            sock.close();
+            return;
+          }
           retry = 800;
         };
-        ws.onmessage = (m) => {
+        sock.onmessage = (m) => {
+          if (closed) return;
           try {
             const ev = JSON.parse(m.data);
             if (ev.topic === 'ai') handlers.onAi?.(ev.data);
@@ -501,8 +571,11 @@ export class RemoteDirectBackend implements StudioBackend {
             else if (ev.topic === 'workspace_changed') handlers.onWorkspaceChanged?.(ev.data);
           } catch { /* ignore */ }
         };
-        ws.onclose = () => scheduleRetry();
-        ws.onerror = () => { /* close fires next */ };
+        sock.onclose = () => {
+          if (closed) return;
+          scheduleRetry();
+        };
+        sock.onerror = () => { /* close fires next */ };
       } catch {
         scheduleRetry();
       }

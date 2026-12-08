@@ -3,7 +3,7 @@
  * while adding first-class 3-mode switching (`hybrid` / `remote` / `offline`).
  */
 import { isCapacitorNative } from '../platform/mobileBridge';
-import { localWorkspace } from '../storage/opfsStore';
+import { buildSyncScopeKey, DEFAULT_SYNC_SCOPE, localWorkspace } from '../storage/opfsStore';
 import type { ApiError, EventHandlers, StudioBackend, SyncConflictInfo, SyncSummary } from './backend';
 import { HybridSyncBackend } from './hybridSyncBackend';
 import { LocalWasmBackend } from './localWasmBackend';
@@ -60,12 +60,29 @@ export function resolveApiConfig(): Promise<DesktopConfig> {
 let settings: EngineSettings = loadEngineSettings();
 const listeners = new Set<() => void>();
 let pendingSyncCount = 0;
+let connectionGeneration = 0;
+
+function computeActiveScopeKey(): string {
+  if (isWailsDesktopEnv() || settings.mode === 'offline') return DEFAULT_SYNC_SCOPE;
+  const prof = settings.profiles.find((p) => p.id === settings.activeServerId) ?? null;
+  if (isCapacitorNative() && !prof) return DEFAULT_SYNC_SCOPE;
+  return buildSyncScopeKey(prof?.id, prof?.url ? normalizeServerUrl(prof.url) : '', prof?.workspaceRoot);
+}
+
+function syncWorkspaceScope(): string {
+  const scope = computeActiveScopeKey();
+  localWorkspace.setActiveScope(scope);
+  return scope;
+}
+
+syncWorkspaceScope();
 
 function notifyEngineChange() {
+  const scope = syncWorkspaceScope();
   void localWorkspace
-    .getOutbox()
-    .then((b) => {
-      pendingSyncCount = b.length;
+    .getPendingCount(scope)
+    .then((cnt) => {
+      pendingSyncCount = cnt;
       listeners.forEach((fn) => fn());
     })
     .catch(() => {
@@ -77,19 +94,23 @@ const localBackend = new LocalWasmBackend();
 const remoteBackend = new RemoteDirectBackend(
   async () => {
     if (isWailsDesktopEnv()) {
-      return { baseUrl: '', bearerToken: '', useWasmAccel: false };
+      return { profileId: 'desktop', baseUrl: '', bearerToken: '', useWasmAccel: false };
     }
     const prof = settings.profiles.find((p) => p.id === settings.activeServerId) ?? null;
     const token = prof ? await getProfileToken(prof.id) : '';
     return {
+      profileId: prof?.id ?? 'same-origin',
       baseUrl: prof?.url ? normalizeServerUrl(prof.url) : '',
       bearerToken: token,
       useWasmAccel: Boolean(prof?.useWasmAccel ?? settings.useWasmAccelInRemote),
+      workspaceRoot: prof?.workspaceRoot,
     };
   },
   async (issuedToken) => {
     if (settings.activeServerId) {
       await saveProfileToken(settings.activeServerId, issuedToken);
+      connectionGeneration += 1;
+      notifyEngineChange();
     }
   }
 );
@@ -119,7 +140,16 @@ export const engineController = {
     return pendingSyncCount;
   },
   getConflicts(): SyncConflictInfo[] {
-    return hybridBackend.getConflicts();
+    return hybridBackend.getConflicts(computeActiveScopeKey());
+  },
+  getActiveScopeKey(): string {
+    return computeActiveScopeKey();
+  },
+  /** Changes whenever mode, active server identity, URL, workspace, or auth token changes (rebuilds WS). */
+  getSubscriptionKey(): string {
+    if (isWailsDesktopEnv()) return 'desktop';
+    const prof = settings.profiles.find((p) => p.id === settings.activeServerId) ?? null;
+    return `${settings.mode}|${prof?.id ?? 'same-origin'}|${prof?.url ?? ''}|${prof?.workspaceRoot ?? ''}|${connectionGeneration}`;
   },
   getActiveProfile(): ServerProfile | null {
     return settings.profiles.find((p) => p.id === settings.activeServerId) ?? null;
@@ -130,6 +160,7 @@ export const engineController = {
   },
   setMode(mode: EngineMode): void {
     settings = { ...settings, mode };
+    connectionGeneration += 1;
     saveEngineSettings(settings);
     notifyEngineChange();
   },
@@ -140,10 +171,15 @@ export const engineController = {
   },
   setActiveServer(profileId: string | null): void {
     settings = { ...settings, activeServerId: profileId };
+    connectionGeneration += 1;
     saveEngineSettings(settings);
     notifyEngineChange();
   },
-  async upsertProfile(profile: ServerProfile, token?: string): Promise<ServerProfile> {
+  async upsertProfile(
+    profile: ServerProfile,
+    token?: string,
+    opts?: { activate?: boolean }
+  ): Promise<ServerProfile> {
     const clean: ServerProfile = {
       ...profile,
       url: normalizeServerUrl(profile.url),
@@ -152,7 +188,18 @@ export const engineController = {
     const profiles = exists
       ? settings.profiles.map((p) => (p.id === clean.id ? clean : p))
       : [...settings.profiles, clean];
-    settings = { ...settings, profiles, activeServerId: clean.id };
+    const shouldActivate = opts?.activate !== false;
+    const prevProf = settings.profiles.find((p) => p.id === clean.id);
+    const connChanged =
+      (shouldActivate && settings.activeServerId !== clean.id) ||
+      (prevProf && (prevProf.url !== clean.url || prevProf.workspaceRoot !== clean.workspaceRoot)) ||
+      token !== undefined;
+    settings = {
+      ...settings,
+      profiles,
+      activeServerId: shouldActivate ? clean.id : settings.activeServerId,
+    };
+    if (connChanged) connectionGeneration += 1;
     saveEngineSettings(settings);
     if (token !== undefined) {
       await saveProfileToken(clean.id, token);
@@ -166,6 +213,7 @@ export const engineController = {
     const activeServerId = settings.activeServerId === profileId ? (profiles[0]?.id ?? null) : settings.activeServerId;
     const mode = isCapacitorNative() && !activeServerId ? 'offline' : settings.mode;
     settings = { ...settings, profiles, activeServerId, mode };
+    connectionGeneration += 1;
     saveEngineSettings(settings);
     notifyEngineChange();
   },
@@ -179,7 +227,7 @@ export const engineController = {
     return hybridBackend.resolveConflict(path, choice);
   },
   async refreshPendingCount(): Promise<number> {
-    pendingSyncCount = await hybridBackend.getPendingCount();
+    pendingSyncCount = await hybridBackend.getPendingCount(computeActiveScopeKey());
     listeners.forEach((fn) => fn());
     return pendingSyncCount;
   },
@@ -199,9 +247,10 @@ export const api = {
     path: string,
     content: string,
     reason = 'save',
-    opts?: { expectedSha256?: string; workspaceRoot?: string; force?: boolean }
+    opts?: { expectedSha256?: string; workspaceRoot?: string; force?: boolean; createOnly?: boolean }
   ) => activeBackend().saveFile(path, content, reason, opts),
-  deleteFile: (path: string) => activeBackend().deleteFile(path),
+  deleteFile: (path: string, opts?: { expectedSha256?: string; workspaceRoot?: string }) =>
+    activeBackend().deleteFile(path, opts),
   createScore: (path: string, spec: Record<string, unknown>) => activeBackend().createScore(path, spec),
   saveMeta: (
     path: string,

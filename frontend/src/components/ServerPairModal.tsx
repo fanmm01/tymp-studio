@@ -28,6 +28,9 @@ import { useStudioStore } from '../store/studioStore';
 export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   const showToast = useStudioStore((s) => s.showToast);
   const boot = useStudioStore((s) => s.boot);
+  const guardUnsavedChanges = useStudioStore((s) => s.guardUnsavedChanges);
+  const flushPendingMeta = useStudioStore((s) => s.flushPendingMeta);
+  const clearActiveDocument = useStudioStore((s) => s.clearActiveDocument);
   const refreshFiles = useStudioStore((s) => s.refreshFiles);
   const filePath = useStudioStore((s) => s.filePath);
   const openFile = useStudioStore((s) => s.openFile);
@@ -55,15 +58,29 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
     });
   }, []);
 
+  const switchBackendSafely = async (actionLabel: string, mutate: () => Promise<void> | void): Promise<boolean> => {
+    const ok = await guardUnsavedChanges(actionLabel);
+    if (!ok) return false;
+    await flushPendingMeta();
+    clearActiveDocument();
+    await mutate();
+    await boot();
+    return true;
+  };
+
   const handleModeSwitch = async (next: EngineMode) => {
+    if (next === settings.mode) return;
     if ((next === 'hybrid' || next === 'remote') && isCapacitorNative() && !settings.activeServerId) {
       showToast('请先添加并选中一个自托管服务器节点', 'warn');
       return;
     }
-    engineController.setMode(next);
     const label = next === 'hybrid' ? '🟢 在线同步 (Hybrid)' : next === 'remote' ? '🌐 远端直连 (Remote)' : '✈️ 离线单机 (Offline)';
-    showToast(`已切换至 ${label}`, 'success');
-    await boot();
+    const switched = await switchBackendSafely(`切换至 ${label}`, () => {
+      engineController.setMode(next);
+    });
+    if (switched) {
+      showToast(`已切换至 ${label}`, 'success');
+    }
   };
 
   const handlePing = async (prof: ServerProfile) => {
@@ -124,7 +141,8 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
         lastCapabilities: pr.capabilities,
         lastConnectedAt: pr.ok ? new Date().toISOString() : undefined,
       };
-      await engineController.upsertProfile(prof, token);
+      // Do NOT switch active server until unsaved changes check passes!
+      await engineController.upsertProfile(prof, token, { activate: false });
       setPings((prev) => ({ ...prev, [id]: pr }));
       setName('');
       setUrl('');
@@ -132,14 +150,20 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
       setPairRaw('');
 
       if (pr.ok) {
-        if (settings.mode === 'offline') {
-          engineController.setMode('hybrid');
+        const switched = await switchBackendSafely(`切换至新配对节点「${label}」`, () => {
+          engineController.setActiveServer(id);
+          if (settings.mode === 'offline') {
+            engineController.setMode('hybrid');
+          }
+        });
+        if (switched) {
+          showToast(
+            `节点「${label}」已配对并启用（${pr.latencyMs} ms${pr.authEnabled && !pr.authenticated ? ' · 需鉴权' : ''}）`,
+            pr.authEnabled && !pr.authenticated ? 'warn' : 'success'
+          );
+        } else {
+          showToast(`节点「${label}」已保存（已保留当前未保存文档，未切换节点）`, 'info');
         }
-        showToast(
-          `节点「${label}」已配对（${pr.latencyMs} ms${pr.authEnabled && !pr.authenticated ? ' · 需鉴权' : ''}）`,
-          pr.authEnabled && !pr.authenticated ? 'warn' : 'success'
-        );
-        await boot();
       } else {
         showToast(`节点已保存，但当前 ping 失败: ${pr.error || '不可达'}（稍后可离线续写）`, 'warn');
       }
@@ -308,21 +332,27 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
               </div>
               {conflicts.map((c) => (
                 <div key={c.path} style={{ background: 'var(--bg-panel)', padding: 8, borderRadius: 6, display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  <div style={{ fontFamily: 'var(--font-mono)', fontSize: 12, fontWeight: 700 }}>{c.path}</div>
+                  <div style={{ fontFamily: 'var(--font-mono)', fontSize: 12, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span>{c.path}</span>
+                    {c.kind === 'create-exists' && <span className="badge badge-danger">同名新建冲突</span>}
+                    {c.kind === 'delete-modified' && <span className="badge badge-warn">删除与远端修改冲突</span>}
+                  </div>
                   <div style={{ fontSize: 10.5, color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>
-                    本地 {c.localSha256.slice(0, 8)} · 远端 {c.remoteSha256.slice(0, 8)}
+                    {c.kind === 'delete-modified' ? '本地已删除' : `本地 ${c.localSha256.slice(0, 8)}`} · 远端 {c.remoteSha256.slice(0, 8)}
                     {c.remoteMtime ? ` · ${c.remoteMtime}` : ''}
                   </div>
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                     <button className="btn btn-sm btn-primary" onClick={() => void handleResolveConflict(c.path, 'keep-local')}>
-                      保留手机版
+                      {c.kind === 'delete-modified' ? '确认删除服务器版' : c.kind === 'create-exists' ? '明确覆盖服务器原稿' : '保留手机版'}
                     </button>
                     <button className="btn btn-sm btn-ghost-border" onClick={() => void handleResolveConflict(c.path, 'use-remote')}>
-                      采用服务器版
+                      {c.kind === 'delete-modified' ? '恢复服务器版' : '采用服务器版'}
                     </button>
-                    <button className="btn btn-sm btn-ghost-border" onClick={() => void handleResolveConflict(c.path, 'save-copy')}>
-                      另存冲突副本对比
-                    </button>
+                    {c.kind !== 'delete-modified' && (
+                      <button className="btn btn-sm btn-ghost-border" onClick={() => void handleResolveConflict(c.path, 'save-copy')}>
+                        {c.kind === 'create-exists' ? '本地新稿改名另存' : '另存冲突副本对比'}
+                      </button>
+                    )}
                   </div>
                 </div>
               ))}
@@ -379,17 +409,29 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
                         <button
                           className={`btn btn-sm ${isAct ? 'btn-success' : 'btn-primary'}`}
                           onClick={async () => {
-                            engineController.setActiveServer(p.id);
-                            if (settings.mode === 'offline') engineController.setMode('hybrid');
-                            await boot();
-                            showToast(`已切换至节点「${p.name}」`, 'success');
+                            if (isAct && settings.mode !== 'offline') return;
+                            const switched = await switchBackendSafely(`切换至节点「${p.name}」`, () => {
+                              engineController.setActiveServer(p.id);
+                              if (settings.mode === 'offline') engineController.setMode('hybrid');
+                            });
+                            if (switched) {
+                              showToast(`已切换至节点「${p.name}」`, 'success');
+                            }
                           }}
                         >
                           {isAct ? <><Check size={12} /> 当前</> : '选用'}
                         </button>
                         <button
                           className="btn btn-icon btn-sm btn-danger"
-                          onClick={() => void engineController.removeProfile(p.id)}
+                          onClick={async () => {
+                            if (isAct && settings.mode !== 'offline') {
+                              await switchBackendSafely(`删除当前活动节点「${p.name}」`, async () => {
+                                await engineController.removeProfile(p.id);
+                              });
+                            } else {
+                              await engineController.removeProfile(p.id);
+                            }
+                          }}
                           aria-label="删除节点"
                         >
                           <Trash2 size={12} />

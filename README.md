@@ -57,9 +57,10 @@ Tymp Studio 将类 TXT 文本记谱规范（详见 [`docs_rule.md`](docs_rule.md
 - **全格式导出**：`.svp`、`MusicXML 4.0`、`.mid`（优先 MuseScore 4，缺省自动启用内置纯 Go SMF Type 1 写入器）、`.mscz`（支持分谱 `<Dynamic>` 自动镜像）、五线谱 `.pdf`、**内置 A4 分页矢量简谱 SVG/HTML 与 PDF**、`.wav`、`.mp3`、`.tymp`、`.expanded.tymp`。
 - **多格式导入**：`.tymp` / `.txt` / `.musicxml` / `.xml` / `.mxl` / `.mid` / `.mscz` / `.mscx`。
 
-### 7. Antigravity AI 辅助编曲（4 级权限体系 · 真实模型展示）
-通过服务端调用宿主机 `agy` CLI（`stream-json` 流式输出）并自动挂载内置 `--mcp` 工具（音域检查、摘要读取、乐器查询、维护工具与补丁提交）。
-- **真实可用模型与运行时回显**：通过 `GET /api/v1/ai/models` 动态调用宿主机 `agy models`（5 分钟缓存，支持手动刷新 `↻`）列出真实模型 ID 与显示名；默认留空（省略 `--model` 交由 `agy` CLI 真实默认决定），并在下拉下方实时展示 **`当前实际模型:`** 以及每条 AI 回复气泡 / 自动写入 Turn 卡片的真实 `model` 角标（支持 `low / medium / high / xhigh / max` 五档思考深度）。
+### 7. Antigravity AI 辅助编曲（4 级权限体系 · 真实模型展示 · 专用 `.tymp` Skill）
+通过服务端调用宿主机 `agy` CLI（`stream-json` 流式输出）并自动挂载内置 `--mcp` 工具（**`tymp_get_rule`** 内置 `docs_rule.md` 按节/关键词查询、**`tymp_validate`** 纯 C99 预检、**`tymp_patch_lines`** 局部行区间精确补丁含 `expectedOldText` 防错位与 `@lN` 偏移告警、`tymp_get_score_summary`、`tymp_read_region`、`tymp_list_instruments`、`tymp_propose_patch`、`tymp_apply_patch_direct`、`tymp_apply_maintenance`、`tymp_export_artifact`）。
+- **专用 `.tymp` 编曲 Skill 与未保存草稿一致**：每轮自动注入精简嵌入式 `.tymp` 语法铁律与编曲护栏（[`internal/ai/arranging_prompt.md`](internal/ai/arranging_prompt.md)，另提供独立可复用 Skill 文档 [`docs/tymp-arranging-skill/SKILL.md`](docs/tymp-arranging-skill/SKILL.md)）；并通过内部环回 `GET /internal/ai/draft`（`X-Tymp-Internal-Token` 鉴权）让沙箱内的 `--mcp` 工具直接读取并修补编辑器当前**未保存草稿**，而非陈旧磁盘文件。
+- **真实可用模型与运行时回显**：通过 `GET /api/v1/ai/models` 动态调用宿主机 `agy models`（5 分钟缓存，支持手动刷新 `↻`）列出真实模型 ID 与显示名；默认留空（省略 `--model` 交由 `agy` CLI 真实默认决定）。界面与审计日志 `.tymp-audit.jsonl` 严格区分 **`RequestedModel`（已选择）**、**默认配置（未运行）**、**运行时已确认模型**（仅在 `stream-json` 明确回传时写入 `model` 与 `lastUsedModel`）与**运行时未报告**，绝不将请求模型伪装为实际运行模型。
 - 支持 **审批确认** 与 **全权限直写** 4 档随时切换：
 
 | 级别 | 标识 | 底层 `agy` 参数 | 行为说明 |
@@ -79,8 +80,8 @@ Tymp Studio 将类 TXT 文本记谱规范（详见 [`docs_rule.md`](docs_rule.md
 ### 8. 移动端支持（Android APK / iOS 模板 / PWA）与三模式引擎
 - **共享前端 + 纯 C99 WASM 离线核（`tymp-core.wasm`，`262 KB`）**：在手机 Web Worker 中完整离线运行 AST 解析、`MusicXML 4.0` 导入导出（含 `fflate` 解压 `.mxl`）、`tympTools` 与**字节一致的纯 C99 SV2 `v196` `.svp` 导出**，搭配纯 TS 简谱 SVG 与 SMF MIDI 写入器。
 - **三模式自由切换**：
-  - **🟢 在线同步（`Hybrid`，推荐联网使用）**：本地 WASM 0 ms 即时解析 + `Documents/TympStudio` / OPFS / IndexedDB 持久化 + SHA-256 双向同步 + 离线 `syncOutbox` 断网补传 + `If-Match` `409 Conflict` 三路冲突解决（保留本地 / 采纳远端 / 另存副本）+ 远端代理 AI / MS4 / SV2。
-  - **🌐 远端直连（`Remote Direct`）**：直接读写远程服务器大曲库，支持勾选**本地 WASM 加速解析**（弱网省流量）。
+  - **🟢 在线同步（`Hybrid`，推荐联网使用）**：本地 WASM 0 ms 即时解析 + `Documents/TympStudio` / OPFS / IndexedDB 持久化 + **按节点与工作区严格隔离的缓存/索引/补传队列** + `If-None-Match: *` 原子仅创建保护 + 单调 `revisionId` 补传确认 + 侧车元数据（歌词草稿/混音）与条件删除（`If-Match`）离线队列 + 三路冲突解决（修改冲突 / 同名新建冲突 / 删改冲突）+ 远端代理 AI / MS4 / SV2。
+  - **🌐 远端直连（`Remote Direct`）**：直接读写远程服务器大曲库，支持勾选**本地 WASM 加速解析**（弱网省流量），且兼容 `--core none` 轻量无核服务端（自动回退本地 WASM 乐器目录与原始谱面解析）。
   - **✈️ 离线单机（`Offline`，原生 APK 首次启动默认）**：完全脱机创作，内置 `tiantang_78_demo.tymp`（含中途 `|7/8` 拍号切换示例）。
 - **触控专有体验**：48 px 手机单行顶栏、`>=44 px` 触控目标、`MobileNotationKeypad` 专有简谱键盘（`1..7` 上滑 `'` / 下滑 `.`、`AUX-INS` 批量附加行盘、自然音阶和弦盘、`|7/8` 改拍号托盘、物理蓝牙键盘接入自动折叠）、双指锚点缩放、单指惯性平移、AndroidKeyStore AES-256-GCM 令牌加密存储与 SAF 原生文件导出。
 

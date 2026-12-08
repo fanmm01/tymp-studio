@@ -229,7 +229,7 @@ export const BottomDrawer: React.FC = () => {
                     { format: 'musicxml' },
                     (filePath.split('/').pop()?.replace(/\.[^.]+$/, '') || 'score') + '.musicxml'
                   )
-                  .then(() => showToast('已下载 MusicXML 4.0', 'success'))
+                  .then((actual) => { if (actual) showToast('已下载 MusicXML 4.0', 'success'); })
                   .catch((e) => showToast(String(e), 'danger'))
               }
             >
@@ -247,7 +247,7 @@ export const BottomDrawer: React.FC = () => {
                     { format: 'pdf' },
                     (filePath.split('/').pop()?.replace(/\.[^.]+$/, '') || 'score') + '.pdf'
                   )
-                  .then(() => showToast('五线谱 PDF 导出完成', 'success'))
+                  .then((actual) => { if (actual) showToast('五线谱 PDF 导出完成', 'success'); })
                   .catch((e) => showToast(String(e), 'danger'));
               }}
             >
@@ -265,7 +265,7 @@ export const BottomDrawer: React.FC = () => {
                     { format: 'mscz', mirrorDynamics: true },
                     (filePath.split('/').pop()?.replace(/\.[^.]+$/, '') || 'score') + '.mscz'
                   )
-                  .then(() => showToast('.mscz 导出完成', 'success'))
+                  .then((actual) => { if (actual) showToast('.mscz 导出完成', 'success'); })
                   .catch((e) => showToast(String(e), 'danger'));
               }}
             >

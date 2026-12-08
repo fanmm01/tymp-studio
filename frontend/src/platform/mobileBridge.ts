@@ -198,13 +198,20 @@ export async function exportNativeFile(filename: string, bytes: Uint8Array, mime
 
   if (isCapacitorNative() && plugins?.Filesystem) {
     const b64 = bytesToBase64(bytes);
-    // Prefer native Android SAF save dialog when available
+    // Prefer native Android SAF save dialog when available.
+    // IMPORTANT: `saved === false` indicates an explicit user cancellation — return '' immediately
+    // without writing to CACHE/DOCUMENTS or launching the Share Sheet!
     if (plugins.TympFileBridge?.saveWithSaf) {
+      let safRes: { saved: boolean; name?: string; cancelled?: boolean } | null = null;
       try {
-        const res = await plugins.TympFileBridge.saveWithSaf({ filename: safeName, mime, base64: b64 });
-        if (res?.saved) return res.name || safeName;
+        safRes = await plugins.TympFileBridge.saveWithSaf({ filename: safeName, mime, base64: b64 });
       } catch {
-        // fallback to cache + share sheet
+        // Only fall back to Cache + Share Sheet if SAF bridge threw an unexpected runtime failure.
+        safRes = null;
+      }
+      if (safRes !== null) {
+        if (safRes.saved) return safRes.name || safeName;
+        return '';
       }
     }
     const exportPath = `exports/${safeName}`;

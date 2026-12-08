@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -20,6 +21,24 @@ import (
 	"tymp-studio/internal/engine"
 	"tymp-studio/internal/workspace"
 )
+
+//go:embed arranging_prompt.md
+var embeddedArrangingPrompt string
+
+// ArrangingPrompt returns the concise embedded .tymp AI arranging skill prompt.
+func ArrangingPrompt() string {
+	return embeddedArrangingPrompt
+}
+
+type TurnDraft struct {
+	TurnID          string `json:"turnId"`
+	WorkspaceRoot   string `json:"workspaceRoot,omitempty"`
+	FilePath        string `json:"filePath"`
+	Content         string `json:"content"`
+	HasUnsavedDraft bool   `json:"hasUnsavedDraft"`
+	DiskSHA256      string `json:"diskSha256,omitempty"`
+	DiskMissing     bool   `json:"diskMissing,omitempty"`
+}
 
 type PermissionMode string
 
@@ -130,8 +149,11 @@ type TurnRecord struct {
 	AfterAST       json.RawMessage `json:"afterAst,omitempty"`
 	Changed        bool            `json:"changed"`
 	RolledBack     bool            `json:"rolledBack"`
-	ToolCalls      []string        `json:"toolCalls,omitempty"`
-	SnapshotFiles  map[string]bool `json:"-"`
+	ToolCalls       []string        `json:"toolCalls,omitempty"`
+	HasUnsavedDraft bool            `json:"hasUnsavedDraft,omitempty"`
+	DiskSHA256      string          `json:"-"`
+	DiskMissing     bool            `json:"-"`
+	SnapshotFiles   map[string]bool `json:"-"`
 }
 
 type AuditRecord struct {
@@ -140,7 +162,8 @@ type AuditRecord struct {
 	SessionID      string         `json:"sessionId"`
 	ConversationID string         `json:"conversationId,omitempty"`
 	Permission     PermissionMode `json:"permission"`
-	Model          string         `json:"model,omitempty"`
+	RequestedModel string         `json:"requestedModel,omitempty"`
+	Model          string         `json:"model,omitempty"` // strictly runtime-confirmed model reported by agy stream-json
 	FilePath       string         `json:"filePath"`
 	Prompt         string         `json:"prompt"`
 	ToolCalls      []string       `json:"toolCalls,omitempty"`
@@ -679,6 +702,26 @@ func (o *Orchestrator) ListTurns() []*TurnRecord {
 	return out
 }
 
+// GetTurnDraft returns the live editor buffer captured when turnID started so local
+// sandboxed --mcp tools inspect and patch the user's unsaved edits consistently.
+func (o *Orchestrator) GetTurnDraft(turnID string) (*TurnDraft, bool) {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	tr, ok := o.turns[strings.TrimSpace(turnID)]
+	if !ok || tr.FilePath == "" {
+		return nil, false
+	}
+	return &TurnDraft{
+		TurnID:          tr.TurnID,
+		WorkspaceRoot:   tr.WorkspaceRoot,
+		FilePath:        tr.FilePath,
+		Content:         tr.BeforeText,
+		HasUnsavedDraft: tr.HasUnsavedDraft,
+		DiskSHA256:      tr.DiskSHA256,
+		DiskMissing:     tr.DiskMissing,
+	}, true
+}
+
 // StartChat starts an async streaming agy CLI turn and immediately returns the turnID.
 func (o *Orchestrator) StartChat(req ChatRequest) (string, error) {
 	if o.cfg.AgyPath == "" {
@@ -696,12 +739,23 @@ func (o *Orchestrator) StartChat(req ChatRequest) (string, error) {
 		return "", err
 	}
 
-	// Capture Pre-Turn Snapshot automatically for rollback & A/B audition
-	beforeText := req.CurrentText
-	if beforeText == "" && req.FilePath != "" {
-		if t, _, err := o.store.ReadFile(req.FilePath); err == nil {
-			beforeText = t
+	// Capture Pre-Turn Snapshot automatically for rollback, A/B audition & unsaved-draft MCP consistency
+	var diskText, diskSHA string
+	diskMissing := false
+	if req.FilePath != "" {
+		if t, sha, rerr := o.store.ReadFile(req.FilePath); rerr == nil {
+			diskText = t
+			diskSHA = sha
+		} else if errors.Is(rerr, workspace.ErrNotFound) {
+			diskMissing = true
 		}
+	}
+	beforeText := req.CurrentText
+	hasUnsavedDraft := false
+	if beforeText != "" {
+		hasUnsavedDraft = diskMissing || beforeText != diskText
+	} else if req.FilePath != "" && !diskMissing {
+		beforeText = diskText
 	}
 	var snapMap map[string]bool
 	if req.FilePath != "" && (perm == PermWorkspaceAuto || perm == PermHostUnrestricted) {
@@ -715,20 +769,20 @@ func (o *Orchestrator) StartChat(req ChatRequest) (string, error) {
 	o.mu.RUnlock()
 	reqModel := strings.TrimSpace(req.Model)
 	tr := &TurnRecord{
-		TurnID:         turnID,
-		ConversationID: req.ConversationID,
-		WorkspaceRoot:  turnWsRoot,
-		FilePath:       req.FilePath,
-		Permission:     perm,
-		RequestedModel: reqModel,
-		Model:          reqModel,
-		Prompt:         req.Prompt,
-		StartedAt:      time.Now().Format(time.RFC3339),
-		BeforeText:     beforeText,
-		SnapshotFiles:  snapMap,
-	}
-	if tr.Model == "" {
-		tr.Model = ReadAgyDefaultModel()
+		TurnID:          turnID,
+		ConversationID:  req.ConversationID,
+		WorkspaceRoot:   turnWsRoot,
+		FilePath:        req.FilePath,
+		Permission:      perm,
+		RequestedModel:  reqModel,
+		Model:           "", // populated ONLY when agy stream-json explicitly reports the runtime model
+		Prompt:          req.Prompt,
+		StartedAt:       time.Now().Format(time.RFC3339),
+		BeforeText:      beforeText,
+		HasUnsavedDraft: hasUnsavedDraft,
+		DiskSHA256:      diskSHA,
+		DiskMissing:     diskMissing,
+		SnapshotFiles:   snapMap,
 	}
 	if beforeText != "" {
 		pctx, pcancel := context.WithTimeout(context.Background(), 4*time.Second)
@@ -793,26 +847,32 @@ func (o *Orchestrator) pumpTurn(ctx context.Context, turnID string, req ChatRequ
 
 	o.send(StreamEvent{Type: "started", TurnID: turnID, ConversationID: req.ConversationID, Model: tr.Model})
 
-	// Build contextual arranging prompt instructing agy about permission tier & MCP tools
+	// Build contextual arranging prompt combining the embedded .tymp skill guide, live buffer status & permission tier
 	var pb strings.Builder
-	pb.WriteString("你是 Tymp Studio 内嵌的 Antigravity AI 编曲助手，精通 `.tymp` 文本记谱规范（`||` 严格列对齐、1列=1/16音符、§11 音区查表、`&r` 和弦相对标记、`@lN^±M` 单声部平行和声、`min7/dim7` 半减七和弦）。\n")
+	pb.WriteString(strings.TrimSpace(embeddedArrangingPrompt))
+	pb.WriteString("\n\n## 当前会话上下文\n")
 	if req.FilePath != "" {
-		pb.WriteString(fmt.Sprintf("当前打开曲谱：%s\n", req.FilePath))
+		pb.WriteString(fmt.Sprintf("- 当前打开曲谱：`%s`\n", req.FilePath))
+		if tr.HasUnsavedDraft {
+			pb.WriteString("- **缓冲区状态：存在未保存编辑！** 请务必通过 `tymp_*` MCP 工具（`tymp_get_score_summary` / `tymp_read_region` / `tymp_validate` / `tymp_patch_lines`）读取与修补，它们会自动读取用户最新的未保存草稿，勿直接用 shell 读旧磁盘文件。\n")
+		} else {
+			pb.WriteString("- 缓冲区状态：与磁盘文件一致。\n")
+		}
 	}
 	if req.SelectionNote != "" {
-		pb.WriteString(fmt.Sprintf("用户当前选区：%s\n", req.SelectionNote))
+		pb.WriteString(fmt.Sprintf("- 用户当前选区：%s\n", req.SelectionNote))
 	}
 	switch req.Permission {
 	case PermPlan:
-		pb.WriteString("当前权限档位：plan（只读顾问）。请仅分析与给建议，不要修改文件。\n")
+		pb.WriteString("- 当前权限档位：`plan`（只读顾问）。仅分析、查阅规范（`tymp_get_rule`）、校验（`tymp_validate`）与给出建议，不要修改文件。\n")
 	case PermPatchReview:
-		pb.WriteString("当前权限档位：patch-review（审批确认）。若需改动 `.tymp`，请调用 `tymp_propose_patch` 工具提交补丁草案供用户 A/B 试听与审批，勿直接覆盖磁盘原文件。\n")
+		pb.WriteString("- 当前权限档位：`patch-review`（审批确认）。局部修改优先调用 `tymp_patch_lines`，整曲新建/重构可调用 `tymp_propose_patch` 提交补丁草案供用户 Diff 与 A/B 试听审批，勿直接覆盖磁盘原文件。\n")
 	case PermWorkspaceAuto:
-		pb.WriteString("当前权限档位：workspace-auto（工作区全自动）。可直接调用 `tymp_apply_patch_direct` / `tymp_apply_maintenance` / `tymp_export_artifact` 完成编辑与导出（已自动建立回合前快照）。\n")
+		pb.WriteString("- 当前权限档位：`workspace-auto`（工作区全自动）。局部修改优先调用 `tymp_patch_lines`（设 `applyDirect: true` 直写，或省略以先供用户审批），亦可调用 `tymp_apply_patch_direct` / `tymp_apply_maintenance` / `tymp_export_artifact`（已自动建立回合前快照）。\n")
 	case PermHostUnrestricted:
-		pb.WriteString("当前权限档位：host-unrestricted（主机完全权限）。可自主调用所有工作区与主机工具链完成任务（已自动建立回合前快照）。\n")
+		pb.WriteString("- 当前权限档位：`host-unrestricted`（主机完全权限）。可自主调用 `tymp_patch_lines` 及所有工作区与主机工具链完成任务（已自动建立回合前快照）。\n")
 	}
-	pb.WriteString("\n用户请求：\n")
+	pb.WriteString("\n## 用户请求\n")
 	pb.WriteString(req.Prompt)
 
 	inMsg, _ := json.Marshal(map[string]any{
@@ -919,7 +979,8 @@ func (o *Orchestrator) pumpTurn(ctx context.Context, turnID string, req ChatRequ
 		SessionID:      req.SessionID,
 		ConversationID: tr.ConversationID,
 		Permission:     req.Permission,
-		Model:          tr.Model,
+		RequestedModel: tr.RequestedModel,
+		Model:          tr.Model, // empty if runtime did not report a model
 		FilePath:       req.FilePath,
 		Prompt:         req.Prompt,
 		ToolCalls:      tr.ToolCalls,

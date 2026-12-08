@@ -327,6 +327,44 @@ func (s *Service) SaveScoreChecked(rel, content, expectedSHA, workspaceRoot, rea
 	return sha, nil
 }
 
+// CreateScoreRawExclusive atomically creates a new file only if it does not already exist (O_CREATE|O_EXCL).
+// Used by hybrid/mobile sync (`If-None-Match: *` / `createOnly: true`) so creating a score with the same
+// path never overwrites an existing remote original.
+func (s *Service) CreateScoreRawExclusive(rel, content, workspaceRoot string) (string, error) {
+	st := s.currentStore()
+	if strings.TrimSpace(workspaceRoot) != "" && !sameWorkspaceRoot(workspaceRoot, st.Root()) {
+		return "", fmt.Errorf("%w: 请求工作区 %q 与当前活动工作区 %q 不一致，已拒绝创建", ErrWorkspaceMismatch, workspaceRoot, st.Root())
+	}
+	sha, err := st.CreateExclusive(rel, content)
+	if err != nil {
+		return "", err
+	}
+	s.Broadcast(Event{Topic: "file_changed", Data: map[string]string{
+		"path":          rel,
+		"source":        "create",
+		"sha256":        sha,
+		"workspaceRoot": st.Root(),
+	}})
+	return sha, nil
+}
+
+// DeleteScoreChecked removes a file after validating optional workspaceRoot and expectedSHA.
+func (s *Service) DeleteScoreChecked(rel, expectedSHA, workspaceRoot string) error {
+	st := s.currentStore()
+	if strings.TrimSpace(workspaceRoot) != "" && !sameWorkspaceRoot(workspaceRoot, st.Root()) {
+		return fmt.Errorf("%w: 请求工作区 %q 与当前活动工作区 %q 不一致，已拒绝删除", ErrWorkspaceMismatch, workspaceRoot, st.Root())
+	}
+	if err := st.DeleteFileIfMatch(rel, expectedSHA); err != nil {
+		return err
+	}
+	s.Broadcast(Event{Topic: "file_changed", Data: map[string]string{
+		"path":          rel,
+		"source":        "delete",
+		"workspaceRoot": st.Root(),
+	}})
+	return nil
+}
+
 func (s *Service) CreateScore(ctx context.Context, rel string, spec engine.NewScoreSpec) (*FileReadResult, error) {
 	if strings.TrimSpace(rel) == "" {
 		return nil, fmt.Errorf("文件名不能为空")

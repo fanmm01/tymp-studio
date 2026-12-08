@@ -5,7 +5,7 @@
  *   - Pure TS `renderJianpuSVG` & `buildSmfFromAst`
  *   - `fflate` for `.mxl` compressed MusicXML decompression
  */
-import { unzipSync } from 'fflate';
+import { unzipSync, zipSync } from 'fflate';
 import { renderJianpuSVG } from '../export/jianpuSvg';
 import { buildSmfFromAst } from '../export/smfBuilder';
 import { exportNativeFile } from '../platform/mobileBridge';
@@ -30,30 +30,112 @@ function decodeTextBuffer(bytes: Uint8Array): { text: string; note: string } {
   return { text: decUtf8.decode(bytes), note: 'imported UTF-8 text' };
 }
 
+function decodeXmlEntities(raw: string): string {
+  return raw.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/g, (full, ent: string) => {
+    switch (ent) {
+      case 'amp': return '&';
+      case 'lt': return '<';
+      case 'gt': return '>';
+      case 'quot': return '"';
+      case 'apos': return "'";
+      default: {
+        const cp = ent.startsWith('#x')
+          ? parseInt(ent.slice(2), 16)
+          : parseInt(ent.slice(1), 10);
+        if (Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff) {
+          return String.fromCodePoint(cp);
+        }
+        return full;
+      }
+    }
+  });
+}
+
+function parseContainerRootPath(cxmlRaw: string): string {
+  const cxml = cxmlRaw.replace(/^\uFEFF/, '').trim();
+  if (!cxml) {
+    throw new Error('MXL 容器文件 META-INF/container.xml 为空');
+  }
+  const candidates: Array<{ fullPath: string; mediaType: string }> = [];
+
+  if (typeof DOMParser !== 'undefined') {
+    const doc = new DOMParser().parseFromString(cxml, 'application/xml');
+    if (doc.getElementsByTagName('parsererror').length > 0) {
+      throw new Error('MXL 容器 META-INF/container.xml XML 格式无效，无法确定根谱路径');
+    }
+    const nodes = [...doc.getElementsByTagName('*')].filter(
+      (el) => (el.localName || el.tagName.replace(/^[^:]+:/, '')).toLowerCase() === 'rootfile'
+    );
+    for (const el of nodes) {
+      const fp = (el.getAttribute('full-path') || '').trim();
+      const mt = (el.getAttribute('media-type') || '').trim().toLowerCase();
+      if (fp) candidates.push({ fullPath: fp, mediaType: mt });
+    }
+  } else {
+    // Strip XML comments & processing instructions before strict attribute tokenization
+    const stripped = cxml.replace(/<!--[\s\S]*?-->/g, '').replace(/<\?[\s\S]*?\?>/g, '');
+    if (!/<(?:[a-zA-Z_][\w.-]*:)?container\b/i.test(stripped) || !/<\/(?:[a-zA-Z_][\w.-]*:)?container\s*>/i.test(stripped)) {
+      throw new Error('MXL 容器 META-INF/container.xml XML 结构不完整，无法确定根谱路径');
+    }
+    const tagRe = /<(?:[a-zA-Z_][\w.-]*:)?rootfile\b([^>]*?)\/?>/gi;
+    let tm: RegExpExecArray | null;
+    while ((tm = tagRe.exec(stripped)) !== null) {
+      const attrs = tm[1] || '';
+      let fp = '';
+      let mt = '';
+      const attrRe = /([a-zA-Z_][\w.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+      let am: RegExpExecArray | null;
+      while ((am = attrRe.exec(attrs)) !== null) {
+        const key = am[1].toLowerCase();
+        const val = decodeXmlEntities(am[2] !== undefined ? am[2] : (am[3] ?? '')).trim();
+        if (key === 'full-path') fp = val;
+        else if (key === 'media-type') mt = val.toLowerCase();
+      }
+      if (fp) candidates.push({ fullPath: fp, mediaType: mt });
+    }
+  }
+
+  if (candidates.length === 0) {
+    throw new Error('MXL 容器 META-INF/container.xml 缺少有效的 rootfile full-path 声明');
+  }
+  const preferred =
+    candidates.find((c) => !c.mediaType || c.mediaType.includes('musicxml')) ??
+    candidates.find((c) => c.mediaType.includes('xml')) ??
+    candidates[0];
+  return preferred.fullPath;
+}
+
 /** Resolves root MusicXML inside a `.mxl` archive using `META-INF/container.xml` per MXL spec. */
 export function extractMxlToXml(bytes: Uint8Array): string {
   const entries = unzipSync(bytes);
   const byNorm = new Map<string, Uint8Array>();
+  let containerBytes: Uint8Array | undefined;
   for (const [name, data] of Object.entries(entries)) {
-    const norm = name.replace(/\\/g, '/').replace(/^\/+/, '');
-    if (norm.includes('..')) continue;
+    const norm = name.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '');
+    if (norm.split('/').includes('..')) continue;
     byNorm.set(norm, data);
-  }
-  const container = byNorm.get('META-INF/container.xml');
-  if (container) {
-    const cxml = decUtf8.decode(container);
-    const m = /full-path\s*=\s*"([^"]+)"/i.exec(cxml);
-    if (m && m[1]) {
-      const target = m[1].replace(/\\/g, '/').replace(/^\/+/, '');
-      const hit = byNorm.get(target);
-      if (hit && hit.byteLength > 0) return decUtf8.decode(hit);
+    if (norm.toLowerCase() === 'meta-inf/container.xml') {
+      containerBytes = data;
     }
+  }
+  if (containerBytes) {
+    const cxml = decodeTextBuffer(containerBytes).text;
+    const declared = parseContainerRootPath(cxml);
+    const target = declared.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '');
+    if (!target || target.split('/').includes('..')) {
+      throw new Error(`MXL 容器声明了非法的根谱路径: "${declared}"`);
+    }
+    const hit = byNorm.get(target);
+    if (!hit || hit.byteLength === 0) {
+      throw new Error(`MXL 容器声明的根谱文件 "${target}" 在归档中不存在或为空`);
+    }
+    return decodeTextBuffer(hit).text;
   }
   for (const [k, v] of byNorm.entries()) {
     const low = k.toLowerCase();
     if (low.startsWith('meta-inf/')) continue;
     if ((low.endsWith('.musicxml') || low.endsWith('.xml')) && v.byteLength > 0) {
-      return decUtf8.decode(v);
+      return decodeTextBuffer(v).text;
     }
   }
   throw new Error('MXL 归档中未找到有效的 MusicXML 乐谱文件');
@@ -129,18 +211,18 @@ export class LocalWasmBackend implements StudioBackend {
     return wasmCore.listInstruments();
   }
 
-  public async listFiles(dir = '') {
-    return localWorkspace.listFiles(dir);
+  public async listFiles(dir = '', scopeKey?: string) {
+    return localWorkspace.listFiles(dir, scopeKey);
   }
 
-  public async openFile(path: string): Promise<FileReadResult> {
-    const rec = await localWorkspace.readFile(path);
+  public async openFile(path: string, scopeKey?: string): Promise<FileReadResult> {
+    const rec = await localWorkspace.readFile(path, scopeKey);
     if (!rec) {
       const err = new Error(`未找到本地文件: ${path}`) as ApiError;
       err.status = 404;
       throw err;
     }
-    const meta = await localWorkspace.readMeta(rec.path);
+    const meta = await localWorkspace.readMeta(rec.path, scopeKey);
     let ast = emptyAstFallback();
     let parseError: string | undefined;
     try {
@@ -179,38 +261,39 @@ export class LocalWasmBackend implements StudioBackend {
     return { ok: true, sha256: res.sha256 };
   }
 
-  public async deleteFile(path: string) {
-    await localWorkspace.deleteFile(path);
+  public async deleteFile(path: string, _opts?: { expectedSha256?: string; workspaceRoot?: string }, scopeKey?: string) {
+    await localWorkspace.deleteFile(path, scopeKey);
     return { ok: true };
   }
 
-  public async createScore(path: string, spec: Record<string, unknown>): Promise<FileReadResult> {
+  public async createScore(path: string, spec: Record<string, unknown>, scopeKey?: string): Promise<FileReadResult> {
     let norm = normalizeRelPath(path);
     if (!norm.toLowerCase().endsWith('.tymp')) norm += '.tymp';
-    const existing = await localWorkspace.readFile(norm);
+    const existing = await localWorkspace.readFile(norm, scopeKey);
     if (existing) {
       const err = new Error(`文件已存在: ${norm}`) as ApiError;
       err.status = 409;
+      err.code = 'file_exists';
       throw err;
     }
     const content = generateNewScoreText(spec);
-    const saved = await localWorkspace.writeFile(norm, content, 'new', false);
+    const saved = await localWorkspace.writeFile(norm, content, 'new', false, scopeKey);
     const ast = await wasmCore.parseAST(content, false);
     return { path: norm, content, sha256: saved.sha256, meta: { version: 1 }, ast };
   }
 
-  public async saveMeta(path: string, meta: ProjectMeta) {
-    await localWorkspace.writeMeta(path, meta);
+  public async saveMeta(path: string, meta: ProjectMeta, _opts?: { workspaceRoot?: string; keepalive?: boolean }, scopeKey?: string) {
+    await localWorkspace.writeMeta(path, meta, scopeKey);
     return { ok: true };
   }
 
-  public async listSnapshots(path: string) {
-    return localWorkspace.listSnapshots(path);
+  public async listSnapshots(path: string, scopeKey?: string) {
+    return localWorkspace.listSnapshots(path, scopeKey);
   }
 
-  public async restoreSnapshot(path: string, snapId: string): Promise<FileReadResult> {
-    const r = await localWorkspace.restoreSnapshot(path, snapId);
-    const meta = await localWorkspace.readMeta(path);
+  public async restoreSnapshot(path: string, snapId: string, scopeKey?: string): Promise<FileReadResult> {
+    const r = await localWorkspace.restoreSnapshot(path, snapId, scopeKey);
+    const meta = await localWorkspace.readMeta(path, scopeKey);
     const ast = await wasmCore.parseAST(r.content, false);
     return { path: normalizeRelPath(path), content: r.content, sha256: r.sha256, meta, ast };
   }
@@ -233,7 +316,7 @@ export class LocalWasmBackend implements StudioBackend {
     return renderJianpuSVG(ast, options);
   }
 
-  /** Builds raw export bytes offline for all formats supported without MuseScore 4. */
+  /** Builds raw export bytes offline for all formats supported without MuseScore 4 (incl. allWorks ZIP). */
   public async buildOfflineExportBytes(
     srcPath: string,
     content: string,
@@ -244,6 +327,65 @@ export class LocalWasmBackend implements StudioBackend {
     const stem = (srcPath.split('/').pop() || 'score').replace(/\.[^.]+$/, '') || 'score';
     const outName = String(request.outName || '').trim();
     const workIdx = typeof request.workIdx === 'number' ? request.workIdx : 0;
+    const allWorks = Boolean(request.allWorks);
+
+    const isMultiWorkFormat = ['musicxml', 'xml', 'svp', 'mid', 'midi', 'jianpu-svg', 'jianpu-html'].includes(fmt);
+    if (allWorks && isMultiWorkFormat) {
+      const ast = await wasmCore.parseAST(content, false);
+      const works = ast.works ?? [];
+      if (works.length > 1) {
+        const zipEntries: Record<string, Uint8Array> = {};
+        const usedNames = new Set<string>();
+        const ext =
+          fmt === 'musicxml' || fmt === 'xml'
+            ? '.musicxml'
+            : fmt === 'svp'
+            ? '.svp'
+            : fmt === 'mid' || fmt === 'midi'
+            ? '.mid'
+            : '_jianpu.html';
+        for (let wi = 0; wi < works.length; wi++) {
+          const rawTitle = (works[wi]?.title || '').trim().replace(/[\\/:*?"<>|]+/g, '_');
+          const prefix = String(wi + 1).padStart(2, '0');
+          const baseEntry = rawTitle ? `${prefix}_${rawTitle}` : `${prefix}_${stem}_work${wi + 1}`;
+          let entryName = `${baseEntry}${ext}`;
+          let dup = 2;
+          while (usedNames.has(entryName)) {
+            entryName = `${baseEntry}_${dup++}${ext}`;
+          }
+          usedNames.add(entryName);
+
+          if (fmt === 'musicxml' || fmt === 'xml') {
+            zipEntries[entryName] = await wasmCore.exportMusicXML(content, {
+              noLyrics: Boolean(request.noLyrics),
+              dumpExpanded: false,
+              workIdx: wi,
+            });
+          } else if (fmt === 'svp') {
+            const svpOpts = (request.svpOpts as Record<string, unknown> | undefined) ?? {};
+            zipEntries[entryName] = await wasmCore.exportSVP(content, { ...svpOpts, workIdx: wi });
+          } else if (fmt === 'mid' || fmt === 'midi') {
+            zipEntries[entryName] = buildSmfFromAst(ast, wi);
+          } else {
+            const jpOpts = (request.jianpuOpts as Record<string, unknown> | undefined) ?? {};
+            const jp = renderJianpuSVG(ast, {
+              workIdx: wi,
+              measuresPerRow: Number(jpOpts.measuresPerRow) || 4,
+              showChords: jpOpts.showChords !== false,
+              showLyrics: jpOpts.showLyrics !== false,
+              voiceIndices: Array.isArray(jpOpts.voiceIndices) ? (jpOpts.voiceIndices as number[]) : undefined,
+            });
+            zipEntries[entryName] = enc.encode(jp.html);
+          }
+        }
+        const zipped = zipSync(zipEntries, { level: 6 });
+        const rawZipName = outName || fallbackName || `${stem}_all.zip`;
+        const zipName = rawZipName.toLowerCase().endsWith('.zip')
+          ? rawZipName
+          : rawZipName.replace(/\.[^.]+$/, '') + '.zip';
+        return { filename: zipName, bytes: zipped, mime: 'application/zip' };
+      }
+    }
 
     switch (fmt) {
       case 'tymp':
@@ -326,11 +468,19 @@ export class LocalWasmBackend implements StudioBackend {
 
   public async exportToWorkspace(srcPath: string, content: string, request: Record<string, unknown>) {
     const res = await this.buildOfflineExportBytes(srcPath, content, request);
-    await exportNativeFile(res.filename, res.bytes, res.mime);
+    const savedName = await exportNativeFile(res.filename, res.bytes, res.mime);
+    if (!savedName) {
+      return {
+        ok: false,
+        outPath: '',
+        log: `已取消导出 ${res.filename}`,
+        cancelled: true,
+      };
+    }
     return {
       ok: true,
-      outPath: `exports/${res.filename}`,
-      log: `离线 WASM 已生成 ${res.filename}（${res.bytes.byteLength} 字节）`,
+      outPath: `exports/${savedName}`,
+      log: `离线 WASM 已生成 ${savedName}（${res.bytes.byteLength} 字节）`,
     };
   }
 

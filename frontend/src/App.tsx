@@ -71,6 +71,7 @@ const StudioInner: React.FC = () => {
   const [touchSelectMode, setTouchSelectMode] = useState<TouchSelectMode>('normal');
   const [keypadCollapsed, setKeypadCollapsed] = useState(false);
   const [engineMode, setEngineMode] = useState<EngineMode>(() => engineController.getMode());
+  const [subscriptionKey, setSubscriptionKey] = useState<string>(() => engineController.getSubscriptionKey());
   const [pendingSyncCount, setPendingSyncCount] = useState(() => engineController.getPendingSyncCount());
   const autoCollapsedRef = useRef(false);
 
@@ -78,6 +79,7 @@ const StudioInner: React.FC = () => {
     void engineController.refreshPendingCount();
     return engineController.onChange(() => {
       setEngineMode(engineController.getMode());
+      setSubscriptionKey(engineController.getSubscriptionKey());
       setPendingSyncCount(engineController.getPendingSyncCount());
     });
   }, []);
@@ -193,6 +195,8 @@ const StudioInner: React.FC = () => {
     return registerOpenWithHandler((name, bytes) => {
       void (async () => {
         try {
+          const ok = await guardUnsavedChanges(`打开外部文件 ${name}`);
+          if (!ok) return;
           const copy = new Uint8Array(bytes.byteLength);
           copy.set(bytes);
           const f = new File([copy], name);
@@ -206,17 +210,22 @@ const StudioInner: React.FC = () => {
         }
       })();
     });
-  }, [booted, flushPendingMeta, loadOpenedResult, refreshFiles, showToast]);
+  }, [booted, flushPendingMeta, guardUnsavedChanges, loadOpenedResult, refreshFiles, showToast]);
 
   useEffect(() => {
     if (!booted) return;
     if (auth?.authEnabled && !auth.authenticated) return;
-    return subscribeEvents({
-      onAi: (ev) => handleAiEvent(ev),
-      onFileChanged: (info) => void applyExternalReload(info.path, info.source),
-      onWorkspaceChanged: (info) => void handleWorkspaceChangedExternal(info?.root ?? ''),
+    let disposed = false;
+    const unsub = subscribeEvents({
+      onAi: (ev) => { if (!disposed) handleAiEvent(ev); },
+      onFileChanged: (info) => { if (!disposed) void applyExternalReload(info.path, info.source); },
+      onWorkspaceChanged: (info) => { if (!disposed) void handleWorkspaceChangedExternal(info?.root ?? ''); },
     });
-  }, [booted, engineMode, auth?.authEnabled, auth?.authenticated, handleAiEvent, applyExternalReload, handleWorkspaceChangedExternal]);
+    return () => {
+      disposed = true;
+      unsub();
+    };
+  }, [booted, subscriptionKey, auth?.authEnabled, auth?.authenticated, handleAiEvent, applyExternalReload, handleWorkspaceChangedExternal]);
 
   // Flush pending sidecar metadata and guard tab close when dirty
   useEffect(() => {
@@ -323,6 +332,8 @@ const StudioInner: React.FC = () => {
           e.target.value = '';
           if (!f) return;
           try {
+            const ok = await guardUnsavedChanges(`导入文件 ${f.name}`);
+            if (!ok) return;
             showToast(`正在导入 ${f.name}…`, 'info');
             await flushPendingMeta();
             const res = await api.importUpload(f);
