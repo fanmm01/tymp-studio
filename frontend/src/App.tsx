@@ -6,8 +6,10 @@ import {
   Ghost,
   Layers,
   Lock,
+  Moon,
   Play,
   Plus,
+  Sun,
   Volume2,
   VolumeX,
   X,
@@ -29,6 +31,7 @@ import { colToMeasureBeat } from './editor/beatNavigation';
 import { selectionStats } from './editor/selectionModel';
 import { useViewportMode } from './hooks/useViewportMode';
 import { keepAwake, registerOpenWithHandler, syncNativeStatusBar } from './platform/mobileBridge';
+import { getPresetMeta, subscribeSystemColorScheme } from './themes/themeCatalog';
 import { useStudioStore } from './store/studioStore';
 
 class ErrorBoundary extends React.Component<
@@ -87,6 +90,12 @@ const StudioInner: React.FC = () => {
   const booted = useStudioStore((s) => s.booted);
   const playing = useStudioStore((s) => s.playing);
   const theme = useStudioStore((s) => s.theme);
+  const themeMode = useStudioStore((s) => s.themeMode);
+  const themePreset = useStudioStore((s) => s.themePreset);
+  const lightThemePreset = useStudioStore((s) => s.lightThemePreset);
+  const darkThemePreset = useStudioStore((s) => s.darkThemePreset);
+  const toggleTheme = useStudioStore((s) => s.toggleTheme);
+  const syncSystemTheme = useStudioStore((s) => s.syncSystemTheme);
   const rightTab = useStudioStore((s) => s.rightTab);
   const bottomTab = useStudioStore((s) => s.bottomTab);
   const toggleLeft = useStudioStore((s) => s.toggleLeft);
@@ -175,10 +184,30 @@ const StudioInner: React.FC = () => {
     });
   }, []);
 
-  // Sync mobile status bar theme color
+  // Live-follow OS/Android system color scheme when themeMode === 'system'
   useEffect(() => {
-    void syncNativeStatusBar(theme);
-  }, [theme]);
+    return subscribeSystemColorScheme((scheme) => {
+      syncSystemTheme(scheme);
+    });
+  }, [syncSystemTheme]);
+
+  // Sync mobile status bar, bottom gesture bar & Android edge-to-edge inset background
+  const isLoginView = Boolean(auth?.authEnabled && !auth.authenticated);
+  useEffect(() => {
+    const activeMeta = getPresetMeta(themePreset);
+    const lightMeta = getPresetMeta(lightThemePreset);
+    const darkMeta = getPresetMeta(darkThemePreset);
+    const bg = isLoginView ? activeMeta.frameColor : activeMeta.panelColor;
+    void syncNativeStatusBar(theme, {
+      backgroundColor: bg,
+      navBackgroundColor: bg,
+      mode: themeMode,
+      lightBg: lightMeta.panelColor,
+      lightNavBg: lightMeta.panelColor,
+      darkBg: darkMeta.panelColor,
+      darkNavBg: darkMeta.panelColor,
+    });
+  }, [theme, themeMode, themePreset, lightThemePreset, darkThemePreset, isLoginView]);
 
   // PWA Service Worker update notification toast
   useEffect(() => {
@@ -439,6 +468,17 @@ const StudioInner: React.FC = () => {
           >
             <Code2 size={12} /> 源码对照
           </button>
+          {isOverlayTier && (
+            <button
+              className="btn btn-sm btn-ghost-border"
+              onClick={afterToolbar(toggleTheme)}
+              title="一键切换日间 / 夜间模式"
+              data-testid="mobile-quick-theme-btn"
+            >
+              {theme === 'dark' ? <Sun size={12} /> : <Moon size={12} />}
+              {theme === 'dark' ? '日间' : '夜间'}
+            </button>
+          )}
         </div>
       </div>
 

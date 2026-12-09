@@ -55,6 +55,18 @@ interface CapWindow extends Window {
         readContentUri: (opts: { uri: string }) => Promise<{ name: string; base64: string; size: number }>;
         saveWithSaf?: (opts: { filename: string; mime: string; base64: string }) => Promise<{ saved: boolean; name?: string }>;
       };
+      TympSystemBars?: {
+        setSystemBars: (opts: {
+          backgroundColor: string;
+          navBackgroundColor?: string;
+          isLight: boolean;
+          mode?: 'dark' | 'light' | 'system';
+          lightBg?: string;
+          lightNavBg?: string;
+          darkBg?: string;
+          darkNavBg?: string;
+        }) => Promise<void>;
+      };
     };
   };
 }
@@ -152,14 +164,56 @@ export async function keepAwake(active: boolean): Promise<void> {
   }
 }
 
-export async function syncNativeStatusBar(theme: 'dark' | 'light'): Promise<void> {
-  const meta = typeof document !== 'undefined' ? document.querySelector('meta[name="theme-color"]') : null;
-  const color = theme === 'dark' ? '#0d0f13' : '#ebe6dc';
-  if (meta) meta.setAttribute('content', color);
-  const sb = getCap()?.Plugins?.StatusBar;
+export interface NativeSystemBarOptions {
+  backgroundColor?: string;
+  navBackgroundColor?: string;
+  mode?: 'dark' | 'light' | 'system';
+  lightBg?: string;
+  lightNavBg?: string;
+  darkBg?: string;
+  darkNavBg?: string;
+}
+
+export async function syncNativeStatusBar(
+  theme: 'dark' | 'light',
+  opts?: NativeSystemBarOptions
+): Promise<void> {
+  const isLight = theme === 'light';
+  const color = opts?.backgroundColor || (isLight ? '#f2eee6' : '#181c24');
+  const navColor = opts?.navBackgroundColor || color;
+
+  if (typeof document !== 'undefined') {
+    const metas = document.querySelectorAll('meta[name="theme-color"]');
+    metas.forEach((m) => m.setAttribute('content', color));
+    const appleMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+    if (appleMeta) {
+      appleMeta.setAttribute('content', isLight ? 'default' : 'black-translucent');
+    }
+  }
+
+  const plugins = getCap()?.Plugins;
+  if (plugins?.TympSystemBars?.setSystemBars) {
+    try {
+      await plugins.TympSystemBars.setSystemBars({
+        backgroundColor: color,
+        navBackgroundColor: navColor,
+        isLight,
+        mode: opts?.mode ?? theme,
+        lightBg: opts?.lightBg ?? '#f2eee6',
+        lightNavBg: opts?.lightNavBg ?? opts?.lightBg ?? '#f2eee6',
+        darkBg: opts?.darkBg ?? '#181c24',
+        darkNavBg: opts?.darkNavBg ?? opts?.darkBg ?? '#181c24',
+      });
+    } catch {
+      // ignore and allow StatusBar fallback below
+    }
+  }
+
+  const sb = plugins?.StatusBar;
   if (!sb) return;
   try {
-    await sb.setStyle({ style: theme === 'dark' ? 'DARK' : 'LIGHT' });
+    // Capacitor StatusBar: 'LIGHT' = dark text/icons for light background; 'DARK' = light text/icons for dark background
+    await sb.setStyle({ style: isLight ? 'LIGHT' : 'DARK' });
     await sb.setBackgroundColor?.({ color });
   } catch {
     // ignore

@@ -29,6 +29,20 @@ import {
   type Transaction,
 } from '../editor/documentModel';
 import { audioEngine } from '../audio/AudioEngine';
+import {
+  applyThemeToDocument,
+  getPresetMeta,
+  getSystemColorScheme,
+  isLightPreset,
+  loadThemeSettings,
+  resolveActiveTheme,
+  saveThemeSettings,
+  type DarkThemePreset,
+  type LightThemePreset,
+  type ResolvedTheme,
+  type ThemeMode,
+  type ThemePresetId,
+} from '../themes/themeCatalog';
 
 export interface ChatMessage {
   id: string;
@@ -57,7 +71,8 @@ export type ModalKind =
   | 'palette'
   | 'keymap'
   | 'elevate'
-  | 'server-pair';
+  | 'server-pair'
+  | 'theme';
 
 export interface UnsavedPromptState {
   actionLabel: string;
@@ -115,7 +130,11 @@ interface StudioState {
   showRawSplit: boolean;
   typingAudition: boolean;
   colWidth: number;
-  theme: 'dark' | 'light';
+  theme: ResolvedTheme;
+  themeMode: ThemeMode;
+  themePreset: ThemePresetId;
+  lightThemePreset: LightThemePreset;
+  darkThemePreset: DarkThemePreset;
   clipboardBundle: VoiceClipboardBundle | null;
 
   // Layout
@@ -202,6 +221,9 @@ interface StudioState {
   toggleTypingAudition: () => void;
   setColWidth: (w: number) => void;
   toggleTheme: () => void;
+  setThemeMode: (mode: ThemeMode) => void;
+  setThemePreset: (preset: ThemePresetId) => void;
+  syncSystemTheme: (systemScheme: ResolvedTheme) => void;
   setClipboardBundle: (b: VoiceClipboardBundle | null) => void;
   updateLyricDrafts: (drafts: SparseLyricDraft[]) => void;
   updateMixerChannel: (voiceIdx: number, patch: Partial<MixerChannel>) => void;
@@ -349,10 +371,9 @@ function loadSavedAiModel(): string {
   }
 }
 
-const savedTheme = (typeof localStorage !== 'undefined' && localStorage.getItem('tymp-theme')) === 'light' ? 'light' : 'dark';
-if (typeof document !== 'undefined') {
-  document.documentElement.setAttribute('data-theme', savedTheme);
-}
+const initialThemeSettings = loadThemeSettings();
+const initialResolvedTheme = resolveActiveTheme(initialThemeSettings, getSystemColorScheme());
+applyThemeToDocument(initialResolvedTheme.resolved, initialResolvedTheme.presetId);
 
 export const useStudioStore = create<StudioState>((set, get) => {
   const persistMetaDebounced = (path: string, meta: ProjectMeta) => {
@@ -485,7 +506,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
     showRawSplit: false,
     typingAudition: true,
     colWidth: 18,
-    theme: savedTheme,
+    theme: initialResolvedTheme.resolved,
+    themeMode: initialThemeSettings.mode,
+    themePreset: initialResolvedTheme.presetId,
+    lightThemePreset: initialThemeSettings.lightPreset,
+    darkThemePreset: initialThemeSettings.darkPreset,
     clipboardBundle: null,
 
     leftTab: 'files',
@@ -1113,10 +1138,61 @@ export const useStudioStore = create<StudioState>((set, get) => {
     toggleTypingAudition: () => set((s) => ({ typingAudition: !s.typingAudition })),
     setColWidth: (w) => set({ colWidth: Math.max(12, Math.min(34, w)) }),
     toggleTheme: () => {
-      const next = get().theme === 'dark' ? 'light' : 'dark';
-      document.documentElement.setAttribute('data-theme', next);
-      try { localStorage.setItem('tymp-theme', next); } catch { /* ignore */ }
-      set({ theme: next });
+      const st = get();
+      const nextMode: ResolvedTheme = st.theme === 'dark' ? 'light' : 'dark';
+      const nextSettings = {
+        mode: nextMode,
+        lightPreset: st.lightThemePreset,
+        darkPreset: st.darkThemePreset,
+      };
+      const { resolved, presetId, preset } = resolveActiveTheme(nextSettings);
+      applyThemeToDocument(resolved, presetId);
+      saveThemeSettings(nextSettings, resolved);
+      set({ theme: resolved, themeMode: nextMode, themePreset: presetId });
+      get().showToast(`已切换至${resolved === 'light' ? '日间' : '夜间'}模式 · ${preset.name}`, 'info');
+    },
+    setThemeMode: (mode) => {
+      const st = get();
+      const nextSettings = {
+        mode,
+        lightPreset: st.lightThemePreset,
+        darkPreset: st.darkThemePreset,
+      };
+      const { resolved, presetId } = resolveActiveTheme(nextSettings, getSystemColorScheme());
+      applyThemeToDocument(resolved, presetId);
+      saveThemeSettings(nextSettings, resolved);
+      set({ theme: resolved, themeMode: mode, themePreset: presetId });
+    },
+    setThemePreset: (presetId) => {
+      const st = get();
+      const meta = getPresetMeta(presetId);
+      const lightPreset: LightThemePreset = isLightPreset(meta.id) ? meta.id : st.lightThemePreset;
+      const darkPreset: DarkThemePreset = !isLightPreset(meta.id) ? meta.id : st.darkThemePreset;
+      // Preserve 'system' auto-follow when user customizes the preset matching the current resolved brightness.
+      const nextMode: ThemeMode = st.themeMode === 'system' && meta.kind === st.theme ? 'system' : meta.kind;
+      const nextSettings = { mode: nextMode, lightPreset, darkPreset };
+      applyThemeToDocument(meta.kind, meta.id);
+      saveThemeSettings(nextSettings, meta.kind);
+      set({
+        theme: meta.kind,
+        themeMode: nextMode,
+        themePreset: meta.id,
+        lightThemePreset: lightPreset,
+        darkThemePreset: darkPreset,
+      });
+    },
+    syncSystemTheme: (systemScheme) => {
+      const st = get();
+      if (st.themeMode !== 'system') return;
+      const nextSettings = {
+        mode: 'system' as const,
+        lightPreset: st.lightThemePreset,
+        darkPreset: st.darkThemePreset,
+      };
+      const { resolved, presetId } = resolveActiveTheme(nextSettings, systemScheme);
+      applyThemeToDocument(resolved, presetId);
+      saveThemeSettings(nextSettings, resolved);
+      set({ theme: resolved, themePreset: presetId });
     },
     setClipboardBundle: (clipboardBundle) => set({ clipboardBundle }),
 

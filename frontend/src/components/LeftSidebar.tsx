@@ -6,9 +6,12 @@ import {
   Hash,
   History,
   Layers,
+  Moon,
   Music2,
+  Palette,
   Plus,
   RefreshCw,
+  Sun,
   Trash2,
   Upload,
   Volume2,
@@ -18,6 +21,7 @@ import type { SnapshotInfo } from '../api/types';
 import { audioEngine } from '../audio/AudioEngine';
 import { detectHeadWidth, splitDocLines } from '../editor/documentModel';
 import { diatonicChordsForKey } from '../intellisense/providers';
+import { getPresetMeta, themeModeLabel } from '../themes/themeCatalog';
 import { useStudioStore } from '../store/studioStore';
 import { FretboardSvg } from './AutocompletePopup';
 
@@ -69,6 +73,10 @@ export const LeftSidebar: React.FC<{ onPickImport: () => void }> = ({ onPickImpo
   const expandGroup = useStudioStore((s) => s.expandGroup);
   const requestGridFocus = useStudioStore((s) => s.requestGridFocus);
   const setModal = useStudioStore((s) => s.setModal);
+  const theme = useStudioStore((s) => s.theme);
+  const themeMode = useStudioStore((s) => s.themeMode);
+  const themePreset = useStudioStore((s) => s.themePreset);
+  const toggleTheme = useStudioStore((s) => s.toggleTheme);
   const commitTransaction = useStudioStore((s) => s.commitTransaction);
   const showToast = useStudioStore((s) => s.showToast);
 
@@ -354,6 +362,30 @@ export const LeftSidebar: React.FC<{ onPickImport: () => void }> = ({ onPickImpo
             </div>
           </div>
         )}
+      </div>
+      <div className="sidebar-theme-footer">
+        <button
+          type="button"
+          className="btn btn-sm"
+          style={{ flex: 1, justifyContent: 'flex-start', gap: 6, minHeight: 32, padding: '0 8px' }}
+          onClick={() => setModal('theme')}
+          title="打开主题与日间模式设置"
+        >
+          <Palette size={13} color="var(--accent)" />
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 11.5 }}>
+            {themeModeLabel(themeMode)} · {getPresetMeta(themePreset).name}
+          </span>
+        </button>
+        <button
+          type="button"
+          className="btn btn-icon btn-sm btn-ghost-border"
+          style={{ minWidth: 32, minHeight: 32 }}
+          onClick={toggleTheme}
+          title={theme === 'dark' ? '切至日间模式' : '切至夜间模式'}
+          aria-label={theme === 'dark' ? '切至日间模式' : '切至夜间模式'}
+        >
+          {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
+        </button>
       </div>
     </aside>
   );

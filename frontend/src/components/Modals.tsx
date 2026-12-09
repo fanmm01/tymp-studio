@@ -5,15 +5,19 @@ import {
   Download,
   Lock,
   Mic2,
+  Moon,
+  Palette,
   RefreshCw,
   Search,
   ShieldAlert,
+  Sun,
   X,
 } from 'lucide-react';
 import { api, engineController, type ApiError } from '../api/client';
 import { loadRememberedAccount, saveRememberedAccount } from '../api/serverProfiles';
 import type { Sv2Instance, Sv2PushPlan } from '../api/types';
 import { ServerPairModal } from './ServerPairModal';
+import { ThemeModal } from './ThemeSwitcher';
 import { useStudioStore } from '../store/studioStore';
 
 const VALID_BEAT_TYPES = new Set([1, 2, 4, 8, 16, 32]);
@@ -58,11 +62,14 @@ export const LoginScreen: React.FC = () => {
   const boot = useStudioStore((s) => s.boot);
   const auth = useStudioStore((s) => s.auth);
   const showToast = useStudioStore((s) => s.showToast);
+  const theme = useStudioStore((s) => s.theme);
+  const toggleTheme = useStudioStore((s) => s.toggleTheme);
   const accountsEnabled = auth?.accountsEnabled !== false;
   const allowRegister = auth?.allowRegister !== false && accountsEnabled;
 
   const initialRemember = useMemo(() => loadRememberedAccount(), []);
   const [tab, setTab] = useState<'login' | 'register' | 'secret'>(accountsEnabled ? 'login' : 'secret');
+  const [showThemePicker, setShowThemePicker] = useState(false);
   const [username, setUsername] = useState(initialRemember.username);
   const [rememberMe, setRememberMe] = useState(initialRemember.remember);
   const [password, setPassword] = useState('');
@@ -159,7 +166,30 @@ export const LoginScreen: React.FC = () => {
   });
 
   return (
-    <div style={{ width: '100%', height: '100%', display: 'grid', placeItems: 'center', background: 'var(--bg-frame)', padding: 14, overflowY: 'auto' }}>
+    <div style={{ width: '100%', height: '100%', display: 'grid', placeItems: 'center', background: 'var(--bg-frame)', padding: 14, overflowY: 'auto', position: 'relative' }}>
+      <div className="login-theme-bar">
+        <button
+          type="button"
+          className="btn btn-ghost-border"
+          style={{ minHeight: 36, padding: '0 10px', borderRadius: 999, fontSize: 12 }}
+          onClick={toggleTheme}
+          data-testid="login-theme-toggle"
+        >
+          {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
+          {theme === 'dark' ? '日间模式' : '夜间模式'}
+        </button>
+        <button
+          type="button"
+          className="btn btn-icon btn-ghost-border"
+          style={{ minWidth: 36, minHeight: 36, borderRadius: 999 }}
+          onClick={() => setShowThemePicker(true)}
+          aria-label="选择主题配色"
+          title="选择主题配色与跟随系统"
+        >
+          <Palette size={14} />
+        </button>
+      </div>
+      {showThemePicker && <ThemeModal onClose={() => setShowThemePicker(false)} />}
       <form
         onSubmit={submit}
         className="modal-card"
@@ -1332,7 +1362,9 @@ const CommandPalette: React.FC<{ onClose: () => void }> = ({ onClose }) => {
       { label: '打开混音台 Mixer', kbd: '', run: () => st.setBottomTab('mixer') },
       { label: '打开简谱矢量预览', kbd: '', run: () => st.setBottomTab('jianpu') },
       { label: '打开诊断面板 Problems', kbd: '', run: () => st.setBottomTab('problems') },
-      { label: '切换 Dark Studio / Light Engraving 主题', kbd: '', run: () => st.toggleTheme() },
+      { label: '切换日间 / 夜间模式', kbd: '', run: () => st.toggleTheme() },
+      { label: '外观主题：选择配色与日间模式（6 套主题）', kbd: '', run: () => st.setModal('theme') },
+      { label: '外观主题：跟随系统深浅色', kbd: '', run: () => st.setThemeMode('system') },
       { label: '快捷键指南', kbd: '?', run: () => st.setModal('keymap') },
     ],
     [st]
@@ -1556,6 +1588,7 @@ export const StudioModals: React.FC = () => {
       {modal === 'palette' && <CommandPalette onClose={close} />}
       {modal === 'keymap' && <KeymapHelpModal onClose={close} />}
       {modal === 'server-pair' && <ServerPairModal onClose={close} />}
+      {modal === 'theme' && <ThemeModal onClose={close} />}
       {unsavedPrompt && <UnsavedGuardModal />}
       {saveConflict && <SaveConflictModal />}
     </>

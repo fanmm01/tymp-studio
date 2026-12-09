@@ -231,6 +231,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
   const typingAudition = useStudioStore((s) => s.typingAudition);
   const colWidth = useStudioStore((s) => s.colWidth);
   const theme = useStudioStore((s) => s.theme);
+  const themePreset = useStudioStore((s) => s.themePreset);
   const playing = useStudioStore((s) => s.playing);
   const playCol = useStudioStore((s) => s.playCol);
   const loopEnabled = useStudioStore((s) => s.loopEnabled);
@@ -820,6 +821,9 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     const accent = cs.getPropertyValue('--accent').trim() || '#6366f1';
     const modeAux = cs.getPropertyValue('--mode-aux').trim() || '#f59e0b';
     const playheadCol = cs.getPropertyValue('--playhead').trim() || '#2dd4bf';
+    const infoCol = cs.getPropertyValue('--info').trim() || '#38bdf8';
+    const infoSoft = cs.getPropertyValue('--info-soft').trim() || 'rgba(56,189,248,0.16)';
+    const infoBorder = cs.getPropertyValue('--info-border').trim() || 'rgba(56,189,248,0.45)';
     const success = cs.getPropertyValue('--success').trim() || '#10b981';
     const danger = cs.getPropertyValue('--danger').trim() || '#f43f5e';
     const fontMono = '"JetBrains Mono","Cascadia Mono","Consolas","Noto Sans SC",monospace';
@@ -984,13 +988,13 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           for (let c = visStartCol; c < Math.min(raw.length, visEndCol); c++) {
             const ch = raw[c];
             if (ch === ' ') continue;
-            ctx.fillStyle = '#38bdf8';
+            ctx.fillStyle = infoCol;
             ctx.fillText(ch, GUTTER_W + c * colWidth - scrollX + 3, sy + s.h * 0.5);
           }
           const cx = GUTTER_W + caret.col * colWidth - scrollX;
-          ctx.fillStyle = 'rgba(56,189,248,0.2)';
+          ctx.fillStyle = infoSoft;
           ctx.fillRect(cx, sy + 1, colWidth, s.h - 2);
-          ctx.fillStyle = '#38bdf8';
+          ctx.fillStyle = infoCol;
           ctx.fillRect(cx, sy + 1, 2, s.h - 2);
         } else {
           ctx.font = `600 11.5px ${fontMono}`;
@@ -1002,9 +1006,9 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
             const label = ch.raw || ch.root;
             const pw = Math.max(24, ctx.measureText(label).width + 12);
             drawRoundedRect(ctx, px + 1, sy + 3, pw, s.h - 6, 5);
-            ctx.fillStyle = ch.isNone ? 'rgba(148,163,184,0.14)' : 'rgba(56,189,248,0.16)';
+            ctx.fillStyle = ch.isNone ? 'rgba(148,163,184,0.14)' : infoSoft;
             ctx.fill();
-            ctx.strokeStyle = ch.isNone ? borderStr : 'rgba(56,189,248,0.45)';
+            ctx.strokeStyle = ch.isNone ? borderStr : infoBorder;
             ctx.lineWidth = 1;
             ctx.stroke();
             ctx.fillStyle = ch.isNone ? txtMut : txtPri;
@@ -1375,7 +1379,13 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           ctx.globalAlpha = 1;
           ctx.strokeStyle =
             diffRing ||
-            (isInlineLyricActive ? playheadCol : isSelected ? '#ffffff' : editMode === 'aux-ins' ? '#fff' : txtPri);
+            (isInlineLyricActive
+              ? playheadCol
+              : isSelected
+                ? (theme === 'dark' ? '#ffffff' : '#0f172a')
+                : editMode === 'aux-ins'
+                  ? (theme === 'dark' ? '#ffffff' : modeAux)
+                  : txtPri);
           ctx.lineWidth = isInlineLyricActive ? 2.2 : isAtCaret ? 2 : 1.5;
           drawRoundedRect(ctx, nx + 0.5, ny - pillH * 0.5 - 0.5, nw + 1, pillH + 1, 5);
           ctx.stroke();
@@ -1572,7 +1582,9 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
             const lx = GUTTER_W + n.col * colWidth - scrollX + colWidth * 0.5;
             const tw = Math.max(15, ctx.measureText(txt || ' ').width + 6);
             drawRoundedRect(ctx, lx - tw * 0.5, tagY - 7.5, tw, 15, 3.5);
-            ctx.fillStyle = isAct ? 'rgba(45, 212, 191, 0.28)' : 'rgba(15, 23, 42, 0.62)';
+            ctx.fillStyle = isAct
+              ? (theme === 'dark' ? 'rgba(45, 212, 191, 0.28)' : 'rgba(13, 148, 136, 0.16)')
+              : (theme === 'dark' ? 'rgba(15, 23, 42, 0.68)' : 'rgba(255, 255, 255, 0.92)');
             ctx.fill();
             if (isAct) {
               ctx.strokeStyle = playheadCol;
@@ -1587,8 +1599,12 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
                 ctx.stroke();
                 ctx.setLineDash([]);
               }
+            } else if (theme === 'light') {
+              ctx.strokeStyle = borderStr;
+              ctx.lineWidth = 0.8;
+              ctx.stroke();
             }
-            ctx.fillStyle = isAct ? playheadCol : '#f8fafc';
+            ctx.fillStyle = isAct ? playheadCol : (theme === 'dark' ? '#f8fafc' : txtPri);
             ctx.fillText(txt, lx, tagY + 0.5);
           }
           ctx.restore();
@@ -1771,7 +1787,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
       if (s.kind === 'chord') {
         ctx.fillStyle = cChordBg;
         ctx.fillRect(0, sy, GUTTER_W, s.h);
-        ctx.fillStyle = '#38bdf8';
+        ctx.fillStyle = infoCol;
         ctx.font = `600 10.5px ${fontUi}`;
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
@@ -1868,7 +1884,9 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         const blacks = new Set([1, 3, 6, 8, 10]);
         for (let m = maxM; m >= minM; m--) {
           const by = pTop + (maxM - m) * CHROM_STEP_H;
-          ctx.fillStyle = blacks.has(m % 12) ? '#202634' : '#cbd5e1';
+          ctx.fillStyle = blacks.has(m % 12)
+            ? (theme === 'dark' ? '#202634' : '#334155')
+            : (theme === 'dark' ? '#cbd5e1' : '#f1f5f9');
           ctx.fillRect(GUTTER_W - (blacks.has(m % 12) ? 11 : 16), by, blacks.has(m % 12) ? 11 : 16, CHROM_STEP_H - 0.5);
           if (m % 12 === 0) {
             ctx.fillStyle = m === 60 ? accent : txtMut;
@@ -1951,7 +1969,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     );
   }, [
     ast, docLines, layout, size, scrollX, scrollY, colWidth, caret, selections, editMode,
-    pitchMode, auxMode, showGhostNotes, theme, playCol, loopEnabled, loopRange,
+    pitchMode, auxMode, showGhostNotes, theme, themePreset, playCol, loopEnabled, loopRange,
     hoverInfo, lyricDrafts, diffPair, animTick, gridFocused, inlineLyric, GUTTER_W,
   ]);
 
@@ -3788,7 +3806,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           right: 10,
           bottom: 0,
           height: 9,
-          background: 'rgba(0,0,0,0.14)',
+          background: 'var(--scrub-track)',
         }}
         onMouseDown={(e) => {
           e.stopPropagation();
@@ -3805,7 +3823,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
             height: 5,
             top: 2,
             borderRadius: 4,
-            background: 'rgba(148,163,184,0.42)',
+            background: 'var(--scrub-thumb)',
           }}
         />
       </div>
@@ -3819,7 +3837,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
             right: 0,
             bottom: 9,
             width: 9,
-            background: 'rgba(0,0,0,0.14)',
+            background: 'var(--scrub-track)',
           }}
           onMouseDown={(e) => {
             e.stopPropagation();
@@ -3836,7 +3854,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
               width: 5,
               left: 2,
               borderRadius: 4,
-              background: 'rgba(148,163,184,0.42)',
+              background: 'var(--scrub-thumb)',
             }}
           />
         </div>

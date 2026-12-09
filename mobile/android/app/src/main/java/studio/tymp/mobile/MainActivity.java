@@ -1,9 +1,11 @@
 package studio.tymp.mobile;
 
-import android.graphics.Color;
+import android.content.res.Configuration;
 import android.os.Bundle;
 import android.view.View;
 import android.webkit.WebSettings;
+import android.webkit.WebView;
+import androidx.annotation.NonNull;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
@@ -14,14 +16,17 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(TympFileBridgePlugin.class);
         registerPlugin(TympSecureStoragePlugin.class);
+        registerPlugin(TympSystemBarsPlugin.class);
         super.onCreate(savedInstanceState);
 
         // Android 15/16 (targetSdk 35/36) enforces edge-to-edge by default; apply system bar,
         // display cutout, and IME insets to the root container so TopBar & StatusBar never collide
-        // with the status clock or bottom gesture pill.
+        // with the status clock or bottom gesture pill. Colors & light/dark icon polarity are
+        // loaded from SharedPreferences so Day / Night / System theme takes effect on frame 0.
         View root = findViewById(android.R.id.content);
+        WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+        TympSystemBarsPlugin.applySavedOrDefault(this, webView, root, null);
         if (root != null) {
-            root.setBackgroundColor(Color.parseColor("#0d0f13"));
             ViewCompat.setOnApplyWindowInsetsListener(root, (v, windowInsets) -> {
                 Insets bars = windowInsets.getInsets(
                     WindowInsetsCompat.Type.systemBars()
@@ -39,8 +44,16 @@ public class MainActivity extends BridgeActivity {
         // whitelisted in res/xml/network_security_config.xml (localhost, 127.0.0.1, 10.0.2.2, and the
         // default headless server 154.8.155.71). All other public hosts remain blocked from cleartext
         // HTTP by Android's <base-config cleartextTrafficPermitted="false">.
-        if (getBridge() != null && getBridge().getWebView() != null) {
-            getBridge().getWebView().getSettings().setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        if (webView != null) {
+            webView.getSettings().setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         }
+    }
+
+    @Override
+    public void onConfigurationChanged(@NonNull Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        View root = findViewById(android.R.id.content);
+        WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+        TympSystemBarsPlugin.applySavedOrDefault(this, webView, root, newConfig);
     }
 }

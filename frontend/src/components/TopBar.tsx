@@ -12,6 +12,7 @@ import {
   Mic2,
   Moon,
   MoreHorizontal,
+  Palette,
   PanelLeft,
   Pause,
   Play,
@@ -35,7 +36,9 @@ import { audioEngine, isCellularConnection } from '../audio/AudioEngine';
 import { colToMeasureBeat } from '../editor/beatNavigation';
 import { useViewportMode } from '../hooks/useViewportMode';
 import { lockLandscape } from '../platform/mobileBridge';
+import { getPresetMeta } from '../themes/themeCatalog';
 import { useStudioStore } from '../store/studioStore';
+import { ThemeSwitcherPanel } from './ThemeSwitcher';
 
 function formatSec(sec: number): string {
   const s = Math.max(0, sec);
@@ -75,6 +78,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   const loopEnabled = useStudioStore((s) => s.loopEnabled);
   const metronome = useStudioStore((s) => s.metronome);
   const theme = useStudioStore((s) => s.theme);
+  const themePreset = useStudioStore((s) => s.themePreset);
   const rightTab = useStudioStore((s) => s.rightTab);
   const bottomTab = useStudioStore((s) => s.bottomTab);
 
@@ -295,10 +299,11 @@ export const TopBar: React.FC<TopBarProps> = ({
                 </button>
                 <button
                   className="mobile-menu-tile"
-                  onClick={() => { setOverflowOpen(false); toggleTheme(); }}
+                  onClick={() => { setOverflowOpen(false); setModal('theme'); }}
+                  data-testid="mobile-theme-modal-tile"
                 >
-                  {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
-                  {theme === 'dark' ? '浅色主题' : '暗色主题'}
+                  <Palette size={18} />
+                  {getPresetMeta(themePreset).name}
                 </button>
                 <button
                   className="mobile-menu-tile"
@@ -312,6 +317,10 @@ export const TopBar: React.FC<TopBarProps> = ({
                 >
                   <HelpCircle size={18} /> 快捷键
                 </button>
+              </div>
+
+              <div style={{ padding: '0 4px 8px' }}>
+                <ThemeSwitcherPanel compact />
               </div>
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '6px 4px', borderTop: '1px solid var(--border-subtle)', flexWrap: 'wrap' }}>
@@ -535,8 +544,19 @@ export const TopBar: React.FC<TopBarProps> = ({
         <button className="btn btn-icon" onClick={() => setModal('palette')} title="命令面板 (Ctrl+K)">
           <Command size={14} />
         </button>
-        <button className="btn btn-icon" onClick={toggleTheme} title="切换 Dark Studio / Light Engraving 主题">
+        <button
+          className="btn btn-icon"
+          onClick={toggleTheme}
+          title={theme === 'dark' ? '一键切至日间模式' : '一键切至夜间模式'}
+        >
           {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
+        </button>
+        <button
+          className="btn btn-icon"
+          onClick={() => setModal('theme')}
+          title={`外观主题（当前：${getPresetMeta(themePreset).name}）`}
+        >
+          <Palette size={14} />
         </button>
         <button className="btn btn-icon" onClick={() => setModal('keymap')} title="快捷键指南">
           <HelpCircle size={14} />
