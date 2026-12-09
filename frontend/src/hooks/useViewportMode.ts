@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 
 export type LayoutTier = 'phone' | 'tablet' | 'desktop';
+export type TopBarTier = 'phone' | 'narrow' | 'tight' | 'compact' | 'full';
 export type OrientationMode = 'portrait' | 'landscape';
 
 export interface ViewportMode {
@@ -29,6 +30,34 @@ export function gutterWidthForTier(tier: LayoutTier): number {
   if (tier === 'phone') return 84;
   if (tier === 'tablet') return 118;
   return 154;
+}
+
+export function computeTopBarTier(width: number): TopBarTier {
+  if (width < 768) return 'phone';
+  if (width <= 960) return 'narrow';
+  if (width <= 1240) return 'tight';
+  if (width <= 1400) return 'compact';
+  return 'full';
+}
+
+export function shouldUseTouchUi(
+  layoutTier: LayoutTier,
+  isCoarsePointer: boolean,
+  isDesktopApp: boolean,
+): boolean {
+  if (isCoarsePointer) return true;
+  return layoutTier === 'phone' && !isDesktopApp;
+}
+
+export function shouldShowVirtualKeypad(
+  layoutTier: LayoutTier,
+  isCoarsePointer: boolean,
+  isDesktopApp: boolean,
+  keyboardInset: number,
+  showRawSplit: boolean,
+): boolean {
+  if (keyboardInset > 0 || showRawSplit) return false;
+  return shouldUseTouchUi(layoutTier, isCoarsePointer, isDesktopApp);
 }
 
 export function computeKeyboardInset(layoutHeight: number, visualHeight: number, visualOffsetTop = 0): number {

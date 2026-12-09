@@ -12,14 +12,17 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 	"tymp-studio/internal/app"
 	"tymp-studio/internal/converter"
+	"tymp-studio/internal/desktopwin"
 	"tymp-studio/internal/server"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
+	winoptions "github.com/wailsapp/wails/v2/pkg/options/windows"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
@@ -29,12 +32,15 @@ type DesktopConfig struct {
 }
 
 type DesktopApp struct {
-	ctx   context.Context
-	svc   *app.Service
-	unsub func()
-	ln    net.Listener
-	srv   *http.Server
-	token string
+	ctx       context.Context
+	svc       *app.Service
+	unsub     func()
+	ln        net.Listener
+	srv       *http.Server
+	token     string
+	statePath string
+	winMu     sync.Mutex
+	winState  desktopwin.WindowState
 }
 
 func (d *DesktopApp) startup(ctx context.Context) {
@@ -42,6 +48,67 @@ func (d *DesktopApp) startup(ctx context.Context) {
 	d.unsub = d.svc.Subscribe(func(ev app.Event) {
 		runtime.EventsEmit(ctx, "tymp:"+ev.Topic, ev.Data)
 	})
+	d.ensureFitsCurrentScreen(ctx)
+}
+
+// ensureFitsCurrentScreen guards multi-monitor setups where Windows places the window
+// on a secondary display smaller than the primary monitor queried before wails.Run.
+func (d *DesktopApp) ensureFitsCurrentScreen(ctx context.Context) {
+	if runtime.WindowIsMaximised(ctx) || runtime.WindowIsFullscreen(ctx) {
+		return
+	}
+	screens, err := runtime.ScreenGetAll(ctx)
+	if err != nil || len(screens) == 0 {
+		return
+	}
+	var cur *runtime.Screen
+	for i := range screens {
+		if screens[i].IsCurrent {
+			cur = &screens[i]
+			break
+		}
+	}
+	if cur == nil || cur.Size.Width <= 0 || cur.Size.Height <= 0 {
+		return
+	}
+	safeW := cur.Size.Width
+	safeH := cur.Size.Height - 48
+	if safeH < 200 {
+		safeH = cur.Size.Height
+	}
+	curW, curH := runtime.WindowGetSize(ctx)
+	if curW <= safeW && curH <= safeH {
+		return
+	}
+	adj := desktopwin.FitBoundsToWorkArea(
+		desktopwin.WorkArea{Width: safeW, Height: safeH},
+		&desktopwin.WindowState{Width: curW, Height: curH},
+	)
+	runtime.WindowSetMinSize(ctx, adj.MinWidth, adj.MinHeight)
+	runtime.WindowSetSize(ctx, adj.Width, adj.Height)
+	runtime.WindowCenter(ctx)
+	d.winMu.Lock()
+	d.winState.Width = adj.Width
+	d.winState.Height = adj.Height
+	d.winMu.Unlock()
+}
+
+func (d *DesktopApp) beforeClose(ctx context.Context) bool {
+	isMin := runtime.WindowIsMinimised(ctx)
+	isFull := runtime.WindowIsFullscreen(ctx)
+	isMax := runtime.WindowIsMaximised(ctx)
+	isNorm := runtime.WindowIsNormal(ctx)
+	curW, curH := 0, 0
+	if isNorm && !isMin && !isMax && !isFull {
+		curW, curH = runtime.WindowGetSize(ctx)
+	}
+	d.winMu.Lock()
+	next := desktopwin.NextStateOnClose(d.winState, isNorm, isMax, isMin, isFull, curW, curH)
+	d.winState = next
+	path := d.statePath
+	d.winMu.Unlock()
+	_ = desktopwin.SaveWindowState(path, next)
+	return false
 }
 
 func (d *DesktopApp) shutdown(_ context.Context) {
@@ -184,21 +251,47 @@ func main() {
 	localSrv := &http.Server{Handler: hs.Handler(), ReadHeaderTimeout: 15 * time.Second}
 	go func() { _ = localSrv.Serve(ln) }()
 
-	dapp := &DesktopApp{svc: svc, ln: ln, srv: localSrv, token: desktopTok}
+	statePath := desktopwin.DefaultStatePath()
+	savedWin := desktopwin.LoadWindowState(statePath)
+	workArea, _ := desktopwin.PrimaryWorkArea()
+	bounds := desktopwin.FitBoundsToWorkArea(workArea, savedWin)
+	startState := options.Normal
+	if bounds.Maximized {
+		startState = options.Maximised
+	}
+
+	dapp := &DesktopApp{
+		svc:       svc,
+		ln:        ln,
+		srv:       localSrv,
+		token:     desktopTok,
+		statePath: statePath,
+		winState: desktopwin.WindowState{
+			Width:     bounds.Width,
+			Height:    bounds.Height,
+			Maximized: bounds.Maximized,
+		},
+	}
 	err = wails.Run(&options.App{
 		Title:            "Tymp Studio — .tymp 现代化记谱工作站",
-		Width:            1440,
-		Height:           900,
-		MinWidth:         1120,
-		MinHeight:        680,
+		Width:            bounds.Width,
+		Height:           bounds.Height,
+		MinWidth:         bounds.MinWidth,
+		MinHeight:        bounds.MinHeight,
+		WindowStartState: startState,
 		BackgroundColour: &options.RGBA{R: 15, G: 17, B: 21, A: 255},
 		AssetServer: &assetserver.Options{
 			Assets:  frontendFS(),
 			Handler: hs.Handler(),
 		},
-		OnStartup:  dapp.startup,
-		OnShutdown: dapp.shutdown,
-		Bind:       []any{dapp},
+		Windows: &winoptions.Options{
+			Theme:                winoptions.SystemDefault,
+			IsZoomControlEnabled: true,
+		},
+		OnStartup:     dapp.startup,
+		OnBeforeClose: dapp.beforeClose,
+		OnShutdown:    dapp.shutdown,
+		Bind:          []any{dapp},
 	})
 	if err != nil {
 		log.Fatal(err)

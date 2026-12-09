@@ -299,7 +299,7 @@ export const DesktopCloudSyncModal: React.FC<{ onClose: () => void }> = ({ onClo
     <div className="modal-backdrop" onMouseDown={onClose}>
       <div
         className="modal-card"
-        style={{ width: 'min(640px, 95vw)', maxHeight: '88vh', display: 'flex', flexDirection: 'column' }}
+        style={{ width: 'min(640px, 95vw)', display: 'flex', flexDirection: 'column' }}
         onMouseDown={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
@@ -324,7 +324,7 @@ export const DesktopCloudSyncModal: React.FC<{ onClose: () => void }> = ({ onClo
 
           {/* Local Workspace Binding */}
           {status?.localWorkspace && (
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '7px 10px', borderRadius: 7, background: 'var(--bg-input)', fontSize: 11.5 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, padding: '7px 10px', borderRadius: 7, background: 'var(--bg-input)', fontSize: 11.5 }}>
               <div style={{ minWidth: 0 }}>
                 <span style={{ color: 'var(--text-muted)' }}>当前本地工作区：</span>
                 <code style={{ fontFamily: 'var(--font-mono)', wordBreak: 'break-all' }}>{status.localWorkspace}</code>

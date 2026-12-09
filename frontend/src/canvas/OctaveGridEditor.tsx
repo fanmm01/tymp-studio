@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { isWailsDesktop } from '../api/client';
 import type { AstNote, AstResponse, AstVoice, SparseLyricDraft } from '../api/types';
 import { audioEngine } from '../audio/AudioEngine';
 import { AutocompletePopup } from '../components/AutocompletePopup';
@@ -57,7 +58,7 @@ import {
   type SelectionRange,
 } from '../editor/selectionModel';
 import { getCompletions, type CompletionItem } from '../intellisense/providers';
-import { getVisualViewportBounds, useViewportMode } from '../hooks/useViewportMode';
+import { getVisualViewportBounds, shouldUseTouchUi, useViewportMode } from '../hooks/useViewportMode';
 import { hapticTap } from '../platform/mobileBridge';
 import { useStudioStore } from '../store/studioStore';
 import { registerGridActionHandler, type GridAction } from './gridActionBus';
@@ -211,7 +212,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
   const viewport = useViewportMode();
   const GUTTER_W = viewport.gutterWidth;
   const isPhone = viewport.layoutTier === 'phone';
-  const isTouchUi = viewport.isCoarsePointer || isPhone;
+  const isTouchUi = shouldUseTouchUi(viewport.layoutTier, viewport.isCoarsePointer, isWailsDesktop());
   const setColWidth = useStudioStore((s) => s.setColWidth);
   const updateMixerChannel = useStudioStore((s) => s.updateMixerChannel);
   const filePath = useStudioStore((s) => s.filePath);
@@ -4166,7 +4167,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
             className="floating-pop"
             style={{
               left: 8,
-              top: Math.max(56, Math.min(window.innerHeight - 130, gutterPop.y - 20)),
+              top: Math.max(8, Math.min(window.innerHeight - 130, gutterPop.y - 20)),
               padding: '10px 12px',
               minWidth: 210,
               maxWidth: 'calc(100vw - 16px)',
@@ -4251,10 +4252,10 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         </div>
       )}
 
-      {/* Right-click / Long-Press Context Menu (Bottom Sheet on Phone!) w/ AI Quick Arranging */}
+      {/* Right-click / Long-Press Context Menu (Bottom Sheet on Touch/Phone!) w/ AI Quick Arranging */}
       {ctxMenu && (
         <>
-        {isPhone && (
+        {isTouchUi && (
           <div
             data-tymp-overlay="1"
             className="mobile-sheet-backdrop"
@@ -4264,21 +4265,24 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         )}
         <div
           data-tymp-overlay="1"
-          className={`floating-pop ${isPhone ? 'mobile-ctx-sheet' : ''}`}
+          className={`floating-pop ${isTouchUi ? 'mobile-ctx-sheet' : ''}`}
           style={
-            isPhone
+            isTouchUi
               ? undefined
               : {
-                  left: Math.min(window.innerWidth - 210, ctxMenu.x),
-                  top: Math.min(window.innerHeight - 240, ctxMenu.y),
+                  left: Math.max(8, Math.min(window.innerWidth - 212, ctxMenu.x)),
+                  top: Math.max(8, Math.min(window.innerHeight - 248, ctxMenu.y)),
                   width: 204,
+                  maxWidth: 'calc(100vw - 16px)',
+                  maxHeight: 'calc(100dvh - 16px)',
+                  overflowY: 'auto',
                   padding: '4px 0',
                 }
           }
           onMouseDown={(e) => e.stopPropagation()}
           onPointerDown={(e) => e.stopPropagation()}
         >
-          {isPhone && <div className="sheet-grabber" />}
+          {isTouchUi && <div className="sheet-grabber" />}
           {ctxMenu.voice && !ctxMenu.voice.isAccomp && (
             <div
               className="ac-item"

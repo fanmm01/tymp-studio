@@ -11,7 +11,19 @@ import {
 import { api } from '../api/client';
 import { useStudioStore } from '../store/studioStore';
 
-export const BottomDrawer: React.FC = () => {
+export interface BottomDrawerProps {
+  height?: number;
+  resizing?: boolean;
+  onResizeStart?: (e: React.PointerEvent<HTMLDivElement>) => void;
+  onResizeReset?: () => void;
+}
+
+export const BottomDrawer: React.FC<BottomDrawerProps> = ({
+  height,
+  resizing = false,
+  onResizeStart,
+  onResizeReset,
+}) => {
   const bottomTab = useStudioStore((s) => s.bottomTab);
   const setBottomTab = useStudioStore((s) => s.setBottomTab);
   const ast = useStudioStore((s) => s.ast);
@@ -56,41 +68,54 @@ export const BottomDrawer: React.FC = () => {
   if (!bottomTab) return null;
   const diags = ast?.diagnostics ?? [];
 
+  const resolvedHeight = height ?? (bottomTab === 'jianpu' ? 'min(300px, 45dvh)' : 'min(210px, 36dvh)');
+
   return (
-    <section className="bottom-drawer" style={{ height: bottomTab === 'jianpu' ? 300 : 210 }}>
-      <div className="tab-strip" style={{ justifyContent: 'space-between', paddingRight: 8 }}>
-        <div style={{ display: 'flex', gap: 2 }}>
+    <section className="bottom-drawer" style={{ height: resolvedHeight }}>
+      {onResizeStart && (
+        <div
+          className={`pane-resizer-h ${resizing ? 'dragging' : ''}`}
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="调整底栏高度"
+          title="拖拽调整底栏高度 · 双击恢复默认"
+          onPointerDown={onResizeStart}
+          onDoubleClick={onResizeReset}
+        />
+      )}
+      <div className="tab-strip" style={{ justifyContent: 'space-between', paddingRight: 8, gap: 6 }}>
+        <div style={{ display: 'flex', gap: 2, minWidth: 0, overflowX: 'auto', scrollbarWidth: 'none' }}>
           <button
             className={`tab-btn ${bottomTab === 'mixer' ? 'active' : ''}`}
-            style={{ flex: 'none', padding: '0 10px' }}
+            style={{ flex: 'none', padding: '0 10px', whiteSpace: 'nowrap' }}
             onClick={() => setBottomTab('mixer')}
           >
             <Sliders size={12} /> 混音台
           </button>
           <button
             className={`tab-btn ${bottomTab === 'jianpu' ? 'active' : ''}`}
-            style={{ flex: 'none', padding: '0 10px' }}
+            style={{ flex: 'none', padding: '0 10px', whiteSpace: 'nowrap' }}
             onClick={() => setBottomTab('jianpu')}
           >
             <FileText size={12} /> 简谱矢量预览
           </button>
           <button
             className={`tab-btn ${bottomTab === 'staff' ? 'active' : ''}`}
-            style={{ flex: 'none', padding: '0 10px' }}
+            style={{ flex: 'none', padding: '0 10px', whiteSpace: 'nowrap' }}
             onClick={() => setBottomTab('staff')}
           >
             <Music size={12} /> 五线谱 / MusicXML
           </button>
           <button
             className={`tab-btn ${bottomTab === 'problems' ? 'active' : ''}`}
-            style={{ flex: 'none', padding: '0 10px' }}
+            style={{ flex: 'none', padding: '0 10px', whiteSpace: 'nowrap' }}
             onClick={() => setBottomTab('problems')}
           >
             <AlertTriangle size={12} /> 诊断
             {diags.length > 0 && <span className="badge badge-warn">{diags.length}</span>}
           </button>
         </div>
-        <button className="btn btn-icon btn-sm" onClick={() => setBottomTab(null)} title="关闭底栏">
+        <button className="btn btn-icon btn-sm" style={{ flexShrink: 0 }} onClick={() => setBottomTab(null)} title="关闭底栏">
           <X size={13} />
         </button>
       </div>
@@ -164,7 +189,7 @@ export const BottomDrawer: React.FC = () => {
       {/* 2. JIANPU VECTOR SVG */}
       {bottomTab === 'jianpu' && (
         <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 10px', borderBottom: '1px solid var(--border-subtle)', fontSize: 11.5 }}>
+          <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8, padding: '6px 10px', borderBottom: '1px solid var(--border-subtle)', fontSize: 11.5 }}>
             <span>每行小节:</span>
             <select className="sel-compact" value={mpr} onChange={(e) => setMpr(parseInt(e.target.value, 10))}>
               {[2, 4, 6, 8].map((n) => (

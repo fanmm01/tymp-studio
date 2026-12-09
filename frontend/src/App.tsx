@@ -30,7 +30,8 @@ import { RawSplitPane } from './components/RawSplitPane';
 import { TopBar } from './components/TopBar';
 import { colToMeasureBeat } from './editor/beatNavigation';
 import { selectionStats } from './editor/selectionModel';
-import { useViewportMode } from './hooks/useViewportMode';
+import { usePanelSizes } from './hooks/usePanelSizes';
+import { shouldShowVirtualKeypad, useViewportMode, type LayoutTier } from './hooks/useViewportMode';
 import { keepAwake, registerOpenWithHandler, syncNativeStatusBar } from './platform/mobileBridge';
 import { getPresetMeta, subscribeSystemColorScheme } from './themes/themeCatalog';
 import { useStudioStore } from './store/studioStore';
@@ -78,7 +79,14 @@ const StudioInner: React.FC = () => {
   const [subscriptionKey, setSubscriptionKey] = useState<string>(() => engineController.getSubscriptionKey());
   const [pendingSyncCount, setPendingSyncCount] = useState(() => engineController.getPendingSyncCount());
   const [cloudStatus, setCloudStatus] = useState<DesktopCloudStatus | null>(null);
-  const autoCollapsedRef = useRef(false);
+  const mountedTierInitRef = useRef(false);
+  const prevTierRef = useRef<LayoutTier>(viewport.layoutTier);
+  const editorSplitRef = useRef<HTMLDivElement>(null);
+  const isDesktopApp = isWailsDesktop();
+
+  useEffect(() => {
+    document.documentElement.dataset.platform = isDesktopApp ? 'desktop' : 'web';
+  }, [isDesktopApp]);
 
   useEffect(() => {
     void engineController.refreshPendingCount();
@@ -169,19 +177,45 @@ const StudioInner: React.FC = () => {
 
   const importInputRef = useRef<HTMLInputElement>(null);
 
+  const {
+    sizes: panelSizes,
+    draggingKey,
+    resetPanel,
+    startLeftResize,
+    startRightResize,
+    startBottomResize,
+    startRawResize,
+  } = usePanelSizes(viewport.width, viewport.height, {
+    left: showLeft && !isOverlayTier,
+    right: rightTab === 'ai' && !isOverlayTier,
+  });
+
   useEffect(() => {
     void boot();
   }, [boot]);
 
-  // Collapse left & right sidebars by default on phone/tablet so canvas occupies full screen on first paint
+  // Initial mount: maximize canvas room on compact desktops (<1280 collapses AI) and overlay tiers (<=1120 collapses both).
+  // Live resize: only collapse open docked drawers when crossing downward from desktop -> tablet/phone.
   useEffect(() => {
-    if (!autoCollapsedRef.current && isOverlayTier) {
-      autoCollapsedRef.current = true;
-      const st = useStudioStore.getState();
+    const st = useStudioStore.getState();
+    if (!mountedTierInitRef.current) {
+      mountedTierInitRef.current = true;
+      prevTierRef.current = viewport.layoutTier;
+      if (isOverlayTier) {
+        if (st.showLeft) st.toggleLeft();
+        if (st.rightTab !== null) st.setRightTab(null);
+      } else if (viewport.width < 1280 && st.rightTab !== null) {
+        st.setRightTab(null);
+      }
+      return;
+    }
+    const prevTier = prevTierRef.current;
+    prevTierRef.current = viewport.layoutTier;
+    if (prevTier === 'desktop' && isOverlayTier) {
       if (st.showLeft) st.toggleLeft();
       if (st.rightTab !== null) st.setRightTab(null);
     }
-  }, [isOverlayTier]);
+  }, [isOverlayTier, viewport.layoutTier, viewport.width]);
 
   // Auto-collapse virtual notation keypad when a physical Bluetooth/USB keyboard is used
   useEffect(() => {
@@ -410,14 +444,31 @@ const StudioInner: React.FC = () => {
       />
 
       {/* Editor Sub-toolbar */}
-      <div className="editor-toolbar">
+      <div
+        className="editor-toolbar"
+        onWheel={(e) => {
+          const el = e.currentTarget;
+          if (el.scrollWidth <= el.clientWidth) return;
+          if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && e.deltaY !== 0) {
+            el.scrollLeft += e.deltaY;
+          }
+        }}
+      >
         <div className="topbar-group">
           <button
             className={`btn btn-sm ${editMode === 'aux-ins' ? 'btn-aux-active' : 'btn-active'}`}
             onClick={afterToolbar(toggleEditMode)}
             title="按 Insert 键切换：EDIT 记谱 / AUX-INS 机动行与单音歌词插入"
           >
-            {editMode === 'aux-ins' ? '● AUX-INS 机动/歌词模式' : '● EDIT 记谱模式'}
+            {editMode === 'aux-ins' ? (
+              <>
+                ● AUX-INS<span className="toolbar-label-wide"> 机动/歌词模式</span>
+              </>
+            ) : (
+              <>
+                ● EDIT<span className="toolbar-label-wide"> 记谱模式</span>
+              </>
+            )}
           </button>
           <button
             className="btn btn-sm btn-ghost-border"
@@ -528,7 +579,23 @@ const StudioInner: React.FC = () => {
             }}
           />
         )}
-        {showLeft && <LeftSidebar onPickImport={() => void handlePickImport()} />}
+        {showLeft && (
+          <LeftSidebar
+            onPickImport={() => void handlePickImport()}
+            width={!isOverlayTier ? panelSizes.leftWidth : undefined}
+          />
+        )}
+        {showLeft && !isOverlayTier && (
+          <div
+            className={`pane-resizer ${draggingKey === 'leftWidth' ? 'dragging' : ''}`}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调整左侧边栏宽度"
+            title="拖拽调整左侧边栏宽度 · 双击恢复默认"
+            onPointerDown={startLeftResize}
+            onDoubleClick={() => resetPanel('leftWidth')}
+          />
+        )}
 
         <main className="center-stage">
           {activeProposal && (
@@ -553,15 +620,31 @@ const StudioInner: React.FC = () => {
             </div>
           )}
 
-          <div className="editor-split">
+          <div className="editor-split" ref={editorSplitRef}>
             <OctaveGridEditor
               touchSelectMode={touchSelectMode}
               onChangeTouchSelectMode={setTouchSelectMode}
             />
-            {showRawSplit && <RawSplitPane />}
+            {showRawSplit && (
+              <RawSplitPane
+                widthRatio={panelSizes.rawRatio}
+                resizing={draggingKey === 'rawRatio'}
+                onResizeStart={(e) => {
+                  const cw = editorSplitRef.current?.clientWidth || viewport.width;
+                  startRawResize(cw)(e);
+                }}
+                onResizeReset={() => resetPanel('rawRatio')}
+              />
+            )}
           </div>
 
-          {(isPhone || viewport.isCoarsePointer) && viewport.keyboardInset === 0 && !showRawSplit && (
+          {shouldShowVirtualKeypad(
+            viewport.layoutTier,
+            viewport.isCoarsePointer,
+            isDesktopApp,
+            viewport.keyboardInset,
+            showRawSplit,
+          ) && (
             <MobileNotationKeypad
               touchSelectMode={touchSelectMode}
               onChangeTouchSelectMode={setTouchSelectMode}
@@ -571,19 +654,35 @@ const StudioInner: React.FC = () => {
             />
           )}
 
-          <BottomDrawer />
+          <BottomDrawer
+            height={!isPhone ? (bottomTab === 'jianpu' ? panelSizes.jianpuHeight : panelSizes.bottomHeight) : undefined}
+            resizing={draggingKey === 'bottomHeight' || draggingKey === 'jianpuHeight'}
+            onResizeStart={!isPhone && bottomTab ? startBottomResize(bottomTab === 'jianpu') : undefined}
+            onResizeReset={!isPhone && bottomTab ? () => resetPanel(bottomTab === 'jianpu' ? 'jianpuHeight' : 'bottomHeight') : undefined}
+          />
         </main>
 
-        <AiDrawer />
+        {rightTab === 'ai' && !isOverlayTier && (
+          <div
+            className={`pane-resizer ${draggingKey === 'rightWidth' ? 'dragging' : ''}`}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调整右侧 AI 面板宽度"
+            title="拖拽调整 AI 面板宽度 · 双击恢复默认"
+            onPointerDown={startRightResize}
+            onDoubleClick={() => resetPanel('rightWidth')}
+          />
+        )}
+        <AiDrawer width={!isOverlayTier ? panelSizes.rightWidth : undefined} />
       </div>
 
       {/* Bottom Statusbar */}
       <footer className="statusbar">
-        <div className="topbar-group" style={{ gap: 12 }}>
-          <span className={`mode-pill ${editMode === 'aux-ins' ? 'aux' : 'edit'}`}>
+        <div className="topbar-group" style={{ gap: 10, minWidth: 0, overflow: 'hidden' }}>
+          <span className={`mode-pill ${editMode === 'aux-ins' ? 'aux' : 'edit'}`} style={{ flexShrink: 0 }}>
             {editMode === 'aux-ins' ? 'AUX-INS' : 'EDIT'}
           </span>
-          <span className="status-item">
+          <span className="status-item" style={{ flexShrink: 0 }}>
             L{caret.line} : C{caret.col} · M{mb.measure}.{mb.beat}.{mb.sub}
           </span>
           {selections.length > 0 && (() => {
@@ -594,6 +693,7 @@ const StudioInner: React.FC = () => {
                 style={{
                   color: 'var(--accent)',
                   fontWeight: 600,
+                  flexShrink: 0,
                 }}
                 title="按 Esc 清空选区；支持 Delete/Backspace/Ctrl+C/X/Alt+↑↓/AUX-INS 批量操作"
               >
@@ -602,7 +702,7 @@ const StudioInner: React.FC = () => {
             );
           })()}
           {curNote && (
-            <span className="status-item" style={{ color: 'var(--text-primary)' }}>
+            <span className="status-item" style={{ color: 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
               {curNote.step}
               {curNote.alter === 1 ? '♯' : curNote.alter === -1 ? '♭' : ''}
               {curNote.octave} (MIDI {curNote.midi}
@@ -610,20 +710,24 @@ const StudioInner: React.FC = () => {
             </span>
           )}
           {editMode === 'aux-ins' ? (
-            <span className="status-desktop-only" style={{ color: 'var(--mode-aux)' }}>
+            <span className="status-hint-wide" style={{ color: 'var(--mode-aux)' }}>
               键入 . &apos; * + - ~ 改机动行 | &quot; / L / 中文 填单音歌词 | Backspace 弹出 | Shift+Space 播放
             </span>
           ) : (
-            <span className="status-desktop-only" style={{ color: 'var(--text-muted)' }}>
+            <span className="status-hint-wide" style={{ color: 'var(--text-muted)' }}>
               Space 插入空格 | Tab 1拍 | Shift+Tab 拍组 | 单击歌词逐字编辑 | Shift+Space 播放
             </span>
           )}
         </div>
-        <div className="topbar-group" style={{ gap: 12 }}>
-          {parseError && <span style={{ color: 'var(--danger)' }}>解析错误: {parseError}</span>}
+        <div className="topbar-group" style={{ gap: 10, flexShrink: 0 }}>
+          {parseError && (
+            <span style={{ color: 'var(--danger)', maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis' }} title={parseError}>
+              解析错误: {parseError}
+            </span>
+          )}
           <button
             className="btn btn-sm"
-            style={{ height: 20, padding: '0 6px', fontSize: 11, color: diagCount > 0 ? 'var(--warn)' : 'var(--success)' }}
+            style={{ height: 20, padding: '0 6px', fontSize: 11, color: diagCount > 0 ? 'var(--warn)' : 'var(--success)', flexShrink: 0 }}
             onClick={() => setBottomTab('problems')}
           >
             {diagCount > 0 ? `⚠ ${diagCount} 诊断` : '✓ 0 诊断'}

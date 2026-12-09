@@ -54,7 +54,10 @@ function chordToMidi(tok: string): number[] {
   return [root, root + 4, root + 7];
 }
 
-export const LeftSidebar: React.FC<{ onPickImport: () => void }> = ({ onPickImport }) => {
+export const LeftSidebar: React.FC<{ onPickImport: () => void; width?: number }> = ({
+  onPickImport,
+  width,
+}) => {
   const leftTab = useStudioStore((s) => s.leftTab);
   const files = useStudioStore((s) => s.files);
   const filePath = useStudioStore((s) => s.filePath);
@@ -105,7 +108,7 @@ export const LeftSidebar: React.FC<{ onPickImport: () => void }> = ({ onPickImpo
   const chordLine = ast?.rows.find((r) => r.role === 'chord')?.line;
 
   return (
-    <aside className="sidebar">
+    <aside className="sidebar" style={width ? { width } : undefined}>
       <div className="tab-strip">
         <button className={`tab-btn ${leftTab === 'files' ? 'active' : ''}`} onClick={() => setLeftTab('files')}>
           <Folder size={12} /> 文件

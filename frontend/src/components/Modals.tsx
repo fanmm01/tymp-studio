@@ -678,7 +678,7 @@ const ExportModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
           </select>
         </div>
       )}
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+      <div className="grid-2" style={{ gap: 6 }}>
         {FORMATS.map((f) => {
           const disabled = Boolean(f.needMs4 && !system?.capabilities.hasMuseScore4);
           return (

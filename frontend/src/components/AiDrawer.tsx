@@ -53,7 +53,7 @@ const PERM_META: Record<PermissionMode, { label: string; tag: string; badgeClass
   },
 };
 
-export const AiDrawer: React.FC = () => {
+export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
   const rightTab = useStudioStore((s) => s.rightTab);
   const setRightTab = useStudioStore((s) => s.setRightTab);
   const system = useStudioStore((s) => s.system);
@@ -182,13 +182,14 @@ export const AiDrawer: React.FC = () => {
   };
 
   return (
-    <aside className="sidebar sidebar-right">
-      <div className="tab-strip" style={{ justifyContent: 'space-between', padding: '0 10px' }}>
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 700, fontSize: 12 }}>
-          <Sparkles size={13} color="var(--accent)" /> Antigravity AI 编曲
-          <span className={`badge ${pm.badgeClass}`}>{pm.tag}</span>
+    <aside className="sidebar sidebar-right" style={width ? { width } : undefined}>
+      <div className="tab-strip" style={{ justifyContent: 'space-between', padding: '0 10px', gap: 6 }}>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 700, fontSize: 12, minWidth: 0, overflow: 'hidden', whiteSpace: 'nowrap' }}>
+          <Sparkles size={13} color="var(--accent)" style={{ flexShrink: 0 }} />
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>Antigravity AI 编曲</span>
+          <span className={`badge ${pm.badgeClass}`} style={{ flexShrink: 0 }}>{pm.tag}</span>
         </span>
-        <button className="btn btn-icon btn-sm" onClick={() => setRightTab(null)} title="隐藏 AI 面板">
+        <button className="btn btn-icon btn-sm" style={{ flexShrink: 0 }} onClick={() => setRightTab(null)} title="隐藏 AI 面板">
           <X size={13} />
         </button>
       </div>

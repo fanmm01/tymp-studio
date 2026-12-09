@@ -91,20 +91,25 @@ export const AutocompletePopup: React.FC<Props> = ({
   const active = items[selectedIndex] ?? items[0];
   const vv = getVisualViewportBounds();
   const isPhone = vv.width < 768;
-  const popW = isPhone ? Math.max(240, vv.width - 16) : active?.fretboard ? 360 : 300;
-  const left = isPhone ? 8 : Math.max(8, Math.min(vv.width - popW - 12, x));
+  const desiredW = active?.fretboard ? 360 : 300;
+  const popW = isPhone
+    ? Math.max(200, Math.min(480, vv.width - 16))
+    : Math.min(desiredW, Math.max(200, vv.width - 16));
+  const left = isPhone ? 8 : Math.max(8, Math.min(vv.width - popW - 8, x));
+  const topFloor = vv.offsetTop + Math.min(48, Math.max(8, vv.height * 0.12));
   const top = isPhone
-    ? Math.max(vv.offsetTop + 50, vv.offsetTop + vv.height - 236)
-    : Math.max(vv.offsetTop + 50, Math.min(vv.offsetTop + vv.height - 280, y));
+    ? Math.max(topFloor, vv.offsetTop + vv.height - Math.min(236, Math.floor(vv.height * 0.6)))
+    : Math.max(topFloor, Math.min(vv.offsetTop + vv.height - Math.min(280, Math.floor(vv.height * 0.65)), y));
+  const listMaxH = Math.max(96, Math.min(248, vv.offsetTop + vv.height - top - 16));
 
   return (
     <div
       className="floating-pop"
-      style={{ left, top, width: popW, display: 'flex' }}
+      style={{ left, top, width: popW, maxWidth: 'calc(100vw - 16px)', display: 'flex' }}
       onMouseDown={(e) => e.preventDefault()}
       onPointerDown={(e) => e.stopPropagation()}
     >
-      <div style={{ flex: 1, maxHeight: 248, overflowY: 'auto', padding: '4px 0' }}>
+      <div style={{ flex: 1, maxHeight: listMaxH, overflowY: 'auto', padding: '4px 0' }}>
         {items.map((it, idx) => (
           <div
             key={it.id}
