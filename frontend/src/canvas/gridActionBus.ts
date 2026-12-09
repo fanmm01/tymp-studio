@@ -23,6 +23,7 @@ export type GridAction =
   | { kind: 'insert_directive'; token: string }
   | { kind: 'aux_sym'; sym: AuxSym }
   | { kind: 'aux_pop' }
+  | { kind: 'add_aux_row'; side: 'above' | 'below'; count?: number; voiceLine?: number; focusInserted?: boolean }
   | { kind: 'set_loop_selection' }
   | { kind: 'ai_quick_selection' };
 

@@ -1,4 +1,4 @@
-import type { AstNote, AstResponse } from '../api/types';
+import type { AstNote, AstResponse, AstVoice } from '../api/types';
 import {
   buildLineRefShiftOps,
   detectHeadWidth,
@@ -13,6 +13,83 @@ export type AuxSym = '.' | "'" | '*' | '+' | '-' | '~';
 
 export function isAuxSym(ch: string): ch is AuxSym {
   return ch === '.' || ch === "'" || ch === '*' || ch === '+' || ch === '-' || ch === '~';
+}
+
+export function isOctaveAuxSym(sym: AuxSym): boolean {
+  return sym === "'" || sym === '*' || sym === '.';
+}
+
+export function isAccidentalAuxSym(sym: AuxSym): boolean {
+  return sym === '+' || sym === '-' || sym === '~';
+}
+
+export interface AuxCandidate {
+  line: number;
+  side: 'above' | 'below';
+}
+
+/**
+ * Returns true when `lineNo` (sitting below `voice.line`) is bounded below by a non-numeric
+ * barrier (`lyric`, `timestamp`, `chord`, `group_tail`, or group end) with NO other numeric voice
+ * directly below it in the same zone — meaning bare single symbols on `lineNo` unambiguously
+ * target `voice` above without requiring `\ ... \`.
+ */
+export function isBareBelowAuxLine(ast: AstResponse, voice: AstVoice, lineNo: number): boolean {
+  if (lineNo <= voice.line && lineNo !== voice.line) return false;
+  const group = ast.groups.find((g) => g.index === voice.groupIdx);
+  const otherVoicesBelow = ast.voices.filter(
+    (ov) => ov.groupIdx === voice.groupIdx && ov.isAccomp === voice.isAccomp && ov.line > lineNo
+  );
+
+  // If `ast.rows` has group rows, scan strictly below `lineNo` until a barrier or another numeric row.
+  const groupRows = ast.rows
+    .filter((r) => r.groupIdx === voice.groupIdx && r.line > lineNo)
+    .sort((a, b) => a.line - b.line);
+  if (groupRows.length > 0) {
+    for (const r of groupRows) {
+      if (group && group.accompSplitLine > 0 && !voice.isAccomp && r.line >= group.accompSplitLine) {
+        return true;
+      }
+      if (r.role === 'lyric' || r.role === 'timestamp' || r.role === 'chord' || r.role === 'group_tail') {
+        return true;
+      }
+      if (r.role === 'numeric' || otherVoicesBelow.some((ov) => ov.line === r.line)) {
+        return false;
+      }
+    }
+  }
+
+  // Fallback for minimal AST fixtures without `rows` below `lineNo`:
+  // allow bare below-aux when lyric barrier exists or the AST explicitly registered `lineNo` in `auxBelowLines`.
+  if (voice.lyricLines.some((l) => l > lineNo)) return true;
+  if (otherVoicesBelow.length > 0) return false;
+  return voice.auxBelowLines.includes(lineNo);
+}
+
+/**
+ * Returns true when `voice` can safely host a bare-symbol below-aux row directly under `voice.line`
+ * (either bounded below by its own `lyricLines`, or last voice before `#timestamp:` / `}`).
+ */
+export function canVoiceHaveBareBelowAux(ast: AstResponse, voice: AstVoice): boolean {
+  if (voice.lyricLines.some((l) => l > voice.line)) return true;
+  return isBareBelowAuxLine(ast, voice, voice.line);
+}
+
+/**
+ * Semantic-split candidate ordering with mutual spillover:
+ * - Octave symbols (`'`, `*`, `.`): `auxAboveLines` first, then bare-capable `auxBelowLines`.
+ * - Accidental symbols (`+`, `-`, `~`): bare-capable `auxBelowLines` first, then `auxAboveLines`.
+ */
+export function orderedCandidateAuxLines(
+  ast: AstResponse,
+  voice: AstVoice,
+  sym: AuxSym
+): AuxCandidate[] {
+  const above = voice.auxAboveLines.map((line) => ({ line, side: 'above' as const }));
+  const bareBelow = voice.auxBelowLines
+    .filter((line) => isBareBelowAuxLine(ast, voice, line))
+    .map((line) => ({ line, side: 'below' as const }));
+  return isAccidentalAuxSym(sym) ? [...bareBelow, ...above] : [...above, ...bareBelow];
 }
 
 const SHARP_ORDER = ['F', 'C', 'G', 'D', 'A', 'E', 'B'] as const;
@@ -157,11 +234,11 @@ export function resolveEditSuffixTargetCol(
 }
 
 /**
- * EDIT-mode default suffix routing:
- * Searches ONLY existing above-aux rows (`voice.auxAboveLines`, nearest first) for a free cell
- * at `targetCol` (empty/space and outside `pipeSpans`). If found, writes `sym` into that existing
- * aux row without creating a new line, shifting `@lN`, or advancing `caretCol`.
- * Returns `null` when no existing above-aux row has a free cell at `targetCol` (caller falls back to inline write).
+ * EDIT-mode default suffix routing with semantic split & mutual spillover:
+ * - Octave symbols (`'`, `*`, `.`): searches existing `auxAboveLines` first, then bare-capable `auxBelowLines`.
+ * - Accidental symbols (`+`, `-`, `~`): searches bare-capable `auxBelowLines` first, then `auxAboveLines`.
+ * Writes `sym` into the first free existing cell (outside `pipeSpans`) without creating a new line,
+ * shifting `@lN`, or advancing `caretCol`. Returns `null` when all existing candidate rows are occupied.
  */
 export function buildPreferAuxSuffixTx(
   text: string,
@@ -170,32 +247,137 @@ export function buildPreferAuxSuffixTx(
   targetCol: number,
   sym: AuxSym,
   ast: AstResponse
-): Transaction | null {
+): (Transaction & { auxSide: 'above' | 'below' }) | null {
   if (targetCol < 0) return null;
   const voice = ast.voices.find((v) => v.line === voiceLine);
-  const aboveLines = voice?.auxAboveLines ?? [];
-  if (aboveLines.length === 0) return null;
+  if (!voice) return null;
+  const candidates = orderedCandidateAuxLines(ast, voice, sym);
+  if (candidates.length === 0) return null;
 
   const { lines } = splitDocLines(text);
   const headWidth = ast.headWidth > 0 ? ast.headWidth : detectHeadWidth(lines);
 
-  let targetLine = -1;
-  for (const al of aboveLines) {
-    if (isInsidePipeSpan(ast, al, targetCol)) continue;
-    const ch = musicCharAt(lines, al, targetCol);
+  let chosen: AuxCandidate | null = null;
+  for (const cand of candidates) {
+    if (isInsidePipeSpan(ast, cand.line, targetCol)) continue;
+    const ch = musicCharAt(lines, cand.line, targetCol);
     if (ch === '' || ch === ' ') {
-      targetLine = al;
+      chosen = cand;
       break;
     }
   }
-  if (targetLine < 0) return null;
+  if (!chosen) return null;
 
   return {
-    label: `Suffix '${sym}' -> aux L${targetLine}:${targetCol}`,
-    ops: [{ kind: 'set_music_char', line: targetLine, col: targetCol, char: sym, headWidth }],
+    label: `Suffix '${sym}' -> ${chosen.side} aux L${chosen.line}:${targetCol}`,
+    ops: [{ kind: 'set_music_char', line: chosen.line, col: targetCol, char: sym, headWidth }],
     prevCaret: { line: voiceLine, col: caretCol },
     nextCaret: { line: voiceLine, col: caretCol },
+    auxSide: chosen.side,
   };
+}
+
+export interface InsertAuxRowOpts {
+  side: 'above' | 'below';
+  count?: number;
+  caretCol?: number;
+  focusInserted?: boolean;
+}
+
+/**
+ * Unified extensible transaction builder to insert blank `||`-aligned aux row(s) above or below a voice,
+ * atomically shifting all `@lN` / `@lN^±M` line references >= insertedAt by `+count`.
+ * - `side: 'above'`: stacks `count` (1..4) blank rows above the voice's topmost existing `auxAboveLines`.
+ * - `side: 'below'`: inserts `count` (1..2) blank rows directly below the voice (only when `canVoiceHaveBareBelowAux`).
+ */
+export function buildInsertAuxRowTx(
+  text: string,
+  voiceLine: number,
+  ast: AstResponse,
+  opts: InsertAuxRowOpts
+): Transaction | null {
+  const voice = ast.voices.find((v) => v.line === voiceLine);
+  if (!voice) return null;
+  const caretCol = Math.max(0, opts.caretCol ?? 0);
+  const { lines } = splitDocLines(text);
+  const headWidth = ast.headWidth > 0 ? ast.headWidth : detectHeadWidth(lines);
+  const hasBars = lines.some((l) => l.includes('||'));
+  const blankRow = hasBars ? ' '.repeat(headWidth) + '||' : '';
+
+  if (opts.side === 'below') {
+    if (!canVoiceHaveBareBelowAux(ast, voice)) return null;
+    const count = Math.max(1, Math.min(2, Math.floor(opts.count ?? 1)));
+    const bareBelow = voice.auxBelowLines.filter((ln) => isBareBelowAuxLine(ast, voice, ln));
+    const insertedAt = bareBelow.length > 0 ? Math.max(...bareBelow) + 1 : voiceLine + 1;
+    const ops: DocOp[] = [...buildLineRefShiftOps(lines, insertedAt, +count)];
+    for (let k = 0; k < count; k++) {
+      ops.push({ kind: 'insert_line', line: insertedAt + k, text: blankRow });
+    }
+    return {
+      label: `添加下方附加行 (+${count})`,
+      ops,
+      prevCaret: { line: voiceLine, col: caretCol },
+      nextCaret: { line: opts.focusInserted ? insertedAt : voiceLine, col: caretCol },
+      autoCreatedAuxLine: insertedAt,
+    };
+  }
+
+  const count = Math.max(1, Math.min(4, Math.floor(opts.count ?? 1)));
+  const insertedAt = voice.auxAboveLines.length > 0 ? Math.min(...voice.auxAboveLines) : voiceLine;
+  const ops: DocOp[] = [...buildLineRefShiftOps(lines, insertedAt, +count)];
+  for (let k = 0; k < count; k++) {
+    ops.push({ kind: 'insert_line', line: insertedAt + k, text: blankRow });
+  }
+  return {
+    label: `添加上方附加行 (+${count})`,
+    ops,
+    prevCaret: { line: voiceLine, col: caretCol },
+    nextCaret: { line: opts.focusInserted ? insertedAt : voiceLine + count, col: caretCol },
+    autoCreatedAuxLine: insertedAt,
+  };
+}
+
+/**
+ * Convenience future-extensible API: adds `count` (default 1) stacked above-aux row(s) to a voice
+ * and atomically renumbers `@lN` / `@lN^±M` references.
+ */
+export function buildAddAboveAuxRowTx(
+  text: string,
+  voiceLine: number,
+  ast: AstResponse,
+  count = 1,
+  caretCol = 0,
+  focusInserted = false
+): Transaction | null {
+  return buildInsertAuxRowTx(text, voiceLine, ast, {
+    side: 'above',
+    count,
+    caretCol,
+    focusInserted,
+  });
+}
+
+/**
+ * Convenience API for legacy 3-row vocal scores: inserts a dedicated bare below-aux row between
+ * `voiceLine` and its lyric line (if none exists yet), or returns `null` if one already exists or cannot be added.
+ */
+export function buildEnsureBelowAuxRowTx(
+  text: string,
+  voiceLine: number,
+  ast: AstResponse,
+  caretCol = 0,
+  focusInserted = false
+): Transaction | null {
+  const voice = ast.voices.find((v) => v.line === voiceLine);
+  if (!voice) return null;
+  const bareBelow = voice.auxBelowLines.filter((ln) => isBareBelowAuxLine(ast, voice, ln));
+  if (bareBelow.length > 0) return null;
+  return buildInsertAuxRowTx(text, voiceLine, ast, {
+    side: 'below',
+    count: 1,
+    caretCol,
+    focusInserted,
+  });
 }
 
 function isInsidePipeSpan(ast: AstResponse, lineNo: number, col: number): boolean {
@@ -205,12 +387,13 @@ function isInsidePipeSpan(ast: AstResponse, lineNo: number, col: number): boolea
 }
 
 /**
- * Insert (AUX-INS) mode transaction:
- * Writes an auxiliary symbol (., ', *, +, -, ~) directly into the nearest available
- * above-aux row at `col` without overwriting the numeric note at `(voiceLine, col)`.
- * When all existing aux rows at `col` are occupied (or inside a `|...` segment),
- * atomically inserts a new blank `||`-aligned aux row above and shifts all `@lN` / `@lN^±M`
- * references with N >= insertedAt by +1 inside the same Undo transaction.
+ * Insert (AUX-INS) mode transaction with semantic split & mutual spillover:
+ * - Octaves (`'`, `*`, `.`) prefer `auxAboveLines`, spilling over to bare-capable `auxBelowLines`.
+ * - Accidentals (`+`, `-`, `~`) prefer bare-capable `auxBelowLines`, spilling over to `auxAboveLines`.
+ * When all existing candidate aux rows at `col` are occupied (or inside a `|...` segment):
+ * - If the voice can safely host a bare below-aux row and doesn't have one yet (e.g. legacy 3-row score),
+ *   atomically inserts a below-aux row at `voiceLine + 1` (keeping `voiceLine` unshifted) and shifts `@lN`.
+ * - Otherwise atomically stacks a new blank `||`-aligned above-aux row above `aboveLines` and shifts `@lN`.
  */
 export function buildAuxInsertTx(
   text: string,
@@ -223,22 +406,32 @@ export function buildAuxInsertTx(
   const headWidth = ast.headWidth > 0 ? ast.headWidth : detectHeadWidth(lines);
   const voice = ast.voices.find((v) => v.line === voiceLine);
   const aboveLines = voice?.auxAboveLines ?? [];
+  const bareBelow = voice ? voice.auxBelowLines.filter((ln) => isBareBelowAuxLine(ast, voice, ln)) : [];
+  const candidates = voice ? orderedCandidateAuxLines(ast, voice, sym) : [];
 
   let targetLine = -1;
-  for (const al of aboveLines) {
-    if (isInsidePipeSpan(ast, al, col)) continue;
-    const ch = musicCharAt(lines, al, col);
+  for (const cand of candidates) {
+    if (isInsidePipeSpan(ast, cand.line, col)) continue;
+    const ch = musicCharAt(lines, cand.line, col);
     if (ch === '' || ch === ' ') {
-      targetLine = al;
+      targetLine = cand.line;
       break;
     }
   }
 
   const ops: DocOp[] = [];
   let insertedAt = -1;
+  let insertedAbove = false;
 
   if (targetLine < 0) {
-    insertedAt = aboveLines.length > 0 ? Math.min(...aboveLines) : voiceLine;
+    const canInsertBelow = Boolean(voice && canVoiceHaveBareBelowAux(ast, voice) && bareBelow.length === 0);
+    if (canInsertBelow) {
+      insertedAt = voiceLine + 1;
+      insertedAbove = false;
+    } else {
+      insertedAt = aboveLines.length > 0 ? Math.min(...aboveLines) : voiceLine;
+      insertedAbove = true;
+    }
     // Shift @lN references BEFORE inserting so op line numbers match pre-insert indices
     const shiftOps = buildLineRefShiftOps(lines, insertedAt, +1);
     ops.push(...shiftOps);
@@ -254,14 +447,15 @@ export function buildAuxInsertTx(
     label: `Aux '${sym}' at L${voiceLine}:${col}`,
     ops,
     prevCaret: { line: voiceLine, col },
-    nextCaret: { line: insertedAt > 0 ? voiceLine + 1 : voiceLine, col },
+    nextCaret: { line: insertedAt > 0 && insertedAbove ? voiceLine + 1 : voiceLine, col },
     autoCreatedAuxLine: insertedAt > 0 ? insertedAt : undefined,
   };
 }
 
 /**
- * In AUX-INS mode, Backspace/Delete pops the topmost (farthest above) auxiliary symbol
- * at `col` without touching the underlying numeric note digit.
+ * In AUX-INS mode, Backspace/Delete pops the outermost auxiliary symbol at `col` across
+ * stacked above-aux rows, bare below-aux rows, and primary above-aux row without touching
+ * the underlying numeric note digit.
  */
 export function buildAuxPopTx(
   text: string,
@@ -273,12 +467,18 @@ export function buildAuxPopTx(
   const { lines } = splitDocLines(text);
   const headWidth = ast.headWidth > 0 ? ast.headWidth : detectHeadWidth(lines);
   const voice = ast.voices.find((v) => v.line === voiceLine);
-  const aboveLines = voice?.auxAboveLines ?? [];
-  if (!aboveLines.length) return null;
+  if (!voice) return null;
+  const aboveLines = voice.auxAboveLines ?? [];
+  const bareBelow = (voice.auxBelowLines ?? []).filter((ln) => isBareBelowAuxLine(ast, voice, ln));
+  // Deterministic LIFO order: farthest stacked above -> farthest below -> primary above
+  const popOrder: number[] = [
+    ...aboveLines.slice(1).reverse(),
+    ...bareBelow.slice().reverse(),
+    ...(aboveLines.length > 0 ? [aboveLines[0]] : []),
+  ];
+  if (!popOrder.length) return null;
 
-  // Farthest above row first so stacked marks pop LIFO
-  for (let i = aboveLines.length - 1; i >= 0; i--) {
-    const al = aboveLines[i];
+  for (const al of popOrder) {
     if (isInsidePipeSpan(ast, al, col)) continue;
     const ch = musicCharAt(lines, al, col);
     if (isAuxSym(ch)) {
@@ -375,6 +575,7 @@ export interface VoiceClipboardBundle {
   width: number;
   numericSlice: string;
   auxAboveSlices: string[]; // nearest-to-voice first
+  auxBelowSlices?: string[]; // nearest-to-voice first (bare below-aux rows)
   /** Optional multi-row / disjoint rectangular copy rows relative to top-left `(baseLineIdx, baseCol)`. */
   multiRows?: {
     rowOffset: number;
@@ -449,11 +650,13 @@ export function buildBatchAuxInsertTx(
     const cols = pickAuxTargetCols(voice, byVoice.get(vLine)!);
     if (!cols.length) continue;
 
-    // Virtual occupancy for existing above-aux rows (original indices, all <= vLine so still valid!)
+    // Semantic-split candidates across both above and bare below aux rows
     const above = [...voice.auxAboveLines];
+    const bareBelow = voice.auxBelowLines.filter((ln) => isBareBelowAuxLine(ast, voice, ln));
+    const candidates = orderedCandidateAuxLines(ast, voice, sym);
     const occupied = new Map<number, Set<number>>();
-    for (const al of above) {
-      occupied.set(al, new Set());
+    for (const c of candidates) {
+      occupied.set(c.line, new Set());
     }
 
     const needNewCols: number[] = [];
@@ -461,12 +664,12 @@ export function buildBatchAuxInsertTx(
 
     for (const col of cols) {
       let chosen = -1;
-      for (const al of above) {
-        if (isInsidePipeSpan(ast, al, col)) continue;
-        if (occupied.get(al)?.has(col)) continue;
-        const ch = musicCharAt(workLines, al, col);
+      for (const cand of candidates) {
+        if (isInsidePipeSpan(ast, cand.line, col)) continue;
+        if (occupied.get(cand.line)?.has(col)) continue;
+        const ch = musicCharAt(workLines, cand.line, col);
         if (ch === '' || ch === ' ') {
-          chosen = al;
+          chosen = cand.line;
           break;
         }
       }
@@ -480,7 +683,8 @@ export function buildBatchAuxInsertTx(
 
     let insertedAt = -1;
     if (needNewCols.length > 0) {
-      insertedAt = above.length > 0 ? Math.min(...above) : vLine;
+      const insertBelow = canVoiceHaveBareBelowAux(ast, voice) && bareBelow.length === 0;
+      insertedAt = insertBelow ? vLine + 1 : above.length > 0 ? Math.min(...above) : vLine;
       const shiftOps = buildLineRefShiftOps(workLines, insertedAt, +1);
       ops.push(...shiftOps);
       const blankRow = hasBars ? ' '.repeat(headWidth) + '||' : '';
@@ -526,10 +730,16 @@ export function buildBatchAuxPopTx(
 
   for (const s of selections) {
     const voice = ast.voices.find((x) => x.line === s.line);
-    if (!voice || !voice.auxAboveLines.length) continue;
+    if (!voice) continue;
+    const bareBelow = (voice.auxBelowLines ?? []).filter((ln) => isBareBelowAuxLine(ast, voice, ln));
+    const popOrder = [
+      ...voice.auxAboveLines.slice(1).reverse(),
+      ...bareBelow.slice().reverse(),
+      ...(voice.auxAboveLines.length > 0 ? [voice.auxAboveLines[0]] : []),
+    ];
+    if (!popOrder.length) continue;
     for (let col = s.colStart; col < s.colEnd; col++) {
-      for (let i = voice.auxAboveLines.length - 1; i >= 0; i--) {
-        const al = voice.auxAboveLines[i];
+      for (const al of popOrder) {
         if (isInsidePipeSpan(ast, al, col)) continue;
         const key = `${al}:${col}`;
         if (popped.has(key)) continue;
@@ -573,11 +783,15 @@ export function copyVoiceBundle(
   const auxAboveSlices = (voice?.auxAboveLines ?? [])
     .map(sliceOf)
     .filter((s) => s.trim().length > 0);
+  const bareBelowLines =
+    voice && ast ? voice.auxBelowLines.filter((ln) => isBareBelowAuxLine(ast, voice, ln)) : [];
+  const auxBelowSlices = bareBelowLines.map(sliceOf).filter((s) => s.trim().length > 0);
   return {
     kind: 'tymp-voice-bundle',
     width,
     numericSlice: sliceOf(voiceLine),
     auxAboveSlices,
+    ...(auxBelowSlices.length > 0 ? { auxBelowSlices } : {}),
   };
 }
 
@@ -591,26 +805,55 @@ export function buildPasteVoiceBundleTx(
 ): Transaction {
   const { lines } = splitDocLines(text);
   const headWidth = ast && ast.headWidth > 0 ? ast.headWidth : detectHeadWidth(lines);
+  const workLines = [...lines];
   const ops: DocOp[] = [];
   let curVoiceLine = voiceLine;
 
-  const auxCount = includeAux ? bundle.auxAboveSlices.length : 0;
-  const existingAbove = ast?.voices.find((v) => v.line === voiceLine)?.auxAboveLines ?? [];
-  const needInsert = Math.max(0, auxCount - existingAbove.length);
-  const targetAbove = [...existingAbove];
+  const voice = ast?.voices.find((v) => v.line === voiceLine);
+  const canBelow = Boolean(voice && ast && canVoiceHaveBareBelowAux(ast, voice));
+  const rawBelowSlices = includeAux ? (bundle.auxBelowSlices ?? []) : [];
+  // If target voice cannot host bare below-aux (e.g. between two lyricless voices), spill below slices to above
+  const effectiveAboveSlices = includeAux
+    ? canBelow
+      ? bundle.auxAboveSlices
+      : [...bundle.auxAboveSlices, ...rawBelowSlices]
+    : [];
+  const effectiveBelowSlices = includeAux && canBelow ? rawBelowSlices : [];
 
-  if (needInsert > 0) {
+  const auxCount = effectiveAboveSlices.length;
+  const existingAbove = voice?.auxAboveLines ?? [];
+  const needInsertAbove = Math.max(0, auxCount - existingAbove.length);
+  const targetAbove = [...existingAbove];
+  const existingBelow =
+    voice && ast ? voice.auxBelowLines.filter((ln) => isBareBelowAuxLine(ast, voice, ln)) : [];
+  const targetBelow = [...existingBelow];
+  const hasBars = lines.some((l) => l.includes('||'));
+  const blank = hasBars ? ' '.repeat(headWidth) + '||' : '';
+
+  if (needInsertAbove > 0) {
     const insertAt = existingAbove.length > 0 ? Math.min(...existingAbove) : voiceLine;
-    ops.push(...buildLineRefShiftOps(lines, insertAt, needInsert));
-    const hasBars = lines.some((l) => l.includes('||'));
-    const blank = hasBars ? ' '.repeat(headWidth) + '||' : '';
-    for (let k = 0; k < needInsert; k++) {
+    ops.push(...buildLineRefShiftOps(workLines, insertAt, needInsertAbove));
+    for (let k = 0; k < needInsertAbove; k++) {
       ops.push({ kind: 'insert_line', line: insertAt + k, text: blank });
+      workLines.splice(insertAt - 1 + k, 0, blank);
     }
     // Re-map line numbers after insertion
-    for (let i = 0; i < targetAbove.length; i++) targetAbove[i] += needInsert;
-    for (let k = needInsert - 1; k >= 0; k--) targetAbove.push(insertAt + k);
-    curVoiceLine += needInsert;
+    for (let i = 0; i < targetAbove.length; i++) targetAbove[i] += needInsertAbove;
+    for (let k = needInsertAbove - 1; k >= 0; k--) targetAbove.push(insertAt + k);
+    for (let i = 0; i < targetBelow.length; i++) targetBelow[i] += needInsertAbove;
+    curVoiceLine += needInsertAbove;
+  }
+
+  const belowCount = effectiveBelowSlices.length;
+  const needInsertBelow = Math.max(0, belowCount - targetBelow.length);
+  if (needInsertBelow > 0) {
+    const insertAt = targetBelow.length > 0 ? Math.max(...targetBelow) + 1 : curVoiceLine + 1;
+    ops.push(...buildLineRefShiftOps(workLines, insertAt, needInsertBelow));
+    for (let k = 0; k < needInsertBelow; k++) {
+      ops.push({ kind: 'insert_line', line: insertAt + k, text: blank });
+      workLines.splice(insertAt - 1 + k, 0, blank);
+      targetBelow.push(insertAt + k);
+    }
   }
 
   ops.push({
@@ -622,17 +865,25 @@ export function buildPasteVoiceBundleTx(
     headWidth,
   });
 
-  if (includeAux) {
-    for (let i = 0; i < auxCount; i++) {
-      ops.push({
-        kind: 'splice_music',
-        line: targetAbove[i],
-        start: col,
-        deleteCount: bundle.width,
-        insert: bundle.auxAboveSlices[i],
-        headWidth,
-      });
-    }
+  for (let i = 0; i < auxCount; i++) {
+    ops.push({
+      kind: 'splice_music',
+      line: targetAbove[i],
+      start: col,
+      deleteCount: bundle.width,
+      insert: effectiveAboveSlices[i],
+      headWidth,
+    });
+  }
+  for (let i = 0; i < belowCount; i++) {
+    ops.push({
+      kind: 'splice_music',
+      line: targetBelow[i],
+      start: col,
+      deleteCount: bundle.width,
+      insert: effectiveBelowSlices[i],
+      headWidth,
+    });
   }
 
   return {

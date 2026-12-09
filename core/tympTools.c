@@ -311,7 +311,7 @@ static int cmd_add_group(int argc, char **argv) {
     const char *in_path = argv[2];
     const char *out_path = in_path;
     int opt_num = 0, opt_den = 0, has_meter = 0;
-    int opt_harm = -1, opt_accomp = -1, opt_accu = -1, opt_w = -1;
+    int opt_harm = -1, opt_accomp = -1, opt_accu = -1, opt_w = -1, opt_above = 1;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "-t") && i + 1 < argc) {
             if (!parse_meter_arg(argv[++i], &opt_num, &opt_den)) {
@@ -322,9 +322,12 @@ static int cmd_add_group(int argc, char **argv) {
         else if (!strcmp(argv[i], "-accomp") && i + 1 < argc) opt_accomp = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-accu") && i + 1 < argc) opt_accu = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-w") && i + 1 < argc) opt_w = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-above") && i + 1 < argc) opt_above = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-o") && i + 1 < argc) out_path = argv[++i];
         else { fprintf(stderr, "错误:未知参数 %s\n", argv[i]); return 1; }
     }
+    if (opt_above < 1) opt_above = 1;
+    if (opt_above > 4) opt_above = 4;
 
     LineBuf lb;
     if (!lb_read(in_path, &lb)) return 1;
@@ -382,12 +385,14 @@ static int cmd_add_group(int argc, char **argv) {
     else snprintf(hbuf, sizeof(hbuf), "{ ");
     lb_push(&lb, make_padded_line(hbuf, chaBef, ""));
     lb_push(&lb, make_padded_line("chords:", chaBef, ""));
-    lb_push(&lb, make_padded_line("", chaBef, ""));
+    for (int a = 0; a < opt_above; a++) lb_push(&lb, make_padded_line("", chaBef, ""));
     lb_push(&lb, make_padded_line(">4", chaBef, ""));
+    lb_push(&lb, make_padded_line("", chaBef, ""));
     lb_push(&lb, make_padded_line("/*lyrics*/", chaBef, ""));
     for (int j = 0; j < nharm; j++) {
-        lb_push(&lb, make_padded_line("", chaBef, ""));
+        for (int a = 0; a < opt_above; a++) lb_push(&lb, make_padded_line("", chaBef, ""));
         lb_push(&lb, make_padded_line("[", chaBef, ""));
+        lb_push(&lb, make_padded_line("", chaBef, ""));
         lb_push(&lb, make_padded_line("/*lyrics*/", chaBef, ""));
     }
     lb_push(&lb, build_timestamp_line(chaBef, num, beat_cols, grid_cols));
@@ -395,7 +400,7 @@ static int cmd_add_group(int argc, char **argv) {
         char abuf[80];
         if (j < n_acc) snprintf(abuf, sizeof(abuf), "(-%s-", acc_ids[j]);
         else snprintf(abuf, sizeof(abuf), "(-INST%d-", j + 1);
-        lb_push(&lb, make_padded_line("", chaBef, ""));
+        for (int a = 0; a < opt_above; a++) lb_push(&lb, make_padded_line("", chaBef, ""));
         lb_push(&lb, make_padded_line(abuf, chaBef, ""));
         lb_push(&lb, make_padded_line("", chaBef, ""));
         if (j != 0 && j % 5 == 0)
@@ -566,7 +571,7 @@ static int cmd_remeter(int argc, char **argv) {
 /* ---- 子命令 3: add-accomp ---- */
 static int cmd_add_accomp(int argc, char **argv) {
     if (argc < 4) {
-        fprintf(stderr, "用法: tympTools add-accomp <文件> <插入行号(1基)> [-id ID] [-name Name] [-oct N] [-rows 1|3] [-short] [-o 输出]\n");
+        fprintf(stderr, "用法: tympTools add-accomp <文件> <插入行号(1基)> [-id ID] [-name Name] [-oct N] [-rows 1|3] [-above N] [-short] [-o 输出]\n");
         return 1;
     }
     const char *in_path = argv[2];
@@ -574,18 +579,21 @@ static int cmd_add_accomp(int argc, char **argv) {
     const char *out_path = in_path;
     const char *id = "INST";
     const char *name = "Instrument";
-    int oct = 4, nrows = 3, use_short = 0;
+    int oct = 4, nrows = 3, opt_above = 1, use_short = 0;
     for (int i = 4; i < argc; i++) {
         if (!strcmp(argv[i], "-id") && i + 1 < argc) id = argv[++i];
         else if (!strcmp(argv[i], "-name") && i + 1 < argc) name = argv[++i];
         else if (!strcmp(argv[i], "-oct") && i + 1 < argc) oct = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-rows") && i + 1 < argc) nrows = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-above") && i + 1 < argc) opt_above = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-short")) use_short = 1;
         else if (!strcmp(argv[i], "-o") && i + 1 < argc) out_path = argv[++i];
         else { fprintf(stderr, "错误:未知参数 %s\n", argv[i]); return 1; }
     }
     if (nrows < 1) nrows = 1;
     if (nrows > 3) nrows = 3;
+    if (opt_above < 1) opt_above = 1;
+    if (opt_above > 4) opt_above = 4;
 
     LineBuf lb;
     if (!lb_read(in_path, &lb)) return 1;
@@ -602,40 +610,46 @@ static int cmd_add_accomp(int argc, char **argv) {
     else
         snprintf(hbuf, sizeof(hbuf), "(Accomponiment:%s<%s; >%d", id, name, oct);
 
-    int refs_updated = shift_line_refs(&lb, at_line, nrows);
+    int above_n = (nrows == 1) ? (opt_above > 1 ? opt_above : 0) : opt_above;
+    int below_n = (nrows >= 3) ? 1 : 0;
+    int total_rows = above_n + 1 + below_n;
+    int refs_updated = shift_line_refs(&lb, at_line, total_rows);
     int idx = at_line - 1;
-    for (int r = 0; r < nrows; r++) {
-        const char *ht = (nrows == 3 && r != 1) ? "" : hbuf;
-        lb_insert(&lb, idx + r, make_padded_line(ht, chaBef, ""));
-    }
+    int off = 0;
+    for (int a = 0; a < above_n; a++) lb_insert(&lb, idx + (off++), make_padded_line("", chaBef, ""));
+    lb_insert(&lb, idx + (off++), make_padded_line(hbuf, chaBef, ""));
+    for (int b = 0; b < below_n; b++) lb_insert(&lb, idx + (off++), make_padded_line("", chaBef, ""));
 
     int ok = lb_write(out_path, &lb);
     lb_free(&lb);
     if (!ok) return 1;
     printf("已在第 %d 行插入 %d 行空伴奏(%s), 自动更新 %d 处 @lN 引用 → %s\n",
-           at_line, nrows, id, refs_updated, out_path);
+           at_line, total_rows, id, refs_updated, out_path);
     return 0;
 }
 
 /* ---- 子命令 4: add-harmony ---- */
 static int cmd_add_harmony(int argc, char **argv) {
     if (argc < 4) {
-        fprintf(stderr, "用法: tympTools add-harmony <文件> <插入行号(1基)> [-melody] [-oct N] [-rows 1|3] [-o 输出]\n");
+        fprintf(stderr, "用法: tympTools add-harmony <文件> <插入行号(1基)> [-melody] [-oct N] [-rows 1|2|3|4] [-above N] [-o 输出]\n");
         return 1;
     }
     const char *in_path = argv[2];
     int at_line = atoi(argv[3]);
     const char *out_path = in_path;
-    int is_melody = 0, oct = 0, nrows = 3;
+    int is_melody = 0, oct = 0, nrows = 4, opt_above = 1;
     for (int i = 4; i < argc; i++) {
         if (!strcmp(argv[i], "-melody")) is_melody = 1;
         else if (!strcmp(argv[i], "-oct") && i + 1 < argc) oct = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-rows") && i + 1 < argc) nrows = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-above") && i + 1 < argc) opt_above = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-o") && i + 1 < argc) out_path = argv[++i];
         else { fprintf(stderr, "错误:未知参数 %s\n", argv[i]); return 1; }
     }
     if (nrows < 1) nrows = 1;
-    if (nrows > 3) nrows = 3;
+    if (nrows > 4) nrows = 4;
+    if (opt_above < 1) opt_above = 1;
+    if (opt_above > 4) opt_above = 4;
 
     LineBuf lb;
     if (!lb_read(in_path, &lb)) return 1;
@@ -654,24 +668,23 @@ static int cmd_add_harmony(int argc, char **argv) {
     else
         snprintf(hbuf, sizeof(hbuf), "[/*Harmony*/");
 
-    int refs_updated = shift_line_refs(&lb, at_line, nrows);
+    int above_n = (nrows == 1) ? (opt_above > 1 ? opt_above : 0) : opt_above;
+    int below_n = (nrows >= 4) ? 1 : 0;
+    int lyric_n = (nrows >= 3) ? 1 : 0;
+    int total_rows = above_n + 1 + below_n + lyric_n;
+    int refs_updated = shift_line_refs(&lb, at_line, total_rows);
     int idx = at_line - 1;
-    if (nrows == 1) {
-        lb_insert(&lb, idx, make_padded_line(hbuf, chaBef, ""));
-    } else if (nrows == 2) {
-        lb_insert(&lb, idx, make_padded_line("", chaBef, ""));
-        lb_insert(&lb, idx + 1, make_padded_line(hbuf, chaBef, ""));
-    } else {
-        lb_insert(&lb, idx, make_padded_line("", chaBef, ""));
-        lb_insert(&lb, idx + 1, make_padded_line(hbuf, chaBef, ""));
-        lb_insert(&lb, idx + 2, make_padded_line("/*lyrics*/", chaBef, ""));
-    }
+    int off = 0;
+    for (int a = 0; a < above_n; a++) lb_insert(&lb, idx + (off++), make_padded_line("", chaBef, ""));
+    lb_insert(&lb, idx + (off++), make_padded_line(hbuf, chaBef, ""));
+    if (below_n) lb_insert(&lb, idx + (off++), make_padded_line("", chaBef, ""));
+    if (lyric_n) lb_insert(&lb, idx + (off++), make_padded_line("/*lyrics*/", chaBef, ""));
 
     int ok = lb_write(out_path, &lb);
     lb_free(&lb);
     if (!ok) return 1;
     printf("已在第 %d 行插入 %d 行空%s, 自动更新 %d 处 @lN 引用 → %s\n",
-           at_line, nrows, is_melody ? "旋律" : "和声", refs_updated, out_path);
+           at_line, total_rows, is_melody ? "旋律" : "和声", refs_updated, out_path);
     return 0;
 }
 

@@ -138,6 +138,7 @@ func TestEmptyVoiceSlotsToolsAndImportGuards(t *testing.T) {
 			IsAccomp   bool  `json:"isAccomp"`
 			IsEmpty    bool  `json:"isEmpty"`
 			AuxAbove   []int `json:"auxAboveLines"`
+			AuxBelow   []int `json:"auxBelowLines"`
 			LyricLines []int `json:"lyricLines"`
 		} `json:"voices"`
 	}
@@ -147,11 +148,14 @@ func TestEmptyVoiceSlotsToolsAndImportGuards(t *testing.T) {
 	if len(ast.Voices) != 3 {
 		t.Fatalf("expected 3 empty voice slots (melody+harmony+PNO), got %d: %+v", len(ast.Voices), ast.Voices)
 	}
-	if !ast.Voices[0].IsMelody || !ast.Voices[0].IsEmpty || len(ast.Voices[0].AuxAbove) == 0 || len(ast.Voices[0].LyricLines) == 0 {
-		t.Fatalf("expected melody slot with aux & lyrics, got %+v", ast.Voices[0])
+	if !ast.Voices[0].IsMelody || !ast.Voices[0].IsEmpty || len(ast.Voices[0].AuxAbove) != 1 || len(ast.Voices[0].AuxBelow) != 1 || len(ast.Voices[0].LyricLines) != 1 {
+		t.Fatalf("expected 4-row melody slot (1 above + 1 below + 1 lyric), got %+v", ast.Voices[0])
 	}
-	if !ast.Voices[1].IsHarmony || !ast.Voices[2].IsAccomp {
-		t.Fatalf("expected harmony then accomp slots, got %+v", ast.Voices)
+	if !ast.Voices[1].IsHarmony || len(ast.Voices[1].AuxAbove) != 1 || len(ast.Voices[1].AuxBelow) != 1 || len(ast.Voices[1].LyricLines) != 1 {
+		t.Fatalf("expected 4-row harmony slot (1 above + 1 below + 1 lyric), got %+v", ast.Voices[1])
+	}
+	if !ast.Voices[2].IsAccomp || len(ast.Voices[2].AuxAbove) != 1 || len(ast.Voices[2].AuxBelow) != 1 {
+		t.Fatalf("expected sole accomp slot with 1 above + 1 below, got %+v", ast.Voices[2])
 	}
 
 	// 2) tympTools add-group must NOT duplicate (-PNO- across all 3 rows, and all 4 subcommands must succeed
@@ -165,10 +169,10 @@ func TestEmptyVoiceSlotsToolsAndImportGuards(t *testing.T) {
 	if _, _, err := eng.RunToolOnText(ctx, newTxt, "remeter", "1", "3/4"); err != nil {
 		t.Fatalf("remeter failed: %v", err)
 	}
-	if _, _, err := eng.RunToolOnText(ctx, newTxt, "add-accomp", "16", "-id", "STR", "-name", "String Ensemble 1", "-oct", "4"); err != nil {
+	if _, _, err := eng.RunToolOnText(ctx, newTxt, "add-accomp", "18", "-id", "STR", "-name", "String Ensemble 1", "-oct", "4"); err != nil {
 		t.Fatalf("add-accomp failed: %v", err)
 	}
-	if _, _, err := eng.RunToolOnText(ctx, newTxt, "add-harmony", "12", "-melody", "-oct", "5"); err != nil {
+	if _, _, err := eng.RunToolOnText(ctx, newTxt, "add-harmony", "14", "-melody", "-oct", "5"); err != nil {
 		t.Fatalf("add-harmony -melody failed: %v", err)
 	}
 
@@ -304,5 +308,126 @@ func TestTupletHardCutoffSrcColAuxAndJianpuAccidental(t *testing.T) {
 	}
 	if !strings.Contains(svg, `font-style="italic" fill="#374151">3</text>`) {
 		t.Fatalf("Jianpu SVG missing tuplet numeral '3' bracket:\n%s", svg)
+	}
+}
+
+func TestBelowAuxRowDecouplingCopyAndExtraAboveAux(t *testing.T) {
+	eng := engine.New("../../core")
+	defer eng.Close()
+	ctx := context.Background()
+
+	type astVoice struct {
+		Line       int   `json:"line"`
+		IsEmpty    bool  `json:"isEmpty"`
+		AuxAbove   []int `json:"auxAboveLines"`
+		AuxBelow   []int `json:"auxBelowLines"`
+		LyricLines []int `json:"lyricLines"`
+		Notes      []struct {
+			Col      int      `json:"col"`
+			Step     string   `json:"step"`
+			Alter    int      `json:"alter"`
+			Octave   int      `json:"octave"`
+			Lyric    *string  `json:"lyric"`
+			AuxMarks []string `json:"auxMarks"`
+		} `json:"notes"`
+	}
+	parseVoices := func(score string) []astVoice {
+		t.Helper()
+		raw, err := eng.ParseAST(ctx, score, false)
+		if err != nil {
+			t.Fatalf("ParseAST failed: %v", err)
+		}
+		var doc struct {
+			Voices []astVoice `json:"voices"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("bad AST: %v", err)
+		}
+		return doc.Voices
+	}
+
+	// 1) 4-row vocal (above=' + numeric=6 5 4 + below=- + /*lyrics*/) + @l4 copy + blank below-aux on harmony
+	score := strings.Join([]string{
+		"Dual Aux by QA",
+		"{ |4/4 |=C |vb120 }||",
+		"                  ||'               ",
+		">4                ||6   5   4       ",
+		"                  ||-               ",
+		"/*lyrics*/        ||啊  哦  额      ",
+		"                  ||                ",
+		"[/*Harmony*/ >4   ||@l4             ",
+		"                  ||                ",
+		"/*lyrics*/        ||                ",
+		"}||",
+		"",
+	}, "\n")
+	vs := parseVoices(score)
+	if len(vs) != 2 {
+		t.Fatalf("expected exactly 2 voices (no phantom empty slot), got %d: %+v", len(vs), vs)
+	}
+	if len(vs[0].AuxAbove) != 1 || vs[0].AuxAbove[0] != 3 || len(vs[0].AuxBelow) != 1 || vs[0].AuxBelow[0] != 5 || len(vs[0].LyricLines) != 1 || vs[0].LyricLines[0] != 6 {
+		t.Fatalf("melody aux/lyric lines mismatch: %+v", vs[0])
+	}
+	n0 := vs[0].Notes[0]
+	if n0.Step != "A" || n0.Alter != -1 || n0.Octave != 5 || n0.Lyric == nil || *n0.Lyric != "啊" {
+		t.Fatalf("expected Ab5 with lyric '啊' from above ' + below -, got %+v", n0)
+	}
+	// @l4 harmony copies BOTH above ' and below -, and registers blank below-aux L9
+	if len(vs[1].AuxBelow) != 1 || vs[1].AuxBelow[0] != 9 {
+		t.Fatalf("expected blank below-aux L9 registered on harmony: %+v", vs[1])
+	}
+	hn0 := vs[1].Notes[0]
+	if hn0.Step != "A" || hn0.Alter != -1 || hn0.Octave != 5 {
+		t.Fatalf("@l4 harmony must copy both above ' and bare below -, got %+v", hn0)
+	}
+
+	// 2) Stacked above-aux rows between TWO lyricless voices MUST still belong to the voice BELOW (107-file corpus safety!)
+	stacked := strings.Join([]string{
+		"Stacked Above by QA",
+		"{ |4/4 |=C |vb120 }||",
+		"                  ||                ",
+		">4                ||1   2   3       ",
+		"                  ||'               ",
+		"                  ||-               ",
+		"[/*Harmony*/ >4   ||6   5   4       ",
+		"}||",
+		"",
+	}, "\n")
+	sv := parseVoices(stacked)
+	if len(sv) != 2 {
+		t.Fatalf("expected 2 voices, got %d", len(sv))
+	}
+	if sv[0].Notes[0].Alter != 0 || sv[0].Notes[0].Octave != 4 || len(sv[0].AuxBelow) != 0 {
+		t.Fatalf("lyricless upper voice must NOT steal stacked above-aux from lower voice: %+v", sv[0])
+	}
+	if len(sv[1].AuxAbove) != 2 || sv[1].Notes[0].Alter != -1 || sv[1].Notes[0].Octave != 5 {
+		t.Fatalf("lower voice must receive BOTH stacked above-aux rows (' and -): %+v", sv[1])
+	}
+
+	// 3) Extensible AboveAuxRows=2 template + tympTools add-harmony -above 2 & add-group -above 2
+	txt2 := engine.GenerateNewScore(engine.NewScoreSpec{
+		Title: "Two Above", Author: "QA", Key: "C", Beats: 4, BeatType: 4, Tempo: 120,
+		Measures: 4, Harmonies: 1, MelodyOct: 4, AboveAuxRows: 2,
+		Instruments: []engine.NewInstSpec{{ID: "PNO", Name: "Piano", Program: 1, Octave: 4}},
+	})
+	v2 := parseVoices(txt2)
+	if len(v2) != 3 || len(v2[0].AuxAbove) != 2 || len(v2[0].AuxBelow) != 1 || len(v2[1].AuxAbove) != 2 || len(v2[1].AuxBelow) != 1 {
+		t.Fatalf("AboveAuxRows=2 should yield 2 above + 1 below on vocal voices: %+v", v2)
+	}
+	addedH, _, err := eng.RunToolOnText(ctx, txt2, "add-harmony", "11", "-above", "2")
+	if err != nil {
+		t.Fatalf("add-harmony -above 2 failed: %v", err)
+	}
+	vh := parseVoices(addedH)
+	if len(vh) != 4 || len(vh[1].AuxAbove) != 2 || len(vh[1].AuxBelow) != 1 || len(vh[2].AuxAbove) != 2 || len(vh[2].AuxBelow) != 1 {
+		t.Fatalf("add-harmony -above 2 expected 2 above + 1 below on both harmonies: %+v", vh)
+	}
+	addedG, _, err := eng.RunToolOnText(ctx, txt2, "add-group", "-above", "2")
+	if err != nil {
+		t.Fatalf("add-group -above 2 failed: %v", err)
+	}
+	vg := parseVoices(addedG)
+	if len(vg) < 6 {
+		t.Fatalf("add-group -above 2 expected >=6 empty slots across 2 groups, got %d", len(vg))
 	}
 }

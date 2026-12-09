@@ -396,4 +396,55 @@ describe('Pure C99 WASM core parity, memory leak check & TS exporters', () => {
       expect(xs[i + 1]).toBeGreaterThan(xs[i] + 4);
     }
   });
+
+  it('matches native C core on 4-row vocal dual-aux (octave↑ + accidental↓ + lyrics) and @lN copy inside WASM', async () => {
+    const m = await loadWasm();
+    const score = [
+      'Dual Aux WASM Parity by Test',
+      '{ |4/4 |=A |vb120 }||',
+      "                  ||'               ",
+      '>4                ||6   5   4       ',
+      '                  ||-               ',
+      '/*lyrics*/        ||啊  哦  额      ',
+      '                  ||                ',
+      '[/*Harmony*/ >4   ||@l4             ',
+      '                  ||                ',
+      '/*lyrics*/        ||                ',
+      '}||',
+      '',
+    ].join('\n');
+
+    const wasmAst = wasmParseAst(m, score);
+    expect(wasmAst.voices.length).toBe(2);
+    expect(wasmAst.voices[0].auxAboveLines).toEqual([3]);
+    expect(wasmAst.voices[0].auxBelowLines).toEqual([5]);
+    expect(wasmAst.voices[0].lyricLines).toEqual([6]);
+    // A major: 6 = F#4; above "'" -> F#5; below "-" -> F natural 5 (alter=0, octave=5)
+    expect(wasmAst.voices[0].notes[0].step).toBe('F');
+    expect(wasmAst.voices[0].notes[0].alter).toBe(0);
+    expect(wasmAst.voices[0].notes[0].octave).toBe(5);
+    expect(wasmAst.voices[0].notes[0].lyric).toBe('啊');
+    // @l4 harmony inherits both above "'" and bare below "-"
+    expect(wasmAst.voices[1].auxBelowLines).toEqual([9]);
+    expect(wasmAst.voices[1].notes[0].step).toBe('F');
+    expect(wasmAst.voices[1].notes[0].alter).toBe(0);
+    expect(wasmAst.voices[1].notes[0].octave).toBe(5);
+
+    if (fs.existsSync(nativeXmlExe)) {
+      const tmp = path.join(repoRoot, 'frontend', '.tmp_dual_aux_parity.tymp');
+      fs.writeFileSync(tmp, score, 'utf8');
+      try {
+        const nativeRaw = execFileSync(nativeXmlExe, ['-json-ast', tmp, '-'], { maxBuffer: 8 * 1024 * 1024 });
+        const nativeAst = JSON.parse(nativeRaw.toString('utf8')) as AstResponse;
+        expect(wasmAst.voices).toEqual(nativeAst.voices);
+      } finally {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      }
+    }
+
+    const jp = renderJianpuSVG(wasmAst, { workIdx: 0, measuresPerRow: 4, showChords: false, showLyrics: true });
+    expect(jp.pages[0]).toContain('♭');
+    expect(jp.pages[0]).not.toContain('♮');
+    expect(jp.pages[0]).toContain('啊');
+  });
 });

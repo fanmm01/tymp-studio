@@ -5,16 +5,21 @@ import { audioEngine, computeVoiceNoteSpans, type NoteTickSpan } from '../audio/
 import { AutocompletePopup } from '../components/AutocompletePopup';
 import { LyricPill, type LyricPillState } from '../components/LyricPill';
 import {
+  buildAddAboveAuxRowTx,
   buildAuxInsertTx,
   buildAuxPopTx,
   buildAuxSegmentTx,
   buildBatchAuxInsertTx,
   buildBatchAuxPopTx,
+  buildEnsureBelowAuxRowTx,
+  buildInsertAuxRowTx,
   buildPasteVoiceBundleTx,
   buildPreferAuxSuffixTx,
+  canVoiceHaveBareBelowAux,
   copyVoiceBundle,
   formatJianpuAccidental,
   isAuxSym,
+  isBareBelowAuxLine,
   noteSourceCol,
   resolveEditSuffixTargetCol,
   type AuxSym,
@@ -457,10 +462,16 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           visBelow = belowTopDown.filter(
             (ln) => musicOfLine(docLines, ln).trim().length > 0 || caret.line === ln
           );
+          if (visBelow.length === 0 && editMode === 'aux-ins' && isActiveVoice && belowTopDown.length > 0) {
+            visBelow = [belowTopDown[0]];
+          }
         }
         // compact => inline badges on notes, zero aux strip height (unless caret sits directly on an aux row)
         if (auxMode === 'compact' && v.auxAboveLines.includes(caret.line)) {
           visAbove = [caret.line];
+        }
+        if (auxMode === 'compact' && v.auxBelowLines.includes(caret.line)) {
+          visBelow = [caret.line];
         }
 
         const auxTopH = visAbove.length * AUX_ROW_H;
@@ -1637,20 +1648,57 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         }
       }
 
-      // Below-aux rows
+      // Below-aux rows (symmetric styling, selection & caret parity with above-aux rows)
       for (let i = 0; i < visBelow.length; i++) {
         const ln = visBelow[i];
         const by = pTop + pH + i * AUX_ROW_H;
         ctx.fillStyle = cAuxBg;
         ctx.fillRect(GUTTER_W, by, viewW, AUX_ROW_H);
+        ctx.strokeStyle = borderSub;
+        ctx.lineWidth = 0.7;
+        ctx.beginPath();
+        ctx.moveTo(GUTTER_W, by);
+        ctx.lineTo(W, by);
+        ctx.stroke();
+
+        const rowInfo = ast.rows.find((r) => r.line === ln);
+        if (rowInfo?.pipeSpans) {
+          ctx.fillStyle = 'rgba(99,102,241,0.12)';
+          for (const [ps, pe] of rowInfo.pipeSpans) {
+            const x1 = GUTTER_W + ps * colWidth - scrollX;
+            const x2 = GUTTER_W + pe * colWidth - scrollX;
+            ctx.fillRect(x1, by + 1, Math.max(colWidth, x2 - x1), AUX_ROW_H - 2);
+          }
+        }
+
         const raw = musicOfLine(docLines, ln);
-        ctx.font = `11px ${fontMono}`;
-        ctx.fillStyle = txtSec;
+        ctx.font = `600 11.5px ${fontMono}`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         for (let c = visStartCol; c < Math.min(raw.length, visEndCol); c++) {
           const ch = raw[c];
-          if (ch !== ' ') ctx.fillText(ch, GUTTER_W + c * colWidth - scrollX + colWidth * 0.5, by + AUX_ROW_H * 0.5);
+          if (ch === ' ') continue;
+          ctx.fillStyle = isAuxSym(ch) ? modeAux : ch === '|' || ch === '\\' ? accent : txtSec;
+          ctx.fillText(ch, GUTTER_W + c * colWidth - scrollX + colWidth * 0.5, by + AUX_ROW_H * 0.5);
+        }
+
+        for (const sr of selections) {
+          if (sr.line !== ln) continue;
+          const sx1 = GUTTER_W + sr.colStart * colWidth - scrollX;
+          const sw = Math.max(colWidth, (sr.colEnd - sr.colStart) * colWidth);
+          ctx.fillStyle = 'rgba(99,102,241,0.22)';
+          ctx.fillRect(sx1, by + 1, sw, AUX_ROW_H - 2);
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 1;
+          ctx.strokeRect(sx1 + 0.5, by + 1.5, sw - 1, AUX_ROW_H - 3);
+        }
+
+        if (caret.line === ln) {
+          const cx = GUTTER_W + caret.col * colWidth - scrollX;
+          ctx.fillStyle = 'rgba(245,158,11,0.22)';
+          ctx.fillRect(cx, by + 1, colWidth, AUX_ROW_H - 2);
+          ctx.fillStyle = modeAux;
+          ctx.fillRect(cx, by + 1, 2, AUX_ROW_H - 2);
         }
       }
 
@@ -1971,7 +2019,10 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
       const isPerc = v.kind === 1 || v.kind === 2 || v.clef === 'percussion';
       const pTop = RULER_H + (s.pitchTopY ?? s.y) - scrollY;
       const pH = s.pitchH ?? 60;
-      const isActive = caret.line === v.line || v.auxAboveLines.includes(caret.line);
+      const isActive =
+        caret.line === v.line ||
+        v.auxAboveLines.includes(caret.line) ||
+        v.auxBelowLines.includes(caret.line);
 
       ctx.fillStyle = isActive ? bgPanelAlt : bgPanel;
       ctx.fillRect(0, sy, GUTTER_W, s.h);
@@ -1980,8 +2031,9 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
       ctx.fillStyle = vColor;
       ctx.fillRect(0, sy, 3.5, s.h);
 
-      // Aux row badges in gutter
+      // Aux row badges in gutter (above + below)
       const visAbove = s.visibleAuxAbove ?? [];
+      const visBelow = s.visibleAuxBelow ?? [];
       for (let i = 0; i < visAbove.length; i++) {
         const ay = sy + i * AUX_ROW_H;
         ctx.fillStyle = modeAux;
@@ -1989,6 +2041,14 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         ctx.textAlign = 'right';
         ctx.textBaseline = 'middle';
         ctx.fillText(`aux L${visAbove[i]}`, GUTTER_W - 6, ay + AUX_ROW_H * 0.5);
+      }
+      for (let i = 0; i < visBelow.length; i++) {
+        const by = pTop + pH + i * AUX_ROW_H;
+        ctx.fillStyle = modeAux;
+        ctx.font = `600 9px ${fontMono}`;
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(`aux↓ L${visBelow[i]}`, GUTTER_W - 6, by + AUX_ROW_H * 0.5);
       }
 
       // Voice title (distinguish bracketed [/*Harmony*/ promoted when LV row above is empty!)
@@ -2023,7 +2083,9 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
 
       ctx.fillStyle = v.isEmpty ? modeAux : txtMut;
       ctx.font = `${GUTTER_W <= 90 ? 8.5 : 9.5}px ${fontMono}`;
-      const hiddenAux = v.auxAboveLines.length - visAbove.length;
+      const hiddenAux =
+        Math.max(0, v.auxAboveLines.length - visAbove.length) +
+        Math.max(0, v.auxBelowLines.length - visBelow.length);
       ctx.fillText(
         GUTTER_W <= 90
           ? `L${v.line} >${v.octaveBase}`
@@ -2148,6 +2210,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
       if (s.kind === 'voice') {
         for (const al of s.visibleAuxAbove ?? []) out.push(al);
         out.push(s.line);
+        for (const bl of s.visibleAuxBelow ?? []) out.push(bl);
       } else if (!s.collapsed) {
         out.push(s.line);
       }
@@ -2290,6 +2353,12 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           if (relY < visAbove.length * AUX_ROW_H) {
             const idx = Math.floor(relY / AUX_ROW_H);
             return { zone: 'aux' as const, col, line: visAbove[idx], voice: v, strip: s, inGutter };
+          }
+          const visBelow = s.visibleAuxBelow ?? [];
+          const belowTopY = (s.pitchTopY ?? s.y) + (s.pitchH ?? 60);
+          if (visBelow.length > 0 && docY >= belowTopY && docY < belowTopY + visBelow.length * AUX_ROW_H) {
+            const idx = Math.min(visBelow.length - 1, Math.floor((docY - belowTopY) / AUX_ROW_H));
+            return { zone: 'aux' as const, col, line: visBelow[idx], voice: v, strip: s, inGutter };
           }
           if (s.hasLyricStrip && s.lyricY !== undefined && docY >= s.lyricY) {
             return { zone: 'lyric' as const, col, line: v.line, voice: v, strip: s, inGutter };
@@ -2962,19 +3031,20 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
               if (nextAst) {
                 const afterVoice = nextAst.voices.find((v) => v.line === activeV.line || v.index === activeV.index);
                 const afterNote = afterVoice?.notes.find((n) => !n.isRest && noteSourceCol(n) === targetCol);
+                const sideLabel = auxTx.auxSide === 'below' ? '下附加行' : '上附加行';
                 if (beforeNote && afterNote) {
                   if (beforeNote.midi !== afterNote.midi) {
                     const diff = afterNote.midi - beforeNote.midi;
                     const octTag = diff === 12 ? '+8va' : diff === -12 ? '-8va' : diff > 0 ? `+${diff}st` : `${diff}st`;
-                    showToast(`${fmtPitch(beforeNote)} → ${fmtPitch(afterNote)} (${octTag}) · 已写入附加行`, 'success');
+                    showToast(`${fmtPitch(beforeNote)} → ${fmtPitch(afterNote)} (${octTag}) · 已写入${sideLabel}`, 'success');
                   } else {
-                    showToast(`已写入附加行 '${ch}'`, 'info');
+                    showToast(`已写入${sideLabel} '${ch}'`, 'info');
                   }
                   if (st.typingAudition) {
                     audioEngine.auditionNote(afterNote.midi, Math.max(0, activeV.program - 1), 0.3, 86, activeV.kind !== 0);
                   }
                 } else {
-                  showToast(`已写入附加行 '${ch}'`, 'info');
+                  showToast(`已写入${sideLabel} '${ch}'`, 'info');
                 }
               }
               continue;
@@ -3843,6 +3913,42 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
             auxPopBusyRef.current = false;
           }
           break;
+        case 'add_aux_row': {
+          const targetV =
+            (action.voiceLine ? curAst.voices.find((v) => v.line === action.voiceLine) : null) ??
+            activeV ??
+            curAst.voices.find(
+              (v) => v.auxAboveLines.includes(curCaret.line) || v.auxBelowLines.includes(curCaret.line)
+            );
+          if (!targetV) {
+            showToast('请先选择目标声部', 'warn');
+            break;
+          }
+          const tx =
+            action.side === 'below'
+              ? buildEnsureBelowAuxRowTx(st.content, targetV.line, curAst, curCaret.col, action.focusInserted)
+              : buildInsertAuxRowTx(st.content, targetV.line, curAst, {
+                  side: 'above',
+                  count: action.count ?? 1,
+                  caretCol: curCaret.col,
+                  focusInserted: action.focusInserted,
+                });
+          if (!tx) {
+            showToast(
+              action.side === 'below'
+                ? '该声部已有下方附加行，或与下方无歌词声部紧邻（下指请使用 \\ 段）'
+                : '无法添加上方附加行',
+              'info'
+            );
+            break;
+          }
+          await commitTransaction(tx);
+          showToast(
+            action.side === 'below' ? '已添加下方附加行（同步更新 @lN）' : '已添加上方附加行（同步更新 @lN）',
+            'success'
+          );
+          break;
+        }
         case 'open_inline_lyric': {
           const targetV =
             (activeV && !activeV.isAccomp ? activeV : null) ??
@@ -4418,6 +4524,41 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
                 关闭
               </button>
             </div>
+            {ast && (
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost-border"
+                  onClick={async () => {
+                    const tx = buildAddAboveAuxRowTx(content, v.line, ast, 1, caret.col, false);
+                    setGutterPop(null);
+                    if (tx) {
+                      await commitTransaction(tx);
+                      showToast('已添加上方附加行（同步更新 @lN）', 'success');
+                    }
+                  }}
+                >
+                  + 上附加行
+                </button>
+                {canVoiceHaveBareBelowAux(ast, v) &&
+                  !v.auxBelowLines.some((ln) => isBareBelowAuxLine(ast, v, ln)) && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost-border"
+                      onClick={async () => {
+                        const tx = buildEnsureBelowAuxRowTx(content, v.line, ast, caret.col, false);
+                        setGutterPop(null);
+                        if (tx) {
+                          await commitTransaction(tx);
+                          showToast('已添加下方附加行（同步更新 @lN）', 'success');
+                        }
+                      }}
+                    >
+                      + 下附加行
+                    </button>
+                  )}
+              </div>
+            )}
           </div>
         );
       })()}
@@ -4525,6 +4666,45 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
             <span>切换 {editMode === 'edit' ? 'AUX-INS 机动模式' : 'EDIT 模式'}</span>
             <span className="ac-detail">Ins</span>
           </div>
+          {ctxMenu.voice && ast && (
+            <>
+              <div
+                className="ac-item"
+                onClick={async () => {
+                  const targetV = ctxMenu.voice!;
+                  const col = ctxMenu.col;
+                  setCtxMenu(null);
+                  const tx = buildAddAboveAuxRowTx(content, targetV.line, ast, 1, col, false);
+                  if (tx) {
+                    await commitTransaction(tx);
+                    showToast('已添加上方附加行（同步更新 @lN）', 'success');
+                  }
+                }}
+              >
+                <span>添加上方附加行</span>
+                <span className="ac-detail">+aux↑</span>
+              </div>
+              {canVoiceHaveBareBelowAux(ast, ctxMenu.voice) &&
+                !ctxMenu.voice.auxBelowLines.some((ln) => isBareBelowAuxLine(ast, ctxMenu.voice!, ln)) && (
+                  <div
+                    className="ac-item"
+                    onClick={async () => {
+                      const targetV = ctxMenu.voice!;
+                      const col = ctxMenu.col;
+                      setCtxMenu(null);
+                      const tx = buildEnsureBelowAuxRowTx(content, targetV.line, ast, col, false);
+                      if (tx) {
+                        await commitTransaction(tx);
+                        showToast('已添加下方附加行（同步更新 @lN）', 'success');
+                      }
+                    }}
+                  >
+                    <span>添加下方附加行</span>
+                    <span className="ac-detail">+aux↓</span>
+                  </div>
+                )}
+            </>
+          )}
           <div
             className="ac-item"
             onClick={() => {

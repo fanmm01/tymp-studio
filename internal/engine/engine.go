@@ -93,10 +93,11 @@ type NewScoreSpec struct {
 	Tempo       float64          `json:"tempo"`   // e.g. 120
 	Accu        int              `json:"accu"`    // cols per quarter, default 4
 	Measures    int              `json:"measures"` // ruler width in measures, default 16
-	Harmonies   int              `json:"harmonies"`
-	MelodyOct   int              `json:"melodyOct"`
-	Tuning      [6]string        `json:"tuning"` // empty => standard E2..E4
-	Instruments []NewInstSpec    `json:"instruments"`
+	Harmonies    int           `json:"harmonies"`
+	MelodyOct    int           `json:"melodyOct"`
+	AboveAuxRows int           `json:"aboveAuxRows,omitempty"` // default 1, clamped 1..4 (extensible stacked above-aux rows)
+	Tuning       [6]string     `json:"tuning"`                 // empty => standard E2..E4
+	Instruments  []NewInstSpec `json:"instruments"`
 }
 
 type NewInstSpec struct {
@@ -452,6 +453,13 @@ func GenerateNewScore(spec NewScoreSpec) string {
 	if spec.MelodyOct <= 0 || spec.MelodyOct > 8 {
 		spec.MelodyOct = 4
 	}
+	aboveAux := spec.AboveAuxRows
+	if aboveAux <= 0 {
+		aboveAux = 1
+	}
+	if aboveAux > 4 {
+		aboveAux = 4
+	}
 	std := [6]string{"E2", "A2", "D3", "G3", "B3", "E4"}
 	for i := 0; i < 6; i++ {
 		if strings.TrimSpace(spec.Tuning[i]) == "" {
@@ -518,12 +526,18 @@ func GenerateNewScore(spec NewScoreSpec) string {
 	sb.WriteString(pad("#timestamp:", rulerStr))
 	sb.WriteString(pad(firstHead, ""))
 	sb.WriteString(pad("chords,eg.C,Am,Bmin7:", ""))
-	sb.WriteString(pad("", ""))
+	for a := 0; a < aboveAux; a++ {
+		sb.WriteString(pad("", ""))
+	}
 	sb.WriteString(pad(fmt.Sprintf("/*LV.pitch range of 1st note:*/ >%d", spec.MelodyOct), ""))
+	sb.WriteString(pad("", ""))
 	sb.WriteString(pad("/*lyrics*/", ""))
 	for h := 0; h < spec.Harmonies; h++ {
-		sb.WriteString(pad("", ""))
+		for a := 0; a < aboveAux; a++ {
+			sb.WriteString(pad("", ""))
+		}
 		sb.WriteString(pad("[/*Harmony*/", ""))
+		sb.WriteString(pad("", ""))
 		sb.WriteString(pad("/*lyrics*/", ""))
 	}
 	sb.WriteString(pad("#timestamp:", rulerStr))
@@ -541,7 +555,9 @@ func GenerateNewScore(spec NewScoreSpec) string {
 			name = id
 		}
 		h := fmt.Sprintf("(Accomponiment#%d:%s<%s; >%d", i, id, name, oct)
-		sb.WriteString(pad("", ""))
+		for a := 0; a < aboveAux; a++ {
+			sb.WriteString(pad("", ""))
+		}
 		sb.WriteString(pad(h, ""))
 		sb.WriteString(pad("", ""))
 		if i != 0 && i%5 == 0 {

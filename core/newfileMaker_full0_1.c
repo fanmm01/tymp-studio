@@ -163,12 +163,14 @@ int new_firstLine(FILE *fp, char *keyroot,
     write_timestp(fp, time, RealChaBef, Accuracy);
     write_blankline(fp, 1, firstline_tok, RealChaBef);
     write_blankline(fp, 1, "chords,eg.C,Am,Bmin7:", RealChaBef);
-    write_blankline(fp, 1, "", RealChaBef);   /* 旋律声部前的空行 */
+    write_blankline(fp, 1, "", RealChaBef);   /* 旋律声部上方附加行 */
     write_blankline(fp, 1, "/*LV.pitch range of 1st note:*/ >3", RealChaBef);
+    write_blankline(fp, 1, "", RealChaBef);   /* 旋律声部下方附加行 */
     write_blankline(fp, 1, "/*lirics*/", RealChaBef);
     for (int j = 0; j < numofHarm; j++) {
-        write_blankline(fp, 1, "", RealChaBef);  /* 和声声部前的空行 */
+        write_blankline(fp, 1, "", RealChaBef);  /* 和声声部上方附加行 */
         write_blankline(fp, 1, "[/*Harmony*/", RealChaBef);
+        write_blankline(fp, 1, "", RealChaBef);  /* 和声声部下方附加行 */
         write_blankline(fp, 1, "/*lyrics*/", RealChaBef);
     }
     write_timestp(fp, time, RealChaBef, Accuracy);

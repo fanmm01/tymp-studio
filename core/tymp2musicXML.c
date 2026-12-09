@@ -2631,6 +2631,23 @@ static void apply_line_copy(Ctx *ctx, Row *rows, int nlines, int src,
         if (!row_is_plain_aux_copy(&rows[d], &ctx->gs)) break;
         dn_rows[ndn++] = d;
     }
+    /* 判断源行下方附加行是否受歌词/时间戳/和弦/组尾边界隔离(满足时裸单符号亦属源行下附加行) */
+    int dn_bare_below = 1;
+    if (ndn > 0) {
+        int after_d = src + ndn;
+        if (after_d < nlines) {
+            const Row *ar = &rows[after_d];
+            const char *ah = ar->head ? ar->head : "";
+            while (*ah == ' ' || *ah == '\t') ah++;
+            int is_bar = (*ah == '{' || *ah == '}' ||
+                          ar->role == ROW_LYRIC || ar->role == ROW_CHORD || ar->role == ROW_TIMESTAMP ||
+                          strstr(ar->head ? ar->head : "", "#timestamp") != NULL ||
+                          strstr(ar->head ? ar->head : "", "chords") != NULL ||
+                          strstr(ar->head ? ar->head : "", "liric") != NULL ||
+                          strstr(ar->head ? ar->head : "", "lyric") != NULL);
+            if (!is_bar) dn_bare_below = 0;
+        }
+    }
     ItemList up_its[8], dn_its[8];
     memset(up_its, 0, sizeof(up_its));
     memset(dn_its, 0, sizeof(dn_its));
@@ -2714,6 +2731,8 @@ static void apply_line_copy(Ctx *ctx, Row *rows, int nlines, int src,
             if (ai->col < from_col || ai->col >= end_col) continue;
             if (ai->kind == IT_SEG_BACK && ai->text && !row_has_eq_at(&its, ai->col))
                 apply_segment(ctx, &sub, ai->text, ai->col);
+            else if (dn_bare_below && ai->kind == IT_IGNORE && ai->degree != (int)'>')
+                apply_aux_symbol(ctx, &sub, ai->col, (char)ai->degree, 0);
         }
     }
     /* 源行自身孤立符号(不含显式终止 '-') */
@@ -4208,41 +4227,60 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
             nvrec++;
         }
 
-        /* 机动行绑定:\ 段 → 上方最近数字行(| 段 → 下方最近数字行);均跳过已配对 = 段 */
+        /* 机动行绑定:\ 段 → 上方最近数字行(| 段 → 下方最近数字行);均跳过已配对 = 段;
+         * 专属下附加行(上方紧邻数字行,下方在遇歌词/时间戳/和弦/组尾前无另一数字行)允许裸单符号指向正上方。 */
         for (int a = 0; a < nb; a++) {
-            int above = -1, below = -1;
-            for (int j = a - 1; j >= 0; j--) if (isnum[j] && vof[j] >= 0) { above = j; break; }
-            for (int j = a + 1; j < nb; j++) if (isnum[j] && vof[j] >= 0) { below = j; break; }
-            if (!isnum[a] && below >= 0)
-                scan_hairpins(g->body[a]->music, g->work, 2, ctx.voices[vof[below]].row_no);
+            int above_blk = -1, below_blk = -1, above_back = -1;
+            int ar = g->body[a]->role;
+            for (int j = a - 1; j >= 0; j--) {
+                if (g->body_accomp[j] != g->body_accomp[a]) break;
+                int jr = g->body[j]->role;
+                if (jr == ROW_CHORD || jr == ROW_TIMESTAMP) break;
+                if (above_back < 0 && isnum[j] && vof[j] >= 0) above_back = j;
+                if (jr == ROW_LYRIC) break;
+                if (above_blk < 0 && isnum[j] && vof[j] >= 0) { above_blk = j; break; }
+            }
+            for (int j = a + 1; j < nb; j++) {
+                if (g->body_accomp[j] != g->body_accomp[a]) break;
+                int jr = g->body[j]->role;
+                if (jr == ROW_CHORD || jr == ROW_LYRIC || jr == ROW_TIMESTAMP) break;
+                if (isnum[j] && vof[j] >= 0) { below_blk = j; break; }
+            }
+            int is_bare_below = (!isnum[a] && above_blk >= 0 && below_blk < 0 &&
+                                 ar != ROW_LYRIC && ar != ROW_CHORD && ar != ROW_TIMESTAMP);
+            if (!isnum[a]) {
+                int hp_tgt = is_bare_below ? above_blk : below_blk;
+                if (hp_tgt >= 0)
+                    scan_hairpins(g->body[a]->music, g->work, 2, ctx.voices[vof[hp_tgt]].row_no);
+            }
             for (int k = 0; k < its[a].n; k++) {
                 Item *it = &its[a].it[k];
                 if ((it->kind == IT_SEG_BACK || it->kind == IT_SEG_PIPE) && it->text && it->text[0] == '@') {
-                    int tgt = (it->kind == IT_SEG_BACK) ? above : below;
+                    int tgt = (it->kind == IT_SEG_BACK) ? above_back : below_blk;
                     if (tgt >= 0) apply_segment(&ctx, &ctx.voices[vof[tgt]], it->text, it->col);
                     continue;
                 }
                 if (it->kind == IT_SEG_BACK) {
-                    /* 修复:检查 !row_has_eq_at(&its[above], it->col) 防止替换 = 后重复注入 */
-                    if (above >= 0 && it->text && !row_has_eq_at(&its[above], it->col)) {
+                    /* 修复:检查 !row_has_eq_at(&its[above_back], it->col) 防止替换 = 后重复注入 */
+                    if (above_back >= 0 && it->text && !row_has_eq_at(&its[above_back], it->col)) {
                         if (g_verbose)
                             fprintf(stderr, "  段: L%d 的 \\段(列%d)→ 应用至 L%d: [%.40s]\n",
-                                    g->body[a]->lineno, it->col, g->body[above]->lineno, it->text);
-                        apply_segment(&ctx, &ctx.voices[vof[above]], it->text, it->col);
+                                    g->body[a]->lineno, it->col, g->body[above_back]->lineno, it->text);
+                        apply_segment(&ctx, &ctx.voices[vof[above_back]], it->text, it->col);
                     }
                     continue;
                 }
                 if (it->kind == IT_SEG_PIPE) {
-                    if (below >= 0 && it->text && !row_has_eq_at(&its[below], it->col))
-                        apply_segment(&ctx, &ctx.voices[vof[below]], it->text, it->col);
+                    if (below_blk >= 0 && it->text && !row_has_eq_at(&its[below_blk], it->col))
+                        apply_segment(&ctx, &ctx.voices[vof[below_blk]], it->text, it->col);
                 } else if (it->kind == IT_IGNORE) {
                     /* 数字行自身孤立 '-' 是显式终止记号,不得再作为降号施加给前一音 */
                     if (isnum[a] && it->degree == (int)'-') continue;
                     if (it->degree == (int)'>') continue;
-                    int tgt = isnum[a] ? a : below;
+                    int tgt = isnum[a] ? a : (is_bare_below ? above_blk : below_blk);
                     if (g_verbose)
-                        fprintf(stderr, "DBG 孤立符号 %c@%d 行%d(tgt=%d isnum=%d)\n",
-                                (char)it->degree, it->col, a, tgt, isnum[a]);
+                        fprintf(stderr, "DBG 孤立符号 %c@%d 行%d(tgt=%d isnum=%d bare_below=%d)\n",
+                                (char)it->degree, it->col, a, tgt, isnum[a], is_bare_below);
                     if (tgt >= 0 && vof[tgt] >= 0)
                         apply_aux_symbol(&ctx, &ctx.voices[vof[tgt]], it->col, (char)it->degree, isnum[a]);
                 }
@@ -4345,16 +4383,24 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
                     } else if (it->kind == IT_IGNORE) has_aux_sym = 1;
                 }
                 rr->role = (has_pipe_seg || has_back_seg || has_aux_sym) ? ROW_AUX : ROW_BLANK;
-                if (has_back_seg && !has_pipe_seg && !has_aux_sym) {
-                    for (int j = i - 1; j >= 0; j--) {
-                        if (g->body[j]->role == ROW_CHORD || g->body[j]->role == ROW_TIMESTAMP) break;
-                        if (isnum[j] && vof[j] >= 0) { rr->owner_voice_idx = vof[j]; break; }
-                    }
-                } else {
-                    for (int j = i + 1; j < nb; j++) {
-                        if (g->body[j]->role == ROW_CHORD || g->body[j]->role == ROW_TIMESTAMP) break;
-                        if (isnum[j] && vof[j] >= 0) { rr->owner_voice_idx = vof[j]; break; }
-                    }
+                int below_num = -1, above_num = -1;
+                for (int j = i + 1; j < nb; j++) {
+                    if (g->body_accomp[j] != g->body_accomp[i]) break;
+                    int jr = g->body[j]->role;
+                    if (jr == ROW_CHORD || jr == ROW_LYRIC || jr == ROW_TIMESTAMP) break;
+                    if (isnum[j] && vof[j] >= 0) { below_num = j; break; }
+                }
+                for (int j = i - 1; j >= 0; j--) {
+                    if (g->body_accomp[j] != g->body_accomp[i]) break;
+                    int jr = g->body[j]->role;
+                    if (jr == ROW_CHORD || jr == ROW_LYRIC || jr == ROW_TIMESTAMP) break;
+                    if (isnum[j] && vof[j] >= 0) { above_num = j; break; }
+                }
+                if ((below_num < 0 && above_num >= 0 && !has_pipe_seg) ||
+                    (has_back_seg && !has_pipe_seg && !has_aux_sym && above_num >= 0)) {
+                    rr->owner_voice_idx = vof[above_num];
+                } else if (below_num >= 0) {
+                    rr->owner_voice_idx = vof[below_num];
                 }
             }
             if (!isnum[i] || vof[i] < 0) continue;
@@ -4363,17 +4409,36 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
                 int ur = g->body[u]->role;
                 if (isnum[u] || ur == ROW_CHORD || ur == ROW_LYRIC || ur == ROW_TIMESTAMP) break;
                 if (g->body_accomp[u] != g->body_accomp[i]) break;
+                int u_back = 0, u_pipe = 0, u_sym = 0;
+                for (int k = 0; k < its[u].n; k++) {
+                    if (its[u].it[k].kind == IT_SEG_BACK) u_back = 1;
+                    else if (its[u].it[k].kind == IT_SEG_PIPE) u_pipe = 1;
+                    else if (its[u].it[k].kind == IT_IGNORE) u_sym = 1;
+                }
+                if (u_back && !u_pipe && !u_sym) break;
                 vv->aux_above[vv->n_aux_above++] = g->body[u]->lineno;
             }
-            for (int d = i + 1; d < nb && vv->n_aux_below < 32; d++) {
-                int dr = g->body[d]->role;
-                if (isnum[d] || dr == ROW_CHORD || dr == ROW_LYRIC || dr == ROW_TIMESTAMP) break;
-                if (g->body_accomp[d] != g->body_accomp[i]) break;
-                int only_back = 0;
-                for (int k = 0; k < its[d].n; k++)
-                    if (its[d].it[k].kind == IT_SEG_BACK) only_back = 1;
-                if (!only_back) break;
-                vv->aux_below[vv->n_aux_below++] = g->body[d]->lineno;
+            int d_end = i + 1;
+            int hit_next_num = 0;
+            for (; d_end < nb; d_end++) {
+                int dr = g->body[d_end]->role;
+                if (g->body_accomp[d_end] != g->body_accomp[i]) break;
+                if (isnum[d_end]) { hit_next_num = 1; break; }
+                if (dr == ROW_CHORD || dr == ROW_LYRIC || dr == ROW_TIMESTAMP) break;
+            }
+            for (int d = i + 1; d < d_end && vv->n_aux_below < 32; d++) {
+                int has_pipe = 0, has_back = 0;
+                for (int k = 0; k < its[d].n; k++) {
+                    if (its[d].it[k].kind == IT_SEG_PIPE) has_pipe = 1;
+                    else if (its[d].it[k].kind == IT_SEG_BACK) has_back = 1;
+                }
+                if (!hit_next_num) {
+                    if (has_pipe) break;
+                    vv->aux_below[vv->n_aux_below++] = g->body[d]->lineno;
+                } else {
+                    if (!has_back) break;
+                    vv->aux_below[vv->n_aux_below++] = g->body[d]->lineno;
+                }
             }
         }
 
@@ -5687,7 +5752,7 @@ int tymp_emit_json_ast_stream(const TympParsedView *view, FILE *out) {
                     int next_is_lyr = (ri + 1 < view->nlines &&
                                        view->rows[ri + 1].lineno < h_hi &&
                                        view->rows[ri + 1].role == ROW_LYRIC &&
-                                       (ri == 0 || !is_slot[ri - 1]));
+                                       (ri == 0 || (!is_slot[ri - 1] && view->rows[ri - 1].role != ROW_NUMERIC)));
                     if (has_lv || next_is_lyr) is_slot[ri] = 1;
                 }
             }
@@ -5768,14 +5833,32 @@ int tymp_emit_json_ast_stream(const TympParsedView *view, FILE *out) {
                 const char *clef = (kind != INS_PITCHED) ? "percussion" : (voice_uses_bass_clef(&tmpv) ? "F" : "G");
 
                 int aux_up[8], n_au = 0;
-                for (int k = ri - 1; k >= 0 && n_au < 4; k--) {
+                for (int k = ri - 1; k >= 0 && n_au < 8; k--) {
                     const Row *ar = &view->rows[k];
                     if (ar->lineno <= h_lo) break;
                     if (gi->accomp_split_line > 0 && in_acc && ar->lineno <= gi->accomp_split_line) break;
                     if (is_slot[k] || ar->role != ROW_BLANK) break;
-                    /* 若上面还有紧邻槽位，则跳过属于上一槽位的下机动行（仅保留最近一行给当前槽） */
-                    if (k > 0 && is_slot[k - 1] && n_au > 0) break;
                     aux_up[n_au++] = ar->lineno;
+                }
+                int aux_dn[8], n_ad = 0;
+                {
+                    int hit_next_voice = 0;
+                    int k_end = ri + 1;
+                    for (; k_end < view->nlines; k_end++) {
+                        const Row *dr = &view->rows[k_end];
+                        if (dr->lineno >= h_hi) break;
+                        if (gi->accomp_split_line > 0 && !in_acc && dr->lineno >= gi->accomp_split_line) break;
+                        if (is_slot[k_end] || dr->role == ROW_NUMERIC) { hit_next_voice = 1; break; }
+                        if (dr->role == ROW_LYRIC || dr->role == ROW_CHORD || dr->role == ROW_TIMESTAMP) break;
+                    }
+                    if (!hit_next_voice) {
+                        for (int k = ri + 1; k < k_end && n_ad < 8; k++) {
+                            const Row *dr = &view->rows[k];
+                            if (dr->role == ROW_BLANK || dr->role == ROW_AUX) {
+                                aux_dn[n_ad++] = dr->lineno;
+                            }
+                        }
+                    }
                 }
                 int lyr_dn[4], n_ld = 0;
                 if (!s_acc) {
@@ -5783,9 +5866,9 @@ int tymp_emit_json_ast_stream(const TympParsedView *view, FILE *out) {
                         const Row *lr = &view->rows[k];
                         if (lr->lineno >= h_hi) break;
                         if (gi->accomp_split_line > 0 && lr->lineno >= gi->accomp_split_line) break;
-                        if (is_slot[k]) break;
+                        if (is_slot[k] || lr->role == ROW_NUMERIC) break;
                         if (lr->role == ROW_LYRIC) { lyr_dn[n_ld++] = lr->lineno; break; }
-                        if (lr->role != ROW_BLANK) break;
+                        if (lr->role != ROW_BLANK && lr->role != ROW_AUX) break;
                     }
                 }
 
@@ -5807,7 +5890,9 @@ int tymp_emit_json_ast_stream(const TympParsedView *view, FILE *out) {
                         prog, kind, unp, clef, tr_c, oct_base);
                 fputs(",\"auxAboveLines\":[", out);
                 for (int a = 0; a < n_au; a++) fprintf(out, "%s%d", a ? "," : "", aux_up[a]);
-                fputs("],\"auxBelowLines\":[],\"lyricLines\":[", out);
+                fputs("],\"auxBelowLines\":[", out);
+                for (int a = 0; a < n_ad; a++) fprintf(out, "%s%d", a ? "," : "", aux_dn[a]);
+                fputs("],\"lyricLines\":[", out);
                 for (int a = 0; a < n_ld; a++) fprintf(out, "%s%d", a ? "," : "", lyr_dn[a]);
                 fputs("],\"notes\":[]}", out);
             }

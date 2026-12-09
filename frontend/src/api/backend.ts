@@ -154,6 +154,8 @@ export function generateNewScoreText(rawSpec: Record<string, unknown>): string {
   const measures = Math.max(1, Number(rawSpec.measures) || 16);
   const harmonies = Math.max(0, Number(rawSpec.harmonies) || 0);
   const melodyOct = Number(rawSpec.melodyOct) > 0 && Number(rawSpec.melodyOct) <= 8 ? Number(rawSpec.melodyOct) : 4;
+  const rawAbove = Number(rawSpec.aboveAuxRows);
+  const aboveAuxRows = Number.isFinite(rawAbove) && rawAbove >= 1 ? Math.min(4, Math.floor(rawAbove)) : 1;
   const stdTuning = ['E2', 'A2', 'D3', 'G3', 'B3', 'E4'];
   const rawTuning = Array.isArray(rawSpec.tuning) ? rawSpec.tuning : [];
   const tuning = stdTuning.map((d, i) => String(rawTuning[i] || '').trim() || d);
@@ -192,12 +194,14 @@ export function generateNewScoreText(rawSpec: Record<string, unknown>): string {
   out += pad('#timestamp:', ruler);
   out += pad(firstHead, '');
   out += pad('chords,eg.C,Am,Bmin7:', '');
-  out += pad('', '');
+  for (let a = 0; a < aboveAuxRows; a++) out += pad('', '');
   out += pad(`/*LV.pitch range of 1st note:*/ >${melodyOct}`, '');
+  out += pad('', '');
   out += pad('/*lyrics*/', '');
   for (let h = 0; h < harmonies; h++) {
-    out += pad('', '');
+    for (let a = 0; a < aboveAuxRows; a++) out += pad('', '');
     out += pad('[/*Harmony*/', '');
+    out += pad('', '');
     out += pad('/*lyrics*/', '');
   }
   out += pad('#timestamp:', ruler);
@@ -205,7 +209,7 @@ export function generateNewScoreText(rawSpec: Record<string, unknown>): string {
     const oct = ins.octave && ins.octave > 0 ? ins.octave : 4;
     const id = ins.id || `INST${i + 1}`;
     const name = ins.name || id;
-    out += pad('', '');
+    for (let a = 0; a < aboveAuxRows; a++) out += pad('', '');
     out += pad(`(Accomponiment#${i}:${id}<${name}; >${oct}`, '');
     out += pad('', '');
     if (i !== 0 && i % 5 === 0) out += pad('#timestamp:', ruler);
