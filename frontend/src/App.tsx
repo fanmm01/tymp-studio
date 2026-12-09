@@ -28,6 +28,7 @@ import { MobileNotationKeypad } from './components/MobileNotationKeypad';
 import { LoginScreen, StudioModals } from './components/Modals';
 import { RawSplitPane } from './components/RawSplitPane';
 import { TopBar } from './components/TopBar';
+import { noteSourceCol } from './editor/auxTransaction';
 import { colToMeasureBeat } from './editor/beatNavigation';
 import { selectionStats } from './editor/selectionModel';
 import { usePanelSizes } from './hooks/usePanelSizes';
@@ -387,7 +388,7 @@ const StudioInner: React.FC = () => {
   const curVoice = ast?.voices?.find((v) => v.line === caret.line);
   const workIdx = curVoice?.workIdx ?? 0;
   const mb = colToMeasureBeat(ast, workIdx, caret.col);
-  const curNote = curVoice?.notes?.find((n) => n.col === caret.col && !n.isRest);
+  const curNote = curVoice?.notes?.find((n) => !n.isRest && noteSourceCol(n) === caret.col);
   const diagCount = ast?.diagnostics?.length ?? 0;
   const realVoiceCount = (ast?.voices ?? []).filter((v) => !v.isEmpty).length;
   const emptyVoiceCount = (ast?.voices ?? []).filter((v) => v.isEmpty).length;
@@ -704,7 +705,7 @@ const StudioInner: React.FC = () => {
           {curNote && (
             <span className="status-item" style={{ color: 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
               {curNote.step}
-              {curNote.alter === 1 ? '♯' : curNote.alter === -1 ? '♭' : ''}
+              {curNote.alter >= 2 ? '𝄪' : curNote.alter === 1 ? '♯' : curNote.alter === -1 ? '♭' : curNote.alter <= -2 ? '𝄫' : ''}
               {curNote.octave} (MIDI {curNote.midi}
               {curNote.lyric ? ` · 「${curNote.lyric}」` : ''})
             </span>

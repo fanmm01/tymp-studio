@@ -1278,12 +1278,13 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                     } else p++;
                 }
             } else if (it->degree == 200 || it->degree == 201) {
-                /* % / %% 连音组(含用户确认 A3):
-                 * - %% = 8 列窗口(头宽 2,pct=2);
-                 * - 单 % 默认 4 列(头宽 1,pct=1);若紧跟 5~7 个连续音符(%12345/%1234543)
-                 *   则按 rule_0_3.txt:130 / rule.md:242 扩展为 8 列窗口(pct=1)。
-                 * 成员支持 1..8、0 休止、{..} 柱式、绝对音字母与 %% 内标记;
-                 * 成员自带后缀宽度(suffix_pad)不挤出组末成员(%2+34 完整收齐 3 音)。 */
+                /* % / %% 连音组(硬上限规范):
+                 * - %% = 8 列硬窗口 [c0, c0+8) (头宽 2, pct=2);
+                 * - 单 % 默认 4 列硬窗口 [c0, c0+4) (头宽 1, pct=1, 1 拍三连音);
+                 *   仅当严格落在 [c0+1, c0+8) 内的紧邻连续音符达到 5~7 个时,
+                 *   扩展为 8 列硬窗口 [c0, c0+8) (2 拍 5/6/7 连音);
+                 * - 严禁因行内后缀顺延撑破窗口:从第 9 个位置(col >= c0+8)起
+                 *   一律不再属于该连音组,4 格窗口同样在第 5 格(col >= c0+4)截断。 */
                 int is_dbl = (it->degree == 201);
                 int c0 = it->col;
                 int span_t = is_dbl ? 8 : 4;
@@ -1291,6 +1292,7 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                     int consec = 0, prev_end = it->end;
                     for (int t = i + 1; t < items->n && consec < 7; t++) {
                         Item *nx = &items->it[t];
+                        if (nx->col >= c0 + 8) break;
                         if (nx->col != prev_end) break;
                         int ok = (nx->kind == IT_NOTE && ((nx->degree >= 1 && nx->degree <= 8) ||
                                   nx->degree == 300 || nx->degree == 100)) ||
@@ -1303,10 +1305,9 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                 }
                 int idxs[64]; int nid = 0;
                 int j = i + 1;
-                int suffix_pad = 0;
                 int max_members = span_t - (is_dbl ? 2 : 1);
                 while (j < items->n && nid < 64 &&
-                       items->it[j].col < c0 + span_t + suffix_pad) {
+                       items->it[j].col < c0 + span_t) {
                     Item *nx = &items->it[j];
                     if ((nx->kind == IT_NOTE && ((nx->degree >= 1 && nx->degree <= 8) ||
                          nx->degree == 300 || nx->degree == 100)) ||
@@ -1314,9 +1315,6 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                         (is_dbl && nx->kind == IT_MARK)) {
                         if (nid >= max_members) break;
                         idxs[nid++] = j;
-                        int w_item = (nx->end > nx->col) ? (nx->end - nx->col) : 1;
-                        if (w_item > 1 && nx->kind == IT_NOTE && nx->degree >= 1 && nx->degree <= 8)
-                            suffix_pad += (w_item - 1);
                     } else if (nx->kind != IT_IGNORE) break;
                     j++;
                 }
@@ -1426,6 +1424,7 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                         v->notes[k2].tm_actual = tm_a2;
                         v->notes[k2].tm_normal = tm_n2;
                         v->notes[k2].pct = pct_tag;
+                        v->notes[k2].src_col_plus1 = nx->col + 1;
                         if (tm_a2 > 0 && !v->notes[k2].is_chord) {
                             if (q == 0) v->notes[k2].tuplet_pos |= 1;
                             if (q == nid - 1) v->notes[k2].tuplet_pos |= 2;
@@ -1463,6 +1462,7 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                     extn.dur_num = 0; extn.dur_den = 0;
                     extn.grp_id = 0; extn.grp_ord = 0;
                     extn.pct = 0;
+                    extn.src_col_plus1 = -1;
                     extn.tie_start = 0; extn.tie_stop = 1;
                     extn.is_chord = 0;
                     voice_push(v, extn);
@@ -1487,8 +1487,10 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                 calc_exact_tm(cols, n, tcols, &tm_act2, &tm_nrm2);
                 int gid2 = next_grp_id();
                 int k = 0;
-                for (const char *p = it->text ? it->text : ""; *p && k < n; ) {
+                const char *btext = it->text ? it->text : "";
+                for (const char *p = btext; *p && k < n; ) {
                     int b4 = v->n;
+                    int mem_src_col = it->col + 1 + it->shift + (int)(p - btext);
                     if (*p == '{') {
                         p++;
                         int first_c = 1;
@@ -1557,6 +1559,7 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                         v->notes[z].type_cols = tcols;
                         v->notes[z].tm_actual = tm_act2;
                         v->notes[z].tm_normal = tm_nrm2;
+                        v->notes[z].src_col_plus1 = mem_src_col + 1;
                         if (tm_act2 > 0 && !v->notes[z].is_chord) {
                             if (k == 0) v->notes[z].tuplet_pos |= 1;
                             if (k == n - 1) v->notes[z].tuplet_pos |= 2;
@@ -2314,9 +2317,32 @@ static void apply_aux_note(Note *nt, char sym) {
     }
 }
 
+static int note_src_col(const Note *nt) {
+    if (!nt) return -1;
+    if (nt->src_col_plus1 < 0) return -1;
+    if (nt->src_col_plus1 > 0) return nt->src_col_plus1 - 1;
+    return nt->col;
+}
+
+static void sync_tied_extension(Voice *v, int k) {
+    if (!v || k < 0 || k + 1 >= v->n) return;
+    Note *src = &v->notes[k];
+    Note *dst = &v->notes[k + 1];
+    if (src->tie_start && dst->tie_stop && dst->src_col_plus1 < 0 &&
+        !dst->is_rest && dst->source_degree == src->source_degree) {
+        dst->step = src->step;
+        dst->alter = src->alter;
+        dst->octave = src->octave;
+        dst->src_sym = src->src_sym;
+        dst->extra_oct = src->extra_oct;
+        dst->src_acc = src->src_acc;
+        dst->src_fixed_alter = src->src_fixed_alter;
+    }
+}
+
 /* 机动符号施加后:从 from 起重走锚点链,使符号效果进入后续音的解析
  * (修复:①首音前有休止时不抹掉首音机动八度;②使用每音固定变音快照 src_fixed_alter;
- * ③保留同向叠置 extra_oct;④尊重谱内 >N 重置标记 src_oct_base)。 */
+ * ③保留同向叠置 extra_oct;④尊重谱内 >N 重置标记 src_oct_base;⑤延音片继承前音音高)。 */
 static void rechain_voice(Ctx *ctx, Voice *v, int from) {
     const GroupState *gs = &ctx->gs;
     if (!v || from < 0 || from >= v->n) return;
@@ -2343,6 +2369,20 @@ static void rechain_voice(Ctx *ctx, Voice *v, int from) {
     for (int k = from; k < v->n; k++) {
         Note *nt = &v->notes[k];
         if (nt->is_rest) continue;
+        if (nt->tie_stop && nt->src_col_plus1 < 0) {
+            for (int p = k - 1; p >= 0; p--) {
+                if (!v->notes[p].is_rest && !v->notes[p].is_chord) {
+                    nt->step = v->notes[p].step;
+                    nt->alter = v->notes[p].alter;
+                    nt->octave = v->notes[p].octave;
+                    break;
+                }
+            }
+            v->anchor_step = nt->step;
+            v->anchor_oct = nt->octave;
+            v->has_anchor = 1;
+            continue;
+        }
         if (nt->src_oct_base > 0) {
             v->octave_base = nt->src_oct_base;
             v->anchor_step = nt->step;
@@ -2368,26 +2408,40 @@ static void rechain_voice(Ctx *ctx, Voice *v, int from) {
 }
 
 /* 对一个音符施加机动符号。back=1:后缀语义(作用于 col 之前最近的音,
- * 本行孤立符号 . * ' + - ~ 均为后缀);back=0:机动行语义(组感知寻址——
- * 符号列落在连音组窗口内时按成员偏移取成员;窗口外同列/下一音回退)。 */
+ * 本行孤立符号 . * ' + - ~ 均为后缀);back=0:机动行语义(优先按 src_col 精确命中,
+ * 兼容含行内后缀的连音组与 [...] 等分;无精确命中时再做窗口偏移与下一音回退)。 */
 static void apply_aux_symbol(Ctx *ctx, Voice *v, int col, char sym, int back) {
     if (!v) return;
     if (back) {
         for (int k = v->n - 1; k >= 0; k--) {
             if (v->notes[k].is_rest || v->notes[k].is_chord) continue;
-            if (v->notes[k].col <= col) {
+            int sc = note_src_col(&v->notes[k]);
+            if (sc >= 0 && sc <= col) {
                 apply_aux_note(&v->notes[k], sym);
+                sync_tied_extension(v, k);
                 rechain_voice(ctx, v, k);
                 return;
             }
         }
         return;
     }
+    /* Pass 1: 源码列精确命中(普通音、%/%% 连音含后缀成员、[...] 成员均可 100% 精准对应) */
+    for (int k = 0; k < v->n; k++) {
+        if (v->notes[k].is_rest || v->notes[k].is_chord) continue;
+        int sc = note_src_col(&v->notes[k]);
+        if (sc == col) {
+            apply_aux_note(&v->notes[k], sym);
+            sync_tied_extension(v, k);
+            rechain_voice(ctx, v, k);
+            return;
+        }
+    }
+    /* Pass 2: 兼容无显式 src_col 的连音组窗口偏移寻址 */
     for (int k = 0; k < v->n; k++) {
         Note *g0 = &v->notes[k];
         if (g0->is_rest || g0->is_chord || g0->dur_tick <= 0 || g0->dur <= 1) continue;
+        if (g0->src_col_plus1 > 0) continue;
         if (col < g0->col || col >= g0->col + g0->dur) continue;
-        /* 成员序 = 符号列 − 组首列 − 组头宽(单%占1列,双%%占2列) */
         int hw = (g0->pct == 2) ? 2 : 1;
         int idx = col - g0->col - hw, m = k;
         while (m < v->n && v->notes[m].col == g0->col && v->notes[m].dur_tick > 0 && idx > 0) {
@@ -2395,23 +2449,27 @@ static void apply_aux_symbol(Ctx *ctx, Voice *v, int col, char sym, int back) {
         }
         if (m < v->n && v->notes[m].col == g0->col && v->notes[m].dur_tick > 0 && idx == 0) {
             apply_aux_note(&v->notes[m], sym);
+            sync_tied_extension(v, m);
             rechain_voice(ctx, v, m);
             return;
         }
-        /* 成员寻址失败(符号在组头列/窗口空隙):落入常规回退,不再吞掉 */
         break;
     }
+    /* Pass 3: 常规后音回退 */
     int best = -1;
     for (int k = 0; k < v->n; k++) {
         if (v->notes[k].is_rest || v->notes[k].is_chord) continue;
-        if (v->notes[k].col == col) { best = k; break; }
-        if (v->notes[k].col > col && best < 0) best = k;
+        int sc = note_src_col(&v->notes[k]);
+        if (sc < 0) sc = v->notes[k].col;
+        if (sc == col) { best = k; break; }
+        if (sc > col && best < 0) best = k;
     }
     if (best < 0) return;
     if (g_verbose)
         fprintf(stderr, "DBG apply %c@%d → note[%d] %c%d\n",
                 sym, col, best, v->notes[best].step, v->notes[best].octave);
     apply_aux_note(&v->notes[best], sym);
+    sync_tied_extension(v, best);
     rechain_voice(ctx, v, best);
 }
 
@@ -2486,7 +2544,20 @@ static void apply_segment(Ctx *ctx, Voice *v, const char *text, int base_col) {
                     break;
                 }
             } else {
-                apply_aux_symbol(ctx, v, it->col, (char)it->degree, 0);
+                int target_col = it->col;
+                /* 单独符号段(如 |- 或 \-\)写在目标音正上/正下方时,首列为 base_col,
+                 * 若 base_col 恰有音符而 content_base 无精确音符,优先对齐 base_col */
+                if (its.n == 1 && it->col == content_base) {
+                    int has_at_base = 0, has_at_content = 0;
+                    for (int q = 0; q < v->n; q++) {
+                        if (v->notes[q].is_rest || v->notes[q].is_chord) continue;
+                        int sc = note_src_col(&v->notes[q]);
+                        if (sc == base_col) has_at_base = 1;
+                        if (sc == content_base) has_at_content = 1;
+                    }
+                    if (has_at_base && !has_at_content) target_col = base_col;
+                }
+                apply_aux_symbol(ctx, v, target_col, (char)it->degree, 0);
             }
         }
     }
@@ -5550,12 +5621,12 @@ int tymp_emit_json_ast_stream(const TympParsedView *view, FILE *out) {
                     }
                 }
             }
-            fprintf(out, "{\"col\":%d,\"dur\":%d,\"durNum\":%d,\"durDen\":%d,\"grpId\":%d,\"grpOrd\":%d,"
+            fprintf(out, "{\"col\":%d,\"srcCol\":%d,\"dur\":%d,\"durNum\":%d,\"durDen\":%d,\"grpId\":%d,\"grpOrd\":%d,"
                          "\"step\":\"%c\",\"alter\":%d,\"octave\":%d,\"midi\":%d,\"degree\":%d,"
                          "\"isRest\":%s,\"isChord\":%s,\"noLyric\":%s,\"pct\":%d,\"tmActual\":%d,\"tmNormal\":%d,"
                          "\"tupletPos\":%d,\"tieStart\":%s,\"tieStop\":%s,\"tieLyric\":%s,\"lyricSlot\":%d,"
                          "\"originKind\":%d,\"srcLine\":%d,\"srcSym\":%d,\"extraOct\":%d,\"lyric\":",
-                    nt->col, nt->dur, dnum, dden, nt->grp_id, nt->grp_ord,
+                    nt->col, note_src_col(nt), nt->dur, dnum, dden, nt->grp_id, nt->grp_ord,
                     (nt->step >= 'A' && nt->step <= 'G') ? nt->step : 'C',
                     nt->alter, nt->octave, midi, nt->source_degree,
                     nt->is_rest ? "true" : "false", nt->is_chord ? "true" : "false",

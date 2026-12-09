@@ -60,9 +60,12 @@ type AstVoice struct {
 
 type AstNote struct {
 	Col       int     `json:"col"`
+	SrcCol    int     `json:"srcCol"`
 	Dur       int     `json:"dur"`
 	DurNum    int     `json:"durNum"`
 	DurDen    int     `json:"durDen"`
+	GrpID     int     `json:"grpId"`
+	GrpOrd    int     `json:"grpOrd"`
 	Step      string  `json:"step"`
 	Alter     int     `json:"alter"`
 	Octave    int     `json:"octave"`
@@ -76,6 +79,119 @@ type AstNote struct {
 	TieStop   bool    `json:"tieStop"`
 	TieLyric  bool    `json:"tieLyric"`
 	Lyric     *string `json:"lyric"`
+}
+
+type noteSpan struct {
+	nt        AstNote
+	startColF float64
+	endColF   float64
+}
+
+func computeNoteSpans(notes []AstNote) []noteSpan {
+	const tickPerCol = 15.0
+	type indexed struct {
+		nt  AstNote
+		idx int
+	}
+	ord := make([]indexed, len(notes))
+	for i, n := range notes {
+		ord[i] = indexed{nt: n, idx: i}
+	}
+	sort.SliceStable(ord, func(i, j int) bool {
+		a, b := ord[i].nt, ord[j].nt
+		if a.Col != b.Col {
+			return a.Col < b.Col
+		}
+		if a.GrpID != b.GrpID && a.GrpID > 0 && b.GrpID > 0 {
+			return a.GrpID < b.GrpID
+		}
+		if a.GrpID == b.GrpID && a.GrpID > 0 && a.GrpOrd != b.GrpOrd {
+			return a.GrpOrd < b.GrpOrd
+		}
+		if a.IsChord != b.IsChord {
+			return !a.IsChord && b.IsChord
+		}
+		return ord[i].idx < ord[j].idx
+	})
+
+	out := make([]noteSpan, 0, len(ord))
+	curGid := 0
+	grpBase := 0.0
+	grpAccNum := 0.0
+	grpDen := 1.0
+	grpPrevEnd := 0.0
+	anchorStart := 0.0
+	anchorEnd := tickPerCol
+	hasAnchor := false
+
+	for _, item := range ord {
+		n := item.nt
+		var startTick, endTick float64
+		if n.IsChord && hasAnchor {
+			startTick = anchorStart
+			endTick = anchorEnd
+		} else {
+			hasFrac := n.DurNum > 0 && n.DurDen > 0
+			dnum := float64(n.DurNum)
+			dden := float64(n.DurDen)
+			if !hasFrac {
+				d := n.Dur
+				if d < 1 {
+					d = 1
+				}
+				dnum = float64(d) * tickPerCol
+				dden = 1.0
+			}
+			if n.GrpID > 0 {
+				if n.GrpID != curGid {
+					curGid = n.GrpID
+					grpBase = float64(n.Col) * tickPerCol
+					grpAccNum = 0
+					grpDen = dden
+					grpPrevEnd = grpBase
+				}
+				if dden == grpDen {
+					grpAccNum += dnum
+					newEnd := grpBase + grpAccNum/grpDen
+					startTick = grpPrevEnd
+					endTick = newEnd
+					grpPrevEnd = newEnd
+				} else {
+					startTick = grpPrevEnd
+					endTick = startTick + dnum/dden
+					grpPrevEnd = endTick
+				}
+			} else {
+				curGid = 0
+				startTick = float64(n.Col) * tickPerCol
+				endTick = startTick + dnum/dden
+			}
+			if endTick <= startTick {
+				endTick = startTick + 1.0
+			}
+			anchorStart = startTick
+			anchorEnd = endTick
+			hasAnchor = true
+		}
+		out = append(out, noteSpan{
+			nt:        n,
+			startColF: startTick / tickPerCol,
+			endColF:   endTick / tickPerCol,
+		})
+	}
+	return out
+}
+
+func activeSegAtCol(segs []AstTimeSeg, col int) AstTimeSeg {
+	chosen := segs[0]
+	for _, s := range segs {
+		if s.StartCol <= col {
+			chosen = s
+		} else {
+			break
+		}
+	}
+	return chosen
 }
 
 type AstChord struct {
@@ -244,14 +360,10 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 		voices = append(voices, AstVoice{ID: "P0", NameZh: "旋律"})
 	}
 
-	// Sort each voice notes by (col, isChord)
+	// Precompute exact fractional note spans per voice (handles tuplets / subdivisions identically to AudioEngine)
+	voiceSpans := make([][]noteSpan, len(voices))
 	for vi := range voices {
-		sort.SliceStable(voices[vi].Notes, func(i, j int) bool {
-			if voices[vi].Notes[i].Col != voices[vi].Notes[j].Col {
-				return voices[vi].Notes[i].Col < voices[vi].Notes[j].Col
-			}
-			return !voices[vi].Notes[i].IsChord && voices[vi].Notes[j].IsChord
-		})
+		voiceSpans[vi] = computeNoteSpans(voices[vi].Notes)
 	}
 
 	totalMeasures := w.MaxMeasure
@@ -276,7 +388,6 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 	if opts.ShowChords {
 		sysH += chordRowH
 	}
-	rootSI := keyRootStepIdx(seg.Fifths)
 
 	var pages []string
 	var cur strings.Builder
@@ -458,25 +569,50 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 			}
 
 			// Render non-chord notes inside [cLo, cHi)
-			type ulSpan struct{ x1, x2 float64; lines int; beat int }
+			type ulSpan struct {
+				x1, x2 float64
+				lines  int
+				beat   int
+				grpID  int
+			}
+			type tupletBrk struct {
+				tmActual int
+				count    int
+				x1, x2   float64
+				topY     float64
+			}
 			var uls []ulSpan
-			for _, nt := range v.Notes {
-				if nt.IsChord || nt.Col >= cHi || nt.Col+nt.Dur <= cLo {
+			tupletMap := map[int]*tupletBrk{}
+			var tupletOrder []int
+
+			for _, sp := range voiceSpans[vi] {
+				nt := sp.nt
+				if nt.IsChord || sp.startColF >= float64(cHi)-1e-6 || sp.endColF <= float64(cLo)+1e-6 {
 					continue
 				}
-				visCol := nt.Col
-				visDur := nt.Dur
-				if visCol < cLo {
-					visDur -= (cLo - visCol)
-					visCol = cLo
+				visStartF := sp.startColF
+				visEndF := sp.endColF
+				if visStartF < float64(cLo) {
+					visStartF = float64(cLo)
 				}
-				if visCol+visDur > cHi {
-					visDur = cHi - visCol
+				if visEndF > float64(cHi) {
+					visEndF = float64(cHi)
 				}
-				if visDur <= 0 {
+				visDurF := visEndF - visStartF
+				if visDurF <= 1e-6 {
 					continue
 				}
-				nx := sysX + float64(visCol-cLo)*colW + math.Max(4, colW*0.42)
+
+				isFracGrp := nt.GrpID > 0 && (nt.TmActual > 0 || nt.DurDen > 1)
+				var nx float64
+				if isFracGrp {
+					nx = sysX + (visStartF-float64(cLo))*colW + (visDurF*colW)*0.5
+				} else {
+					nx = sysX + (visStartF-float64(cLo))*colW + math.Max(4, colW*0.42)
+				}
+
+				curSeg := activeSegAtCol(workSegs, nt.Col)
+				curRootSI := keyRootStepIdx(curSeg.Fifths)
 
 				// Movable-do digit & relative octave dots (C4-centered in key)
 				dig := "0"
@@ -484,75 +620,88 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 				accStr := ""
 				if !nt.IsRest {
 					si := stepIdx(nt.Step)
-					solm := ((si - rootSI) % 7 + 7) % 7 + 1
+					solm := ((si-curRootSI)%7+7)%7 + 1
 					dig = fmt.Sprintf("%d", solm)
 					baseOct := 4
-					if si < rootSI {
+					if si < curRootSI {
 						octDiff = nt.Octave - (baseOct + 1)
 					} else {
 						octDiff = nt.Octave - baseOct
 					}
 					if len(nt.Step) > 0 {
-						diatAl := keyRootAlter(seg.Fifths, nt.Step[0])
-						if nt.Alter != diatAl {
-							switch nt.Alter {
-							case 2:
-								accStr = "𝄪"
-							case 1:
-								accStr = "♯"
-							case 0:
-								accStr = "♮"
-							case -1:
-								accStr = "♭"
-							case -2:
-								accStr = "𝄫"
-							}
+						diatAl := keyRootAlter(curSeg.Fifths, nt.Step[0])
+						delta := nt.Alter - diatAl
+						if nt.Degree == 0 {
+							delta = nt.Alter
+						}
+						switch {
+						case delta >= 2:
+							accStr = "𝄪"
+						case delta == 1:
+							accStr = "♯"
+						case delta == -1:
+							accStr = "♭"
+						case delta <= -2:
+							accStr = "𝄫"
 						}
 					}
 				}
 
 				if accStr != "" {
-					cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" font-size="8.5" fill="#111827">%s</text>`, nx-9.5, noteY-5, accStr))
+					accOff := 7.6
+					if isFracGrp {
+						accOff = 6.2
+					}
+					cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" font-size="8" fill="#111827">%s</text>`, nx-accOff, noteY-6.2, accStr))
 				}
 				cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" font-size="14.5" class="jp-num">%s</text>`, nx, noteY, dig))
 
-				// Determine duration underlines / dot / prolongation dashes (1 quarter = 4 cols)
-				qRatio := float64(visDur) / 4.0
-				if nt.DurNum > 0 && nt.DurDen > 0 && nt.TmActual > 0 {
+				// Determine written duration underlines / dot / prolongation dashes (1 quarter = 4 cols)
+				qRatio := visDurF / 4.0
+				if nt.DurNum > 0 && nt.DurDen > 0 && (nt.TmActual > 0 || nt.DurDen > 1) {
 					qRatio = float64(nt.DurNum) / (60.0 * float64(nt.DurDen))
+				}
+				qWritten := qRatio
+				if nt.TmActual > 0 && nt.TmNormal > 0 {
+					qWritten = qRatio * float64(nt.TmActual) / float64(nt.TmNormal)
 				}
 				nUL := 0
 				hasDot := false
-				if qRatio <= 0.16 {
+				if qWritten <= 0.16 {
 					nUL = 3
-				} else if qRatio <= 0.30 {
+				} else if qWritten <= 0.30 {
 					nUL = 2
-				} else if qRatio <= 0.42 {
+				} else if qWritten <= 0.42 {
 					nUL = 2
 					hasDot = true
-				} else if qRatio <= 0.60 {
+				} else if qWritten <= 0.60 {
 					nUL = 1
-				} else if qRatio <= 0.85 {
+				} else if qWritten <= 0.85 {
 					nUL = 1
 					hasDot = true
-				} else if math.Abs(qRatio-1.5) < 0.08 {
+				} else if math.Abs(qWritten-1.5) < 0.08 {
 					hasDot = true
 				}
 				if hasDot {
 					cur.WriteString(fmt.Sprintf(`<circle cx="%.1f" cy="%.1f" r="1.4" fill="#111827"/>`, nx+7.5, noteY-4))
 				}
 				if nUL > 0 {
-					beatIdx := (visCol - cLo) / 4
-					uls = append(uls, ulSpan{x1: nx - 5.2, x2: nx + 5.2, lines: nUL, beat: beatIdx})
+					beatIdx := int(math.Floor((visStartF - float64(cLo)) / 4.0))
+					halfW := 5.2
+					if isFracGrp {
+						halfW = math.Min(5.2, math.Max(3.2, visDurF*colW*0.42))
+					}
+					uls = append(uls, ulSpan{x1: nx - halfW, x2: nx + halfW, lines: nUL, beat: beatIdx, grpID: nt.GrpID})
 				}
 				// Prolongation dashes '-' for half / dotted-half / whole notes
-				if !nt.IsRest && visDur >= 8 {
-					nDash := visDur/4 - 1
-					if math.Abs(qRatio-1.5) < 0.08 {
+				if !nt.IsRest && !isFracGrp && visDurF >= 7.9 {
+					visDurI := int(math.Round(visDurF))
+					nDash := visDurI/4 - 1
+					if math.Abs(qWritten-1.5) < 0.08 {
 						nDash = 0
 					}
 					for d := 1; d <= nDash; d++ {
-						dx := sysX + float64(visCol-cLo+d*4)*colW + colW*0.42
+						dx := sysX + (visStartF-float64(cLo)+float64(d*4))*colW + colW*0.42
 						if dx < sysX+sysW-4 {
 							cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" font-size="14" class="jp-num">-</text>`, dx, noteY-1))
 						}
@@ -560,8 +709,10 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 				}
 
 				// High octave dots
+				highDots := 0
 				for d := 0; d < octDiff && d < 3; d++ {
 					cur.WriteString(fmt.Sprintf(`<circle cx="%.1f" cy="%.1f" r="1.35" fill="#111827"/>`, nx, noteY-14-float64(d)*4))
+					highDots = d + 1
 				}
 				// Low octave dots (clear of underlines)
 				lowBase := noteY + 5 + float64(nUL)*3.4
@@ -569,18 +720,41 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 					cur.WriteString(fmt.Sprintf(`<circle cx="%.1f" cy="%.1f" r="1.35" fill="#111827"/>`, nx, lowBase+float64(d)*4))
 				}
 
-				// Tuplet label
-				if nt.TmActual > 0 && (nt.TupletPos == 1 || nt.TupletPos == 3) {
-					cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" font-size="8.5" font-style="italic" fill="#374151">%d</text>`, nx+4, noteY-16, nt.TmActual))
+				// Track tuplet bracket span across all notes in the group
+				if nt.GrpID > 0 && nt.TmActual > 0 {
+					noteTopY := noteY - 14.5
+					if highDots > 0 {
+						noteTopY = noteY - 14 - float64(highDots-1)*4 - 4.5
+					}
+					bx1 := nx - math.Min(5.5, math.Max(3.5, visDurF*colW*0.4))
+					bx2 := nx + math.Min(5.5, math.Max(3.5, visDurF*colW*0.4))
+					if tb, ok := tupletMap[nt.GrpID]; ok {
+						if bx1 < tb.x1 {
+							tb.x1 = bx1
+						}
+						if bx2 > tb.x2 {
+							tb.x2 = bx2
+						}
+						if noteTopY < tb.topY {
+							tb.topY = noteTopY
+						}
+						tb.count++
+					} else {
+						tupletMap[nt.GrpID] = &tupletBrk{tmActual: nt.TmActual, count: 1, x1: bx1, x2: bx2, topY: noteTopY}
+						tupletOrder = append(tupletOrder, nt.GrpID)
+					}
 				}
 				// Tie arc
 				if nt.TieStart {
-					tx2 := math.Min(sysX+sysW, nx+float64(visDur)*colW)
+					tx2 := math.Min(sysX+sysW, sysX+(visEndF-float64(cLo))*colW)
+					if tx2 <= nx+4 {
+						tx2 = math.Min(sysX+sysW, nx+visDurF*colW)
+					}
 					cur.WriteString(fmt.Sprintf(`<path d="M %.1f %.1f Q %.1f %.1f %.1f %.1f" class="jp-tie"/>`,
 						nx+3, noteY-12, (nx+tx2)/2, noteY-19, tx2-2, noteY-12))
 				}
 				// Lyric syllable
-				if opts.ShowLyrics && nt.Col >= cLo {
+				if opts.ShowLyrics && sp.startColF >= float64(cLo)-1e-6 {
 					lyr := ""
 					if nt.Lyric != nil {
 						lyr = *nt.Lyric
@@ -594,7 +768,36 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 				}
 			}
 
-			// Draw beamed duration underlines grouped by beat
+			// Draw engraved tuplet brackets with centered numeral
+			for _, gid := range tupletOrder {
+				tb := tupletMap[gid]
+				if tb.x2-tb.x1 < 6 {
+					continue
+				}
+				by := tb.topY - 3.0
+				mid := (tb.x1 + tb.x2) * 0.5
+				gap := 6.0
+				var p strings.Builder
+				p.WriteString(fmt.Sprintf("M %.1f %.1f L %.1f %.1f", tb.x1, by+3.2, tb.x1, by))
+				if mid-gap > tb.x1+1.5 {
+					p.WriteString(fmt.Sprintf(" L %.1f %.1f", mid-gap, by))
+				}
+				if tb.x2-1.5 > mid+gap {
+					p.WriteString(fmt.Sprintf(" M %.1f %.1f L %.1f %.1f", mid+gap, by, tb.x2, by))
+				} else {
+					p.WriteString(fmt.Sprintf(" M %.1f %.1f", tb.x2, by))
+				}
+				p.WriteString(fmt.Sprintf(" L %.1f %.1f", tb.x2, by+3.2))
+				cur.WriteString(fmt.Sprintf(`<path d="%s" fill="none" stroke="#374151" stroke-width="0.9"/>`, p.String()))
+				dispNum := tb.tmActual
+				if tb.count > tb.tmActual && tb.count%tb.tmActual == 0 {
+					dispNum = tb.count
+				}
+				cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" font-size="8.5" font-weight="700" font-style="italic" fill="#374151">%d</text>`,
+					mid, by+2.8, dispNum))
+			}
+
+			// Draw beamed duration underlines grouped by tuplet group or beat
 			for lvl := 1; lvl <= 3; lvl++ {
 				ly := noteY + 3.2 + float64(lvl-1)*3.2
 				i := 0
@@ -604,7 +807,9 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 						continue
 					}
 					j := i
-					for j+1 < len(uls) && uls[j+1].lines >= lvl && uls[j+1].beat == uls[i].beat {
+					for j+1 < len(uls) && uls[j+1].lines >= lvl &&
+						((uls[i].grpID > 0 && uls[j+1].grpID == uls[i].grpID) ||
+							(uls[i].grpID == 0 && uls[j+1].grpID == 0 && uls[j+1].beat == uls[i].beat)) {
 						j++
 					}
 					cur.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" class="jp-ul"/>`,

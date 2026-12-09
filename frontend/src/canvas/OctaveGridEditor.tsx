@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { isWailsDesktop } from '../api/client';
 import type { AstNote, AstResponse, AstVoice, SparseLyricDraft } from '../api/types';
-import { audioEngine } from '../audio/AudioEngine';
+import { audioEngine, computeVoiceNoteSpans, type NoteTickSpan } from '../audio/AudioEngine';
 import { AutocompletePopup } from '../components/AutocompletePopup';
 import { LyricPill, type LyricPillState } from '../components/LyricPill';
 import {
@@ -11,8 +11,12 @@ import {
   buildBatchAuxInsertTx,
   buildBatchAuxPopTx,
   buildPasteVoiceBundleTx,
+  buildPreferAuxSuffixTx,
   copyVoiceBundle,
+  formatJianpuAccidental,
   isAuxSym,
+  noteSourceCol,
+  resolveEditSuffixTargetCol,
   type AuxSym,
   type VoiceClipboardBundle,
 } from '../editor/auxTransaction';
@@ -281,6 +285,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
   const imeInputRef = useRef<HTMLInputElement>(null);
   const composingRef = useRef(false);
   const keydownDedupRef = useRef<{ ch: string; ts: number }>({ ch: '', ts: 0 });
+  const lastTypedNoteRef = useRef<{ line: number; col: number } | null>(null);
   const copyHandledTsRef = useRef(0);
   const pastePlainOnlyRef = useRef(false);
   const pasteHandledTsRef = useRef(0);
@@ -313,6 +318,10 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
   } | null>(null);
   const prevNoteYRef = useRef<Map<string, number>>(new Map());
   const animNoteRef = useRef<Map<string, { fromY: number; toY: number; startMs: number }>>(new Map());
+
+  useEffect(() => {
+    lastTypedNoteRef.current = null;
+  }, [filePath, editMode]);
   const animRafRef = useRef<number | null>(null);
   const [animTick, setAnimTick] = useState(0);
 
@@ -697,11 +706,12 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
       const lyrMusic = lyrLine > 0 ? musicOfLine(docLines, lyrLine) : '';
       const existingToks = tokenizeLyricLine(lyrMusic).tokens;
       const draft = lyricDrafts.find((d) => d.voiceLine === voice.line && d.slot === note.lyricSlot);
-      const pos = getCaretScreenPos(voice.line, note.col, true);
+      const targetCol = noteSourceCol(note) >= 0 ? noteSourceCol(note) : note.col;
+      const pos = getCaretScreenPos(voice.line, targetCol, true);
       setLyricPill({
         voiceLine: voice.line,
         targetSlot: note.lyricSlot,
-        targetCol: note.col,
+        targetCol,
         initialText: seedText !== undefined ? seedText : (draft?.text ?? note.lyric ?? ''),
         x: pos.x,
         y: pos.y,
@@ -1249,9 +1259,41 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         ctx.restore();
       }
 
-      // Group chord stem connectors (notes sharing same col)
-      const colYs = new Map<number, number[]>();
+      // Exact fractional rhythmic spans for tuplets / subdivisions (matches AudioEngine & tymp2svp.c)
+      const noteSpans = computeVoiceNoteSpans(v.notes);
+      const spanByNote = new Map<AstNote, NoteTickSpan>();
+      for (const sp of noteSpans) spanByNote.set(sp.note, sp);
+
+      // Active time segments for this work (key-signature relative accidental lookup)
+      const fifthsAtCol = (col: number): number => {
+        if (!vSegs.length) return 0;
+        let chosen = vSegs[0];
+        for (const seg of vSegs) {
+          if (seg.startCol <= col) chosen = seg;
+          else break;
+        }
+        return chosen.fifths ?? 0;
+      };
+
+      // Group chord stem connectors by exact onset tick (prevents bogus stems across sequential tuplet notes!)
+      const onsetYs = new Map<number, { gx: number; ys: number[] }>();
       const defaultAccu = ast.timeSegs?.[0]?.accu > 0 ? ast.timeSegs[0].accu : 4;
+
+      const isFractionalGrouped = (n: AstNote): boolean => n.grpId > 0 && (n.tmActual > 0 || n.durDen > 1);
+      const noteGeo = (n: AstNote): { nx: number; nw: number; startCol: number; endCol: number } => {
+        const sp = spanByNote.get(n);
+        if (sp && isFractionalGrouped(n)) {
+          const startCol = sp.startTick60 / 15;
+          const endCol = sp.endTick60 / 15;
+          const nx = GUTTER_W + startCol * colWidth - scrollX;
+          const nw = Math.max(11, (endCol - startCol) * colWidth - 2);
+          return { nx, nw, startCol, endCol };
+        }
+        const nx = GUTTER_W + n.col * colWidth - scrollX;
+        const colsDur = Math.max(0.45, (n.dur / 60) * defaultAccu);
+        const nw = Math.max(colWidth - 2, colsDur * colWidth - 3);
+        return { nx, nw, startCol: n.col, endCol: n.col + colsDur };
+      };
 
       const resolveAnimY = (n: AstNote): number => {
         const relY = noteToY(s, n, pitchMode) - (s.pitchTopY ?? 0);
@@ -1287,21 +1329,23 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         }
       }
 
-      // Collect Ys for chord stem connectors
+      // Collect Ys for chord stem connectors (same rhythmic onset only)
       for (const n of v.notes) {
         if (n.isRest || n.col < visStartCol - 8 || n.col > visEndCol + 2) continue;
         if (!showGhostNotes && n.originKind >= 1 && n.originKind <= 3) continue;
         const ny = resolveAnimY(n);
-        const arr = colYs.get(n.col);
-        if (arr) arr.push(ny);
-        else colYs.set(n.col, [ny]);
+        const sp = spanByNote.get(n);
+        const onsetKey = sp ? Math.round(sp.startTick60 * 100) : n.col * 1500;
+        const geo = noteGeo(n);
+        const entry = onsetYs.get(onsetKey);
+        if (entry) entry.ys.push(ny);
+        else onsetYs.set(onsetKey, { gx: geo.nx + Math.min(geo.nw, colWidth) * 0.5, ys: [ny] });
       }
       ctx.strokeStyle = vColor;
       ctx.lineWidth = 1.6;
       ctx.globalAlpha = 0.45;
-      for (const [c, ys] of colYs.entries()) {
+      for (const { gx, ys } of onsetYs.values()) {
         if (ys.length < 2) continue;
-        const gx = GUTTER_W + c * colWidth - scrollX + colWidth * 0.5;
         ctx.beginPath();
         ctx.moveTo(gx, Math.min(...ys));
         ctx.lineTo(gx, Math.max(...ys));
@@ -1309,22 +1353,66 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
       }
       ctx.globalAlpha = 1;
 
+      // Pre-collect tuplet bracket bounding boxes & subtle backing spans
+      const pillH = pitchMode === 'octave-band' ? 18 : pitchMode === 'diatonic-roll' ? 14 : 12;
+      const tupletBoxes = new Map<
+        number,
+        { tmActual: number; count: number; minX: number; maxX: number; minTopY: number; maxBotY: number; isGhost: boolean }
+      >();
+      for (const n of v.notes) {
+        if (n.grpId <= 0 || n.tmActual <= 0) continue;
+        if (n.col < visStartCol - 12 || n.col > visEndCol + 2) continue;
+        const isGhost = n.originKind >= 1 && n.originKind <= 3;
+        if (isGhost && !showGhostNotes) continue;
+        const geo = noteGeo(n);
+        const ny = resolveAnimY(n);
+        const topY = ny - pillH * 0.5;
+        const botY = ny + pillH * 0.5;
+        const existing = tupletBoxes.get(n.grpId);
+        if (existing) {
+          existing.minX = Math.min(existing.minX, geo.nx + 1);
+          existing.maxX = Math.max(existing.maxX, geo.nx + geo.nw + 1);
+          existing.minTopY = Math.min(existing.minTopY, topY);
+          existing.maxBotY = Math.max(existing.maxBotY, botY);
+          if (!n.isChord) existing.count += 1;
+        } else {
+          tupletBoxes.set(n.grpId, {
+            tmActual: n.tmActual,
+            count: n.isChord ? 0 : 1,
+            minX: geo.nx + 1,
+            maxX: geo.nx + geo.nw + 1,
+            minTopY: topY,
+            maxBotY: botY,
+            isGhost,
+          });
+        }
+      }
+      // Subtle translucent backing plate behind each tuplet group for visual cohesion
+      for (const box of tupletBoxes.values()) {
+        const bw = box.maxX - box.minX;
+        if (bw < 6) continue;
+        ctx.save();
+        ctx.fillStyle = vColor;
+        ctx.globalAlpha = box.isGhost ? 0.04 : 0.08;
+        drawRoundedRect(ctx, box.minX - 1, box.minTopY - 1.5, bw + 2, box.maxBotY - box.minTopY + 3, 5);
+        ctx.fill();
+        ctx.restore();
+      }
+
       // Render Notes!
       const noteHeadBySlot = new Map<number, { x: number; y: number }>();
-      const pillH = pitchMode === 'octave-band' ? 18 : pitchMode === 'diatonic-roll' ? 14 : 12;
 
       for (const n of v.notes) {
         if (n.col < visStartCol - 12 || n.col > visEndCol + 2) continue;
         const isGhost = n.originKind >= 1 && n.originKind <= 3;
         if (isGhost && !showGhostNotes) continue;
 
-        const nx = GUTTER_W + n.col * colWidth - scrollX;
-        const colsDur = Math.max(0.45, (n.dur / 60) * defaultAccu);
-        const nw = Math.max(colWidth - 2, colsDur * colWidth - 3);
+        const { nx, nw } = noteGeo(n);
         const ny = resolveAnimY(n);
+        const srcCol = noteSourceCol(n);
 
         if (n.lyricSlot >= 0) {
-          noteHeadBySlot.set(n.lyricSlot, { x: nx + colWidth * 0.5, y: ny + pillH * 0.5 });
+          noteHeadBySlot.set(n.lyricSlot, { x: nx + Math.min(nw, colWidth) * 0.5, y: ny + pillH * 0.5 });
         }
 
         if (n.isRest) {
@@ -1332,7 +1420,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           ctx.font = `500 11px ${fontMono}`;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          ctx.fillText('0', nx + colWidth * 0.5, ny);
+          ctx.fillText('0', nx + Math.min(nw, colWidth) * 0.5, ny);
           continue;
         }
 
@@ -1352,13 +1440,15 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         }
 
         const isHovered = hoverInfo && hoverInfo.voiceLine === v.line && hoverInfo.lyricSlot === n.lyricSlot && n.lyricSlot >= 0;
-        const isAtCaret = caret.line === v.line && caret.col === n.col;
-        const isSelected = isColSelected(selections, v.line, n.col);
+        const isAtCaret = caret.line === v.line && srcCol >= 0 && caret.col === srcCol;
+        const isSelected = srcCol >= 0 && isColSelected(selections, v.line, srcCol);
         const liveLyricInfo =
           inlineLyric && inlineLyric.voiceLine === v.line
             ? inspectInlineLyricDraft(inlineLyric.draft, inlineLyric.caretOffset, inlineLyric.segmentStartSlot)
             : null;
         const isInlineLyricActive = !!(liveLyricInfo && n.lyricSlot >= 0 && n.lyricSlot === liveLyricInfo.activeSlot);
+
+        const acc = isPerc ? '' : formatJianpuAccidental(n, fifthsAtCol(n.col));
 
         ctx.save();
         if (isGhost) ctx.globalAlpha = 0.42;
@@ -1369,8 +1459,9 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         ctx.globalAlpha = isGhost ? 0.22 : isSelected ? 0.44 : 0.28;
         ctx.fill();
 
-        // Crisp note head capsule
-        const headW = Math.min(nw, Math.max(colWidth - 2, 16));
+        // Crisp note head capsule (slightly wider when carrying ♯/♭/𝄪/𝄫 so e.g. ♭6 stays crisp even at narrow zoom)
+        const minAccW = acc ? 17 : 12;
+        const headW = Math.min(Math.max(nw, minAccW), Math.max(colWidth - 2, acc ? 20 : 16));
         drawRoundedRect(ctx, nx + 1, ny - pillH * 0.5, headW, pillH, 4.5);
         ctx.globalAlpha = isGhost ? 0.52 : 0.94;
         ctx.fillStyle = fillCol;
@@ -1388,26 +1479,28 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
                   ? (theme === 'dark' ? '#ffffff' : modeAux)
                   : txtPri);
           ctx.lineWidth = isInlineLyricActive ? 2.2 : isAtCaret ? 2 : 1.5;
-          drawRoundedRect(ctx, nx + 0.5, ny - pillH * 0.5 - 0.5, nw + 1, pillH + 1, 5);
+          drawRoundedRect(ctx, nx + 0.5, ny - pillH * 0.5 - 0.5, Math.max(nw, headW) + 1, pillH + 1, 5);
           ctx.stroke();
         }
 
-        // Jianpu digit + accidental inside head
+        // Jianpu digit + key-relative movable-do accidental inside head (degree 8 = high '1')
         ctx.globalAlpha = isGhost ? 0.85 : 1;
-        const acc = n.alter === 1 ? '♯' : n.alter === -1 ? '♭' : '';
-        const degTxt = isPerc ? '×' : n.degree >= 1 && n.degree <= 7 ? String(n.degree) : n.step;
+        const degTxt = isPerc ? '×' : n.degree === 8 ? '1' : n.degree >= 1 && n.degree <= 7 ? String(n.degree) : n.step;
         ctx.fillStyle = theme === 'dark' ? '#0b0e14' : '#ffffff';
-        ctx.font = `700 ${pitchMode === 'octave-band' ? 11.5 : 9.5}px ${fontMono}`;
+        const baseFont =
+          pitchMode === 'octave-band'
+            ? acc
+              ? headW < 18
+                ? 8.5
+                : headW < 21
+                  ? 9.5
+                  : 11
+              : 11.5
+            : 9.5;
+        ctx.font = `700 ${baseFont}px ${fontMono}`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(acc ? acc + degTxt : degTxt, nx + 1 + headW * 0.5, ny + 0.5);
-
-        // Tuplet bracket micro-tag
-        if (n.tmActual > 0 && n.tupletPos === 1) {
-          ctx.fillStyle = txtSec;
-          ctx.font = `700 8.5px ${fontMono}`;
-          ctx.fillText(String(n.tmActual), nx + nw * 0.5, ny - pillH * 0.5 - 5);
-        }
 
         // Compact-mode inline aux badges
         if (auxMode === 'compact' && n.auxMarks?.length) {
@@ -1429,9 +1522,80 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         ctx.restore();
       }
 
+      // Draw engraved tuplet brackets (`┌── 3 ──┐` / `┌── 5 ──┐` / `┌── 6 ──┐` / `┌── 7 ──┐`)
+      for (const box of tupletBoxes.values()) {
+        const bw = box.maxX - box.minX;
+        if (bw < 10) continue;
+        const displayNum = box.count > box.tmActual && box.count % box.tmActual === 0 ? box.count : box.tmActual;
+        const label = String(displayNum);
+        const midX = (box.minX + box.maxX) * 0.5;
+        const gapHalf = Math.max(7, label.length * 4.5 + 3);
+        const canAbove = box.minTopY - 7 >= pTop + 1;
+        const canBelow = !canAbove && box.maxBotY + 7 <= pTop + pH - 1;
+        const hookDir = canBelow ? -1 : 1; // +1 hooks down (bracket above), -1 hooks up (bracket below)
+        const by = canAbove ? box.minTopY - 5.5 : canBelow ? box.maxBotY + 5.5 : pTop + 3;
+        const hookLen = canAbove || canBelow ? 3.5 : 2.5;
+        const lx = box.minX + 1.5;
+        const rx = box.maxX - 1.5;
+
+        ctx.save();
+        ctx.globalAlpha = box.isGhost ? 0.45 : 0.9;
+        ctx.strokeStyle = vColor;
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        // Left arm + hook
+        ctx.moveTo(lx, by + hookDir * hookLen);
+        ctx.lineTo(lx, by);
+        if (midX - gapHalf > lx + 2) {
+          ctx.lineTo(midX - gapHalf, by);
+        }
+        // Right arm + hook
+        if (rx - 2 > midX + gapHalf) {
+          ctx.moveTo(midX + gapHalf, by);
+        } else {
+          ctx.moveTo(rx, by);
+        }
+        ctx.lineTo(rx, by);
+        ctx.lineTo(rx, by + hookDir * hookLen);
+        ctx.stroke();
+
+        // Crisp centered tuplet numeral
+        if (!canAbove && !canBelow) {
+          ctx.fillStyle = bgCanvas;
+          drawRoundedRect(ctx, midX - gapHalf + 1, by - 4.5, (gapHalf - 1) * 2, 9, 3);
+          ctx.fill();
+        }
+        ctx.fillStyle = vColor;
+        ctx.font = `700 9.5px ${fontMono}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, midX, by + 0.5);
+        ctx.restore();
+      }
+
       // Draw 0ms optimistic digit capsules while awaiting C-core AST + raw non-note symbols
       const parsedCols = new Set<number>();
-      for (const n of v.notes) parsedCols.add(n.col);
+      const grpColBounds = new Map<number, { minCol: number; maxCol: number }>();
+      for (const n of v.notes) {
+        parsedCols.add(n.col);
+        const sc = noteSourceCol(n);
+        if (sc >= 0) parsedCols.add(sc);
+        if (n.grpId > 0) {
+          const sp = spanByNote.get(n);
+          const spanEndCol = sp ? Math.ceil(sp.endTick60 / 15) - 1 : n.col;
+          const hiCol = Math.max(n.col, sc >= 0 ? sc : n.col, spanEndCol);
+          const cur = grpColBounds.get(n.grpId);
+          if (cur) {
+            cur.minCol = Math.min(cur.minCol, n.col);
+            cur.maxCol = Math.max(cur.maxCol, hiCol);
+          } else {
+            grpColBounds.set(n.grpId, { minCol: n.col, maxCol: hiCol });
+          }
+        }
+      }
+      for (const b of grpColBounds.values()) {
+        for (let c = b.minCol; c <= b.maxCol; c++) parsedCols.add(c);
+      }
       const baseOct = Math.max(s.minOct ?? 1, Math.min(s.maxOct ?? 6, v.octaveBase || 4));
       const optY =
         pitchMode === 'octave-band'
@@ -1440,7 +1604,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
       for (let c = visStartCol; c < Math.min(voiceRaw.length, visEndCol); c++) {
         const ch = voiceRaw[c];
         if (ch === ' ') continue;
-        if (ch >= '1' && ch <= '7' && !parsedCols.has(c)) {
+        if (ch >= '1' && ch <= '8' && !parsedCols.has(c)) {
           const ox = GUTTER_W + c * colWidth - scrollX;
           ctx.save();
           ctx.globalAlpha = 0.72;
@@ -1516,7 +1680,8 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           const draft = vDrafts.get(n.lyricSlot);
           const txt = draft ? draft.text : n.lyric;
           if (!txt) continue;
-          const lx = GUTTER_W + n.col * colWidth - scrollX + colWidth * 0.5;
+          const headPos = noteHeadBySlot.get(n.lyricSlot);
+          const lx = headPos ? headPos.x : GUTTER_W + n.col * colWidth - scrollX + colWidth * 0.5;
           const isHov = hoverInfo?.voiceLine === v.line && hoverInfo?.lyricSlot === n.lyricSlot;
 
           if (draft) {
@@ -1580,7 +1745,8 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
               (n.lyricSlot >= inlineLyric.segmentStartSlot && n.lyricSlot <= segEndSlot);
             const txt = inEditedSeg ? (liveMap.get(n.lyricSlot) ?? (isAct ? '▏' : '')) : (n.lyric ?? '');
             if (!txt && !isAct) continue;
-            const lx = GUTTER_W + n.col * colWidth - scrollX + colWidth * 0.5;
+            const headPos = noteHeadBySlot.get(n.lyricSlot);
+            const lx = headPos ? headPos.x : GUTTER_W + n.col * colWidth - scrollX + colWidth * 0.5;
             const tw = Math.max(15, ctx.measureText(txt || ' ').width + 6);
             drawRoundedRect(ctx, lx - tw * 0.5, tagY - 7.5, tw, 15, 3.5);
             ctx.fillStyle = isAct
@@ -2243,6 +2409,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           setAcState(null);
           setSegPop(null);
           setMeterPop(null);
+          lastTypedNoteRef.current = null;
           const st = useStudioStore.getState();
           const target = { line: hit.line, col: hit.col };
 
@@ -2262,7 +2429,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           }
 
           if (hit.zone === 'voice' && hit.voice && cur.typingAudition) {
-            const n = hit.voice.notes.find((x) => !x.isRest && x.col === hit.col);
+            const n = hit.voice.notes.find((x) => !x.isRest && noteSourceCol(x) === hit.col);
             if (n) {
               const isPerc = hit.voice.kind === 1 || hit.voice.kind === 2;
               audioEngine.auditionNote(n.midi, Math.max(0, hit.voice.program - 1), 0.25, 76, isPerc);
@@ -2450,6 +2617,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     setAcState(null);
     setSegPop(null);
     setMeterPop(null);
+    lastTypedNoteRef.current = null;
 
     const st = useStudioStore.getState();
     const target = { line: hit.line, col: hit.col };
@@ -2515,7 +2683,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     }
 
     if (hit.zone === 'voice' && hit.voice && typingAudition) {
-      const n = hit.voice.notes.find((x) => !x.isRest && x.col === hit.col);
+      const n = hit.voice.notes.find((x) => !x.isRest && noteSourceCol(x) === hit.col);
       if (n) {
         const isPerc = hit.voice.kind === 1 || hit.voice.kind === 2;
         audioEngine.auditionNote(n.midi, Math.max(0, hit.voice.program - 1), 0.25, 76, isPerc);
@@ -2545,10 +2713,10 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
       return;
     }
     if (hit && hit.voice && (hit.zone === 'lyric' || hit.zone === 'voice')) {
-      const n = hit.voice.notes.find((x) => x.lyricSlot >= 0 && Math.abs(x.col - hit.col) <= 0);
+      const n = hit.voice.notes.find((x) => x.lyricSlot >= 0 && noteSourceCol(x) === hit.col);
       if (n) {
         if (hoverInfo?.voiceLine !== hit.voice.line || hoverInfo?.lyricSlot !== n.lyricSlot) {
-          setHoverInfo({ voiceLine: hit.voice.line, lyricSlot: n.lyricSlot, col: n.col });
+          setHoverInfo({ voiceLine: hit.voice.line, lyricSlot: n.lyricSlot, col: noteSourceCol(n) });
         }
         return;
       }
@@ -2565,8 +2733,8 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     if (!hit || !hit.voice) return;
     if (hit.zone === 'lyric') {
       const note =
-        hit.voice.notes.find((n) => n.lyricSlot >= 0 && n.col === hit.col) ??
-        hit.voice.notes.find((n) => n.lyricSlot >= 0 && Math.abs(n.col - hit.col) <= 1);
+        hit.voice.notes.find((n) => n.lyricSlot >= 0 && noteSourceCol(n) === hit.col) ??
+        hit.voice.notes.find((n) => n.lyricSlot >= 0 && Math.abs(noteSourceCol(n) - hit.col) <= 1);
       if (note) openLyricPillAt(hit.voice, note);
     }
   };
@@ -2595,13 +2763,13 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
   const applyAuxSymbol = useCallback(
     async (voice: AstVoice, col: number, sym: AuxSym) => {
       if (!ast) return;
-      const beforeNote = voice.notes.find((n) => !n.isRest && n.col === col);
+      const beforeNote = voice.notes.find((n) => !n.isRest && noteSourceCol(n) === col);
       const tx = buildAuxInsertTx(content, voice.line, col, sym, ast);
       const nextAst = await commitTransaction(tx);
       if (!nextAst) return;
       const nextVoiceLine = tx.nextCaret?.line ?? voice.line;
       const afterVoice = nextAst.voices.find((v) => v.line === nextVoiceLine || v.index === voice.index);
-      const afterNote = afterVoice?.notes.find((n) => !n.isRest && n.col === col);
+      const afterNote = afterVoice?.notes.find((n) => !n.isRest && noteSourceCol(n) === col);
 
       if (beforeNote && afterNote) {
         if (beforeNote.midi !== afterNote.midi) {
@@ -2670,12 +2838,13 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         imeInputRef.current?.focus();
         return;
       }
-      setCaret({ line: nextVoice.line, col: nextNote.col });
-      ensureCaretVisible(nextVoice.line, nextNote.col);
+      const nextCol = noteSourceCol(nextNote) >= 0 ? noteSourceCol(nextNote) : nextNote.col;
+      setCaret({ line: nextVoice.line, col: nextCol });
+      ensureCaretVisible(nextVoice.line, nextCol);
       if (typingAudition) {
         audioEngine.auditionNote(nextNote.midi, Math.max(0, nextVoice.program - 1), 0.22, 72);
       }
-      const pos = getCaretScreenPos(nextVoice.line, nextNote.col, true);
+      const pos = getCaretScreenPos(nextVoice.line, nextCol, true);
       const nextDraft = res.nextDrafts.find((d) => d.voiceLine === nextVoice.line && d.slot === nextNote.lyricSlot);
       const lyrLine = nextVoice.lyricLines[0] ?? -1;
       const freshLines = splitDocLines(useStudioStore.getState().content).lines;
@@ -2683,7 +2852,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
       setLyricPill({
         voiceLine: nextVoice.line,
         targetSlot: nextNote.lyricSlot,
-        targetCol: nextNote.col,
+        targetCol: nextCol,
         initialText: nextDraft?.text ?? nextNote.lyric ?? '',
         x: pos.x,
         y: pos.y,
@@ -2733,8 +2902,8 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           }
           if (ch === '"' || rawCh === '“' || rawCh === '”' || ch === 'l' || ch === 'L') {
             const note =
-              activeV.notes.find((n) => n.lyricSlot >= 0 && n.col === curCaret.col) ??
-              activeV.notes.find((n) => n.lyricSlot >= 0 && n.col >= curCaret.col);
+              activeV.notes.find((n) => n.lyricSlot >= 0 && noteSourceCol(n) === curCaret.col) ??
+              activeV.notes.find((n) => n.lyricSlot >= 0 && noteSourceCol(n) >= curCaret.col);
             if (note) openLyricPillAt(activeV, note);
             else showToast('该位置没有可填词的音符（休止/和弦续音不可填词）', 'warn');
             return;
@@ -2751,7 +2920,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
             return;
           }
           if ((rawCh.codePointAt(0) ?? 0) >= 0x80) {
-            const note = activeV.notes.find((n) => n.lyricSlot >= 0 && n.col === curCaret.col);
+            const note = activeV.notes.find((n) => n.lyricSlot >= 0 && noteSourceCol(n) === curCaret.col);
             if (note) openLyricPillAt(activeV, note, rawText);
             else showToast('请先将光标移到可填词的音符上再输入中文歌词', 'warn');
             return;
@@ -2765,6 +2934,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
 
         if (ch === ' ') {
           // User-approved Notepad-style Space: INSERT ' ' pushing subsequent chars right by 1 column, advance 1 grid unit!
+          lastTypedNoteRef.current = null;
           const tx: Transaction = {
             label: '插入空格',
             ops: [{ kind: 'splice_music', line: curCaret.line, start: curCaret.col, deleteCount: 0, insert: ' ', headWidth: hw }],
@@ -2775,6 +2945,47 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           ensureCaretVisible(curCaret.line, curCaret.col + 1);
           setAcState(null);
           continue;
+        }
+
+        // EDIT-mode default aux-row suffix routing: when an existing above-aux row has a free cell
+        // at the target note column, place the suffix there without advancing caret or consuming a numeric beat slot.
+        if (activeV && isAuxSym(ch)) {
+          const voiceMusic = musicOfLine(curLines, curCaret.line);
+          const lastCol = lastTypedNoteRef.current?.line === curCaret.line ? lastTypedNoteRef.current.col : null;
+          const targetCol = resolveEditSuffixTargetCol(voiceMusic, curCaret.col, lastCol);
+          if (targetCol >= 0) {
+            const auxTx = buildPreferAuxSuffixTx(st.content, activeV.line, curCaret.col, targetCol, ch, curAst);
+            if (auxTx) {
+              const beforeNote = activeV.notes.find((n) => !n.isRest && noteSourceCol(n) === targetCol);
+              const nextAst = await commitTransaction(auxTx);
+              setAcState(null);
+              if (nextAst) {
+                const afterVoice = nextAst.voices.find((v) => v.line === activeV.line || v.index === activeV.index);
+                const afterNote = afterVoice?.notes.find((n) => !n.isRest && noteSourceCol(n) === targetCol);
+                if (beforeNote && afterNote) {
+                  if (beforeNote.midi !== afterNote.midi) {
+                    const diff = afterNote.midi - beforeNote.midi;
+                    const octTag = diff === 12 ? '+8va' : diff === -12 ? '-8va' : diff > 0 ? `+${diff}st` : `${diff}st`;
+                    showToast(`${fmtPitch(beforeNote)} → ${fmtPitch(afterNote)} (${octTag}) · 已写入附加行`, 'success');
+                  } else {
+                    showToast(`已写入附加行 '${ch}'`, 'info');
+                  }
+                  if (st.typingAudition) {
+                    audioEngine.auditionNote(afterNote.midi, Math.max(0, activeV.program - 1), 0.3, 86, activeV.kind !== 0);
+                  }
+                } else {
+                  showToast(`已写入附加行 '${ch}'`, 'info');
+                }
+              }
+              continue;
+            }
+          }
+        }
+
+        if (activeV && ch >= '1' && ch <= '8') {
+          lastTypedNoteRef.current = { line: curCaret.line, col: curCaret.col };
+        } else {
+          lastTypedNoteRef.current = null;
         }
 
         const tx: Transaction = {
@@ -2788,9 +2999,9 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         const latestContent = useStudioStore.getState().content;
         refreshAutocomplete(curCaret.line, curCaret.col + 1, false, latestContent);
 
-        if (st.typingAudition && activeV && nextAst && ch >= '1' && ch <= '7') {
+        if (st.typingAudition && activeV && nextAst && ch >= '1' && ch <= '8') {
           const av = nextAst.voices.find((v) => v.line === curCaret.line);
-          const n = av?.notes.find((x) => !x.isRest && x.col === curCaret.col);
+          const n = av?.notes.find((x) => !x.isRest && noteSourceCol(x) === curCaret.col);
           if (n) {
             audioEngine.auditionNote(n.midi, Math.max(0, activeV.program - 1), 0.28, 82, activeV.kind !== 0);
           }
@@ -2903,8 +3114,8 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     if (ctrl && e.key.toLowerCase() === 'l') {
       e.preventDefault();
       if (activeVoice) {
-        const note = activeVoice.notes.find((n) => n.lyricSlot >= 0 && n.col === curCaret.col)
-          ?? activeVoice.notes.find((n) => n.lyricSlot >= 0 && n.col >= curCaret.col);
+        const note = activeVoice.notes.find((n) => n.lyricSlot >= 0 && noteSourceCol(n) === curCaret.col)
+          ?? activeVoice.notes.find((n) => n.lyricSlot >= 0 && noteSourceCol(n) >= curCaret.col);
         if (note) openLyricPillAt(activeVoice, note);
         else showToast('当前位置没有可填词的音符', 'warn');
       }
@@ -3102,6 +3313,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     // 3) Smart Beat Navigation: Tab (1 beat) / Shift+Tab (default: beat-group 2 or 3 beats) / Alt+Arrows / Ctrl+Arrows
     if (e.key === 'Tab') {
       e.preventDefault();
+      lastTypedNoteRef.current = null;
       let nextC = curCaret.col;
       if (e.shiftKey) {
         const preset = st.shiftTabPreset;
@@ -3123,6 +3335,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
 
     if (e.key === 'ArrowLeft') {
       e.preventDefault();
+      lastTypedNoteRef.current = null;
       const nextC = ctrl
         ? prevMeasureCol(curAst, workIdx, curCaret.col)
         : e.altKey
@@ -3142,6 +3355,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     }
     if (e.key === 'ArrowRight') {
       e.preventDefault();
+      lastTypedNoteRef.current = null;
       const nextC = ctrl
         ? nextMeasureCol(curAst, workIdx, curCaret.col)
         : e.altKey
@@ -3161,6 +3375,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     }
     if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
       e.preventDefault();
+      lastTypedNoteRef.current = null;
       const idx = navLines.indexOf(curCaret.line);
       const nextIdx =
         idx < 0
@@ -3224,6 +3439,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     // 5) EDIT mode Backspace / Delete (clears all multi-selections atomically when present!)
     if (e.key === 'Backspace') {
       e.preventDefault();
+      lastTypedNoteRef.current = null;
       if (curSels.length > 0) {
         const ops: DocOp[] = curSels.map((r) => ({
           kind: 'splice_music',
@@ -3270,6 +3486,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
 
     if (e.key === 'Delete') {
       e.preventDefault();
+      lastTypedNoteRef.current = null;
       if (curSels.length > 0) {
         const ops: DocOp[] = curSels.map((r) => ({
           kind: 'splice_music',
@@ -3550,7 +3767,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
               });
               if (st2.typingAudition && nextAst) {
                 const av = nextAst.voices.find((v) => v.line === (tx.nextCaret?.line ?? lineBefore) || v.index === v2.index);
-                const nt = av?.notes.find((x) => !x.isRest && x.col === colBefore);
+                const nt = av?.notes.find((x) => !x.isRest && noteSourceCol(x) === colBefore);
                 if (nt) audioEngine.auditionNote(nt.midi, Math.max(0, v2.program - 1), 0.3, 84, v2.kind !== 0);
               }
             }
@@ -3644,8 +3861,8 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
             return;
           }
           const note =
-            activeV.notes.find((n) => n.lyricSlot >= 0 && n.col === curCaret.col) ??
-            activeV.notes.find((n) => n.lyricSlot >= 0 && n.col >= curCaret.col);
+            activeV.notes.find((n) => n.lyricSlot >= 0 && noteSourceCol(n) === curCaret.col) ??
+            activeV.notes.find((n) => n.lyricSlot >= 0 && noteSourceCol(n) >= curCaret.col);
           if (note) openLyricPillAt(activeV, note);
           else showToast('附近没有可填词的音符', 'warn');
           break;
@@ -4287,8 +4504,8 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
             <div
               className="ac-item"
               onClick={() => {
-                const note = ctxMenu.voice!.notes.find((n) => n.lyricSlot >= 0 && n.col === ctxMenu.col)
-                  ?? ctxMenu.voice!.notes.find((n) => n.lyricSlot >= 0 && n.col >= ctxMenu.col);
+                const note = ctxMenu.voice!.notes.find((n) => n.lyricSlot >= 0 && noteSourceCol(n) === ctxMenu.col)
+                  ?? ctxMenu.voice!.notes.find((n) => n.lyricSlot >= 0 && noteSourceCol(n) >= ctxMenu.col);
                 setCtxMenu(null);
                 if (note) openLyricPillAt(ctxMenu.voice!, note);
                 else showToast('附近没有可填词音符', 'warn');

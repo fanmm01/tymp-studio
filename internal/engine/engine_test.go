@@ -192,3 +192,117 @@ func TestEmptyVoiceSlotsToolsAndImportGuards(t *testing.T) {
 		t.Fatalf("ImportLocalFile failed: err=%v len=%d", err, len(imp.File.Content))
 	}
 }
+
+func TestTupletHardCutoffSrcColAuxAndJianpuAccidental(t *testing.T) {
+	eng := engine.New("../../core")
+	defer eng.Close()
+	ctx := context.Background()
+
+	type astNote struct {
+		Col      int      `json:"col"`
+		SrcCol   int      `json:"srcCol"`
+		Dur      int      `json:"dur"`
+		Step     string   `json:"step"`
+		Alter    int      `json:"alter"`
+		Degree   int      `json:"degree"`
+		TmActual int      `json:"tmActual"`
+		TmNormal int      `json:"tmNormal"`
+		TieStart bool     `json:"tieStart"`
+		TieStop  bool     `json:"tieStop"`
+		AuxMarks []string `json:"auxMarks"`
+	}
+	parseNotes := func(score string) ([]astNote, json.RawMessage) {
+		t.Helper()
+		raw, err := eng.ParseAST(ctx, score, false)
+		if err != nil {
+			t.Fatalf("ParseAST failed: %v", err)
+		}
+		var doc struct {
+			Voices []struct {
+				Notes []astNote `json:"notes"`
+			} `json:"voices"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Voices) == 0 {
+			t.Fatalf("bad AST: err=%v voices=%d", err, len(doc.Voices))
+		}
+		return doc.Voices[0].Notes, raw
+	}
+
+	// 1) Strict 8-slot hard ceiling on %17-6-543-: first 8 cols = 5-tuplet (1,7-,6-,5,4), col 8 '3-' detached
+	n5, _ := parseNotes("T by A\n{ |4/4 |=C |vb120 }||\n  ||                \n>4||%17-6-543-      1\n}||\n")
+	if len(n5) < 6 {
+		t.Fatalf("expected >=6 notes for %%17-6-543-, got %d: %+v", len(n5), n5)
+	}
+	wantSrc := []int{1, 2, 4, 6, 7}
+	for i := 0; i < 5; i++ {
+		if n5[i].TmActual != 5 || n5[i].TmNormal != 4 || n5[i].SrcCol != wantSrc[i] {
+			t.Fatalf("5-tuplet note[%d] mismatch: %+v (want tm=5/4 srcCol=%d)", i, n5[i], wantSrc[i])
+		}
+	}
+	if n5[5].Col != 8 || n5[5].SrcCol != 8 || n5[5].TmActual != 0 || n5[5].Degree != 3 || n5[5].Alter != -1 {
+		t.Fatalf("9th-slot 3- should detach at col 8 as Eb: got %+v", n5[5])
+	}
+
+	// 2) %123456789 -> 7-tuplet (1..7) + detached '8' at col 8; %123456 -> 6-tuplet
+	n7, _ := parseNotes("T by A\n{ |4/4 |=C |vb120 }||\n>4||%123456789       \n}||\n")
+	if len(n7) < 8 || n7[0].TmActual != 7 || n7[6].TmActual != 7 || n7[7].Col != 8 || n7[7].TmActual != 0 {
+		t.Fatalf("7-tuplet hard cutoff mismatch: %+v", n7)
+	}
+	n6, raw6 := parseNotes("T by A\n{ |4/4 |=C |vb120 }||\n>4||%123456 0        \n}||\n")
+	if len(n6) != 7 || n6[0].TmActual != 3 || n6[0].TmNormal != 2 || n6[5].SrcCol != 6 || n6[6].Col != 8 || n6[6].TmActual != 0 {
+		t.Fatalf("6-tuplet mismatch: %+v", n6)
+	}
+	jp6, err6 := jianpu.RenderSVG(raw6, jianpu.Options{MeasuresPerRow: 4, ShowChords: false, ShowLyrics: false})
+	if err6 != nil || len(jp6.Pages) == 0 || !strings.Contains(jp6.Pages[0], `font-style="italic" fill="#374151">6</text>`) {
+		t.Fatalf("6-tuplet Jianpu SVG should display sextuplet numeral 6: err=%v", err6)
+	}
+
+	// 3) Strict 4-slot hard cutoff for <5 notes: %4321 and %2+34
+	n3, _ := parseNotes("T by A\n{ |4/4 |=C |vb120 }||\n>4||%4321            \n}||\n")
+	if len(n3) != 4 || n3[2].TmActual != 3 || n3[3].Col != 4 || n3[3].TmActual != 0 {
+		t.Fatalf("%%4321 4-slot cutoff mismatch: %+v", n3)
+	}
+	n3s, _ := parseNotes("T by A\n{ |4/4 |=C |vb120 }||\n>4||%2+34            \n}||\n")
+	if len(n3s) != 3 || n3s[0].SrcCol != 1 || n3s[1].SrcCol != 3 || n3s[2].Col != 4 || n3s[2].TmActual != 0 {
+		t.Fatalf("%%2+34 4-slot cutoff mismatch: %+v", n3s)
+	}
+
+	// 4) Exact srcCol aux targeting inside tuplet with inline suffix (%17-654, aux '-' at col 4 hits '6', NOT '5')
+	nAux, _ := parseNotes("T by A\n{ |4/4 |=C |vb120 }||\n  ||    -           \n>4||%17-654         \n}||\n")
+	if len(nAux) < 5 || nAux[2].Degree != 6 || nAux[2].Alter != -1 || nAux[3].Degree != 5 || nAux[3].Alter != 0 {
+		t.Fatalf("aux '-' at col 4 should flatten 6 without touching 5: %+v", nAux)
+	}
+
+	// 5) Synthetic tie extension inherits aux accidental (%156    1 with aux '-' at col 3)
+	nTie, _ := parseNotes("T by A\n{ |4/4 |=C |vb120 }||\n  ||   -            \n>4||%156    1       \n}||\n")
+	if len(nTie) < 4 || !nTie[2].TieStart || nTie[2].Alter != -1 || !nTie[3].TieStop || nTie[3].SrcCol != -1 || nTie[3].Alter != -1 {
+		t.Fatalf("synthetic tie extension must inherit Ab (-1): %+v", nTie)
+	}
+
+	// 6) Below-aux single symbol \-\ aligned under 6
+	nBelow, _ := parseNotes("T by A\n{ |4/4 |=C |vb120 }||\n>4||6   5           \n  ||\\-\\             \n}||\n")
+	if len(nBelow) < 2 || nBelow[0].Alter != -1 || nBelow[1].Alter != 0 {
+		t.Fatalf("below-aux \\-\\ should hit col 0 note 6: %+v", nBelow)
+	}
+
+	// 7) Key of A major (|=A): aux '-' on 6 inside %654 produces F natural (alter=0) and Jianpu SVG renders '♭' (not '♮') + tuplet bracket
+	nA, rawA := parseNotes("A Major Test by T\n{ |4/4 |=A |vb120 }||\n  || -              \n>4||%6543           \n}||\n")
+	if len(nA) < 4 || nA[0].Step != "F" || nA[0].Alter != 0 || nA[0].SrcCol != 1 {
+		t.Fatalf("A-major 6 with aux '-' expected F natural (alter=0, srcCol=1): %+v", nA)
+	}
+	jp, err := jianpu.RenderSVG(rawA, jianpu.Options{MeasuresPerRow: 4, ShowChords: false, ShowLyrics: false})
+	if err != nil || len(jp.Pages) == 0 {
+		t.Fatalf("jianpu.RenderSVG failed: %v", err)
+	}
+	svg := jp.Pages[0]
+	var xchk any
+	if err := xml.Unmarshal([]byte(svg), &xchk); err != nil {
+		t.Fatalf("invalid Jianpu SVG XML: %v", err)
+	}
+	if !strings.Contains(svg, "♭") || strings.Contains(svg, "♮") {
+		t.Fatalf("A-major 6- in Jianpu SVG should render '♭' (movable-do), not '♮':\n%s", svg)
+	}
+	if !strings.Contains(svg, `font-style="italic" fill="#374151">3</text>`) {
+		t.Fatalf("Jianpu SVG missing tuplet numeral '3' bracket:\n%s", svg)
+	}
+}

@@ -1,4 +1,4 @@
-import type { AstResponse } from '../api/types';
+import type { AstNote, AstResponse } from '../api/types';
 import {
   buildLineRefShiftOps,
   detectHeadWidth,
@@ -13,6 +13,189 @@ export type AuxSym = '.' | "'" | '*' | '+' | '-' | '~';
 
 export function isAuxSym(ch: string): ch is AuxSym {
   return ch === '.' || ch === "'" || ch === '*' || ch === '+' || ch === '-' || ch === '~';
+}
+
+const SHARP_ORDER = ['F', 'C', 'G', 'D', 'A', 'E', 'B'] as const;
+const FLAT_ORDER = ['B', 'E', 'A', 'D', 'G', 'C', 'F'] as const;
+
+/**
+ * Returns the 0-based source column of a note in the `.tymp` text line.
+ * - Normal notes: `srcCol === col`
+ * - Tuplet / subdivision members (`%`, `%%`, `[...]`): exact source column of the digit
+ * - Synthetic tie-continuation pieces (`extn`): `-1` (never steals caret / aux targeting)
+ */
+export function noteSourceCol(n: Pick<AstNote, 'col' | 'srcCol'>): number {
+  return typeof n.srcCol === 'number' ? n.srcCol : n.col;
+}
+
+/**
+ * Diatonic accidental (`+1`, `-1`, or `0`) implied by key signature `fifths` for pitch letter `step`.
+ */
+export function keyRootAlter(fifths: number, step: string): number {
+  const s = (step || '').toUpperCase();
+  if (fifths > 0) {
+    const idx = SHARP_ORDER.indexOf(s as (typeof SHARP_ORDER)[number]);
+    return idx >= 0 && idx < fifths ? 1 : 0;
+  }
+  if (fifths < 0) {
+    const idx = FLAT_ORDER.indexOf(s as (typeof FLAT_ORDER)[number]);
+    return idx >= 0 && idx < -fifths ? -1 : 0;
+  }
+  return 0;
+}
+
+/**
+ * Movable-do Jianpu accidental symbol relative to active key signature `fifths`.
+ * For scale degrees `1..8`, computes `delta = note.alter - keyRootAlter(fifths, note.step)`
+ * so e.g. `6-` in A major (`F♮`, alter=0, keyRootAlter=+1) displays `♭` (`♭6`),
+ * and `6-` in D♭ major (`B𝄫`, alter=-2, keyRootAlter=-1) displays `♭` (`♭6`).
+ * For absolute pitch letters (`degree === 0`), preserves absolute `note.alter`.
+ */
+export function formatJianpuAccidental(
+  note: Pick<AstNote, 'degree' | 'step' | 'alter'>,
+  fifths: number
+): string {
+  const delta =
+    note.degree >= 1 && note.degree <= 8
+      ? note.alter - keyRootAlter(fifths, note.step)
+      : note.alter;
+  if (delta >= 2) return '𝄪';
+  if (delta === 1) return '♯';
+  if (delta === -1) return '♭';
+  if (delta <= -2) return '𝄫';
+  return '';
+}
+
+function isEventDigit(ch: string | undefined): boolean {
+  return ch !== undefined && ch >= '1' && ch <= '8';
+}
+
+/**
+ * Returns true when typing a suffix character at `col` inside `voiceMusic` is inside a
+ * syntactic context that MUST remain inline (unclosed `{...}` / `[...]` / `(...)` / `"..."`,
+ * immediately after `^` / `|` / `\` / `>` / `[`, or inside an inline `|...` / `\...` / `@lN` / `*l` token).
+ */
+export function isProtectedInlineSuffixContext(voiceMusic: string, col: number): boolean {
+  if (col < 0) return true;
+  const limit = Math.min(col, voiceMusic.length);
+  let inQuote = false;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  for (let i = 0; i < limit; i++) {
+    const c = voiceMusic[i];
+    if (c === '"') {
+      inQuote = !inQuote;
+      continue;
+    }
+    if (inQuote) continue;
+    if (c === '{') braceDepth++;
+    else if (c === '}' && braceDepth > 0) braceDepth--;
+    else if (c === '[') bracketDepth++;
+    else if (c === ']' && bracketDepth > 0) bracketDepth--;
+    else if (c === '(') parenDepth++;
+    else if (c === ')' && parenDepth > 0) parenDepth--;
+  }
+  if (inQuote || braceDepth > 0 || bracketDepth > 0 || parenDepth > 0) return true;
+
+  const prev = col > 0 ? (voiceMusic[col - 1] ?? '') : '';
+  if (prev === '^' || prev === '|' || prev === '\\' || prev === '>' || prev === '[') {
+    return true;
+  }
+
+  // Check start of contiguous non-whitespace token immediately before or containing `col`
+  const scanFrom =
+    col < voiceMusic.length && voiceMusic[col] !== ' ' && voiceMusic[col] !== '\t'
+      ? col
+      : col - 1;
+  if (scanFrom >= 0 && scanFrom < voiceMusic.length && voiceMusic[scanFrom] !== ' ' && voiceMusic[scanFrom] !== '\t') {
+    let tokStart = scanFrom;
+    while (tokStart > 0 && voiceMusic[tokStart - 1] !== ' ' && voiceMusic[tokStart - 1] !== '\t') {
+      tokStart--;
+    }
+    const lead = voiceMusic[tokStart];
+    if (lead === '|' || lead === '\\' || lead === '@' || lead === '*') {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Resolves the target note column for EDIT-mode default aux-row suffix routing:
+ * 1. Protected inline syntax context -> `-1` (fallback to inline write)
+ * 2. Just typed a digit `1..8` at `caretCol - 1` -> `lastTypedNoteCol`
+ * 3. Caret currently sits directly on a digit `1..8` -> `caretCol`
+ * 4. Caret sits on an empty slot right after a digit `1..8` -> `caretCol - 1`
+ * 5. Otherwise (e.g. `-` after space/mark as §4.8 stop mark) -> `-1`
+ */
+export function resolveEditSuffixTargetCol(
+  voiceMusic: string,
+  caretCol: number,
+  lastTypedNoteCol: number | null
+): number {
+  if (isProtectedInlineSuffixContext(voiceMusic, caretCol)) return -1;
+  if (
+    lastTypedNoteCol !== null &&
+    lastTypedNoteCol >= 0 &&
+    lastTypedNoteCol === caretCol - 1 &&
+    isEventDigit(voiceMusic[lastTypedNoteCol])
+  ) {
+    return lastTypedNoteCol;
+  }
+  if (isEventDigit(voiceMusic[caretCol])) {
+    return caretCol;
+  }
+  if (
+    caretCol > 0 &&
+    isEventDigit(voiceMusic[caretCol - 1]) &&
+    (voiceMusic[caretCol] === undefined || voiceMusic[caretCol] === ' ')
+  ) {
+    return caretCol - 1;
+  }
+  return -1;
+}
+
+/**
+ * EDIT-mode default suffix routing:
+ * Searches ONLY existing above-aux rows (`voice.auxAboveLines`, nearest first) for a free cell
+ * at `targetCol` (empty/space and outside `pipeSpans`). If found, writes `sym` into that existing
+ * aux row without creating a new line, shifting `@lN`, or advancing `caretCol`.
+ * Returns `null` when no existing above-aux row has a free cell at `targetCol` (caller falls back to inline write).
+ */
+export function buildPreferAuxSuffixTx(
+  text: string,
+  voiceLine: number,
+  caretCol: number,
+  targetCol: number,
+  sym: AuxSym,
+  ast: AstResponse
+): Transaction | null {
+  if (targetCol < 0) return null;
+  const voice = ast.voices.find((v) => v.line === voiceLine);
+  const aboveLines = voice?.auxAboveLines ?? [];
+  if (aboveLines.length === 0) return null;
+
+  const { lines } = splitDocLines(text);
+  const headWidth = ast.headWidth > 0 ? ast.headWidth : detectHeadWidth(lines);
+
+  let targetLine = -1;
+  for (const al of aboveLines) {
+    if (isInsidePipeSpan(ast, al, targetCol)) continue;
+    const ch = musicCharAt(lines, al, targetCol);
+    if (ch === '' || ch === ' ') {
+      targetLine = al;
+      break;
+    }
+  }
+  if (targetLine < 0) return null;
+
+  return {
+    label: `Suffix '${sym}' -> aux L${targetLine}:${targetCol}`,
+    ops: [{ kind: 'set_music_char', line: targetLine, col: targetCol, char: sym, headWidth }],
+    prevCaret: { line: voiceLine, col: caretCol },
+    nextCaret: { line: voiceLine, col: caretCol },
+  };
 }
 
 function isInsidePipeSpan(ast: AstResponse, lineNo: number, col: number): boolean {
@@ -212,9 +395,11 @@ function pickAuxTargetCols(
   const noteCols = new Set<number>();
   for (const n of voice.notes) {
     if (n.isRest || n.isChord) continue;
+    const sc = noteSourceCol(n);
+    if (sc < 0) continue;
     for (const r of ranges) {
-      if (n.col >= r.colStart && n.col < r.colEnd) {
-        noteCols.add(n.col);
+      if (sc >= r.colStart && sc < r.colEnd) {
+        noteCols.add(sc);
         break;
       }
     }

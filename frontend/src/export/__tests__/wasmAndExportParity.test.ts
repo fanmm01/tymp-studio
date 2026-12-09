@@ -329,4 +329,71 @@ describe('Pure C99 WASM core parity, memory leak check & TS exporters', () => {
     expect(hit?.baseSha256).toBe('sha-base-0');
     await store.removeOutbox('sync_test.tymp');
   });
+
+  it('matches native C core on strict 8-slot tuplet cutoff, srcCol, aux "-", and renders spaced Jianpu tuplet brackets with movable-do ♭', async () => {
+    const m = await loadWasm();
+    const score = [
+      'Tuplet Parity by Test',
+      '{ |4/4 |=A |vb120 }||',
+      '  || -                  -           ',
+      '>4||%6543           %17-6-543-      ',
+      '}||',
+      '',
+    ].join('\n');
+
+    const wasmAst = wasmParseAst(m, score);
+    const notes = wasmAst.voices[0].notes;
+    // First beat: %654 with aux '-' at col 1 -> F natural (alter=0, srcCol=1)
+    expect(notes[0].srcCol).toBe(1);
+    expect(notes[0].step).toBe('F');
+    expect(notes[0].alter).toBe(0);
+    expect(notes[0].tmActual).toBe(3);
+    expect(notes[1].srcCol).toBe(2);
+    expect(notes[2].srcCol).toBe(3);
+    expect(notes[3].col).toBe(4);
+    expect(notes[3].tmActual).toBe(0);
+
+    // Measure 2 (col 16): %17-6-543- -> 5-tuplet in [16, 24) + detached 3- at col 24
+    const m2Notes = notes.filter((n) => n.col >= 16);
+    expect(m2Notes.length).toBe(6);
+    for (let i = 0; i < 5; i++) {
+      expect(m2Notes[i].tmActual).toBe(5);
+      expect(m2Notes[i].tmNormal).toBe(4);
+    }
+    expect(m2Notes[5].col).toBe(24);
+    expect(m2Notes[5].srcCol).toBe(24);
+    expect(m2Notes[5].tmActual).toBe(0);
+
+    // Verify exact parity with native tymp2musicxml.exe if present
+    if (fs.existsSync(nativeXmlExe)) {
+      const tmp = path.join(repoRoot, 'frontend', '.tmp_tuplet_parity.tymp');
+      fs.writeFileSync(tmp, score, 'utf8');
+      try {
+        const nativeRaw = execFileSync(nativeXmlExe, ['-json-ast', tmp, '-'], { maxBuffer: 8 * 1024 * 1024 });
+        const nativeAst = JSON.parse(nativeRaw.toString('utf8')) as AstResponse;
+        expect(wasmAst.voices[0].notes).toEqual(nativeAst.voices[0].notes);
+      } finally {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      }
+    }
+
+    // TS Jianpu SVG renders movable-do '♭' (not '♮'), brackets for 3 and 5, and non-overlapping triplet X coords
+    const jp = renderJianpuSVG(wasmAst, { workIdx: 0, measuresPerRow: 4, showChords: false, showLyrics: false });
+    const svg = jp.pages[0];
+    expect(svg).toContain('♭');
+    expect(svg).not.toContain('♮');
+    expect(svg).toContain('>3</text>');
+    expect(svg).toContain('>5</text>');
+    const xs = [...svg.matchAll(/<text x="([\d.]+)" y="[\d.]+" text-anchor="middle" font-size="14\.5" class="jp-num">/g)].map(
+      (mt) => Number(mt[1])
+    );
+    expect(xs.length).toBeGreaterThanOrEqual(9);
+    // First 3 notes (%654) must be strictly increasing in X (not stacked at same coordinate!)
+    expect(xs[1]).toBeGreaterThan(xs[0] + 4);
+    expect(xs[2]).toBeGreaterThan(xs[1] + 4);
+    // Next 5 notes (%17-6-54) must also be strictly increasing in X
+    for (let i = 4; i < 8; i++) {
+      expect(xs[i + 1]).toBeGreaterThan(xs[i] + 4);
+    }
+  });
 });

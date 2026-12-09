@@ -96,6 +96,7 @@ typedef struct {
     char *lyric;
     int  tie_lyric;
     int  src_line;        /* 溯源: 1-based 物理行号 */
+    int  src_col_plus1;   /* 溯源: >0 表示 0-based 源码列+1; 0=同 col; -1=合成延音片 */
     int  origin_kind;     /* 0=直写 1=标记展开 2=@lN复制 3=@lN^±M平行和声 4=等号段 */
     char aux_marks[8];    /* 施加在该音符上的机动符号列表(供 Compact 模式徽章) */
     int  n_aux_marks;

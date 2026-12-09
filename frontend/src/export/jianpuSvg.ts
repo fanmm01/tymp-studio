@@ -3,7 +3,8 @@
  * Exact parity port of `internal/jianpu/engraver.go` including per-measure dynamic widths
  * and inline stacked mid-score time-signature badges (e.g. `>7/8<`).
  */
-import type { AstResponse, AstTimeSeg, AstVoice } from '../api/types';
+import type { AstNote, AstResponse, AstTimeSeg, AstVoice } from '../api/types';
+import { computeVoiceNoteSpans } from '../audio/AudioEngine';
 
 export interface JianpuOptions {
   workIdx?: number;
@@ -64,6 +65,21 @@ function keyRootStepIdx(fifths: number): number {
 
 function f1(n: number): string {
   return n.toFixed(1);
+}
+
+interface JianpuNoteSpan {
+  nt: AstNote;
+  startColF: number;
+  endColF: number;
+}
+
+function activeSegAtCol(segs: readonly AstTimeSeg[], col: number): AstTimeSeg {
+  let chosen = segs[0];
+  for (const s of segs) {
+    if (s.startCol <= col) chosen = s;
+    else break;
+  }
+  return chosen;
 }
 
 export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): JianpuResult {
@@ -153,13 +169,13 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
     });
   }
 
-  for (const v of voices) {
-    v.notes.sort((a, b) => {
-      if (a.col !== b.col) return a.col - b.col;
-      if (a.isChord !== b.isChord) return a.isChord ? 1 : -1;
-      return 0;
-    });
-  }
+  const voiceSpans: JianpuNoteSpan[][] = voices.map((v) =>
+    computeVoiceNoteSpans(v.notes).map((sp) => ({
+      nt: sp.note,
+      startColF: sp.startTick60 / 15.0,
+      endColF: sp.endTick60 / 15.0,
+    }))
+  );
 
   const totalMeasures = Math.max(1, w.maxMeasure || 1);
   const pageW = 794.0;
@@ -175,7 +191,6 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
 
   const contentW = pageW - marginL - marginR - labelW;
   const sysH = voices.length * staffH + sysGap + (showChords ? chordRowH : 0);
-  const rootSI = keyRootStepIdx(seg.fifths);
 
   const pages: string[] = [];
   let parts: string[] = [];
@@ -319,92 +334,133 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
         }
       }
 
-      const uls: { x1: number; x2: number; lines: number; beat: number }[] = [];
-      for (const nt of v.notes) {
-        if (nt.isChord || nt.col >= cHi || nt.col + nt.dur <= cLo) continue;
-        let visCol = nt.col;
-        let visDur = nt.dur;
-        if (visCol < cLo) {
-          visDur -= cLo - visCol;
-          visCol = cLo;
-        }
-        if (visCol + visDur > cHi) visDur = cHi - visCol;
-        if (visDur <= 0) continue;
+      const uls: { x1: number; x2: number; lines: number; beat: number; grpId: number }[] = [];
+      const tupletMap = new Map<number, { tmActual: number; count: number; x1: number; x2: number; topY: number }>();
+      const tupletOrder: number[] = [];
 
-        const nx = sysX + (visCol - cLo) * colW + Math.max(4, colW * 0.42);
+      for (const sp of voiceSpans[vi]) {
+        const nt = sp.nt;
+        if (nt.isChord || sp.startColF >= cHi - 1e-6 || sp.endColF <= cLo + 1e-6) continue;
+        const visStartF = Math.max(sp.startColF, cLo);
+        const visEndF = Math.min(sp.endColF, cHi);
+        const visDurF = visEndF - visStartF;
+        if (visDurF <= 1e-6) continue;
+
+        const isFracGrp = nt.grpId > 0 && (nt.tmActual > 0 || nt.durDen > 1);
+        const nx = isFracGrp
+          ? sysX + (visStartF - cLo) * colW + (visDurF * colW) * 0.5
+          : sysX + (visStartF - cLo) * colW + Math.max(4, colW * 0.42);
+
+        const curSeg = activeSegAtCol(workSegs, nt.col);
+        const curRootSI = keyRootStepIdx(curSeg.fifths);
+
         let dig = '0';
         let octDiff = 0;
         let accStr = '';
         if (!nt.isRest) {
           const si = stepIdx(nt.step);
-          const solm = (((si - rootSI) % 7) + 7) % 7 + 1;
+          const solm = (((si - curRootSI) % 7) + 7) % 7 + 1;
           dig = String(solm);
-          octDiff = si < rootSI ? nt.octave - 5 : nt.octave - 4;
+          octDiff = si < curRootSI ? nt.octave - 5 : nt.octave - 4;
           if (nt.step.length > 0) {
-            const diatAl = keyRootAlter(seg.fifths, nt.step);
-            if (nt.alter !== diatAl) {
-              if (nt.alter === 2) accStr = '𝄪';
-              else if (nt.alter === 1) accStr = '♯';
-              else if (nt.alter === 0) accStr = '♮';
-              else if (nt.alter === -1) accStr = '♭';
-              else if (nt.alter === -2) accStr = '𝄫';
-            }
+            const diatAl = keyRootAlter(curSeg.fifths, nt.step);
+            const delta = nt.degree === 0 ? nt.alter : nt.alter - diatAl;
+            if (delta >= 2) accStr = '𝄪';
+            else if (delta === 1) accStr = '♯';
+            else if (delta === -1) accStr = '♭';
+            else if (delta <= -2) accStr = '𝄫';
           }
         }
 
         if (accStr !== '') {
-          parts.push(`<text x="${f1(nx - 9.5)}" y="${f1(noteY - 5)}" font-size="8.5" fill="#111827">${accStr}</text>`);
+          const accOff = isFracGrp ? 6.2 : 7.6;
+          parts.push(`<text x="${f1(nx - accOff)}" y="${f1(noteY - 6.2)}" text-anchor="middle" font-size="8" fill="#111827">${accStr}</text>`);
         }
         parts.push(`<text x="${f1(nx)}" y="${f1(noteY)}" text-anchor="middle" font-size="14.5" class="jp-num">${dig}</text>`);
 
-        let qRatio = visDur / 4.0;
-        if (nt.durNum > 0 && nt.durDen > 0 && nt.tmActual > 0) {
+        let qRatio = visDurF / 4.0;
+        if (nt.durNum > 0 && nt.durDen > 0 && (nt.tmActual > 0 || nt.durDen > 1)) {
           qRatio = nt.durNum / (60.0 * nt.durDen);
         }
+        const qWritten = nt.tmActual > 0 && nt.tmNormal > 0 ? (qRatio * nt.tmActual) / nt.tmNormal : qRatio;
         let nUL = 0;
         let hasDot = false;
-        if (qRatio <= 0.16) nUL = 3;
-        else if (qRatio <= 0.30) nUL = 2;
-        else if (qRatio <= 0.42) { nUL = 2; hasDot = true; }
-        else if (qRatio <= 0.60) nUL = 1;
-        else if (qRatio <= 0.85) { nUL = 1; hasDot = true; }
-        else if (Math.abs(qRatio - 1.5) < 0.08) hasDot = true;
+        if (qWritten <= 0.16) nUL = 3;
+        else if (qWritten <= 0.30) nUL = 2;
+        else if (qWritten <= 0.42) { nUL = 2; hasDot = true; }
+        else if (qWritten <= 0.60) nUL = 1;
+        else if (qWritten <= 0.85) { nUL = 1; hasDot = true; }
+        else if (Math.abs(qWritten - 1.5) < 0.08) hasDot = true;
 
         if (hasDot) {
           parts.push(`<circle cx="${f1(nx + 7.5)}" cy="${f1(noteY - 4)}" r="1.4" fill="#111827"/>`);
         }
         if (nUL > 0) {
-          uls.push({ x1: nx - 5.2, x2: nx + 5.2, lines: nUL, beat: Math.floor((visCol - cLo) / 4) });
+          const halfW = isFracGrp ? Math.min(5.2, Math.max(3.2, visDurF * colW * 0.42)) : 5.2;
+          uls.push({ x1: nx - halfW, x2: nx + halfW, lines: nUL, beat: Math.floor((visStartF - cLo) / 4), grpId: nt.grpId });
         }
-        if (!nt.isRest && visDur >= 8) {
-          const nDash = Math.abs(qRatio - 1.5) < 0.08 ? 0 : Math.floor(visDur / 4) - 1;
+        if (!nt.isRest && !isFracGrp && visDurF >= 7.9) {
+          const visDurI = Math.round(visDurF);
+          const nDash = Math.abs(qWritten - 1.5) < 0.08 ? 0 : Math.floor(visDurI / 4) - 1;
           for (let d = 1; d <= nDash; d++) {
-            const dx = sysX + (visCol - cLo + d * 4) * colW + colW * 0.42;
+            const dx = sysX + (visStartF - cLo + d * 4) * colW + colW * 0.42;
             if (dx < sysX + sysW - 4) {
               parts.push(`<text x="${f1(dx)}" y="${f1(noteY - 1)}" text-anchor="middle" font-size="14" class="jp-num">-</text>`);
             }
           }
         }
+        let highDots = 0;
         for (let d = 0; d < octDiff && d < 3; d++) {
           parts.push(`<circle cx="${f1(nx)}" cy="${f1(noteY - 14 - d * 4)}" r="1.35" fill="#111827"/>`);
+          highDots = d + 1;
         }
         const lowBase = noteY + 5 + nUL * 3.4;
         for (let d = 0; d < -octDiff && d < 3; d++) {
           parts.push(`<circle cx="${f1(nx)}" cy="${f1(lowBase + d * 4)}" r="1.35" fill="#111827"/>`);
         }
-        if (nt.tmActual > 0 && (nt.tupletPos === 1 || nt.tupletPos === 3)) {
-          parts.push(`<text x="${f1(nx + 4)}" y="${f1(noteY - 16)}" font-size="8.5" font-style="italic" fill="#374151">${nt.tmActual}</text>`);
+        if (nt.grpId > 0 && nt.tmActual > 0) {
+          const noteTopY = highDots > 0 ? noteY - 14 - (highDots - 1) * 4 - 4.5 : noteY - 14.5;
+          const halfBrk = Math.min(5.5, Math.max(3.5, visDurF * colW * 0.4));
+          const bx1 = nx - halfBrk;
+          const bx2 = nx + halfBrk;
+          const existing = tupletMap.get(nt.grpId);
+          if (existing) {
+            if (bx1 < existing.x1) existing.x1 = bx1;
+            if (bx2 > existing.x2) existing.x2 = bx2;
+            if (noteTopY < existing.topY) existing.topY = noteTopY;
+            existing.count += 1;
+          } else {
+            tupletMap.set(nt.grpId, { tmActual: nt.tmActual, count: 1, x1: bx1, x2: bx2, topY: noteTopY });
+            tupletOrder.push(nt.grpId);
+          }
         }
         if (nt.tieStart) {
-          const tx2 = Math.min(sysX + sysW, nx + visDur * colW);
+          let tx2 = Math.min(sysX + sysW, sysX + (visEndF - cLo) * colW);
+          if (tx2 <= nx + 4) tx2 = Math.min(sysX + sysW, nx + visDurF * colW);
           parts.push(`<path d="M ${f1(nx + 3)} ${f1(noteY - 12)} Q ${f1((nx + tx2) / 2)} ${f1(noteY - 19)} ${f1(tx2 - 2)} ${f1(noteY - 12)}" class="jp-tie"/>`);
         }
-        if (showLyrics && nt.col >= cLo) {
+        if (showLyrics && sp.startColF >= cLo - 1e-6) {
           const lyr = nt.lyric !== null && nt.lyric !== undefined ? nt.lyric : nt.tieLyric ? '—' : '';
           if (lyr !== '') {
             parts.push(`<text x="${f1(nx)}" y="${f1(noteY + 25)}" text-anchor="middle" class="jp-lyr">${escXML(lyr)}</text>`);
           }
         }
+      }
+
+      for (const gid of tupletOrder) {
+        const tb = tupletMap.get(gid)!;
+        if (tb.x2 - tb.x1 < 6) continue;
+        const by = tb.topY - 3.0;
+        const mid = (tb.x1 + tb.x2) * 0.5;
+        const gap = 6.0;
+        let pathD = `M ${f1(tb.x1)} ${f1(by + 3.2)} L ${f1(tb.x1)} ${f1(by)}`;
+        if (mid - gap > tb.x1 + 1.5) pathD += ` L ${f1(mid - gap)} ${f1(by)}`;
+        if (tb.x2 - 1.5 > mid + gap) pathD += ` M ${f1(mid + gap)} ${f1(by)} L ${f1(tb.x2)} ${f1(by)}`;
+        else pathD += ` M ${f1(tb.x2)} ${f1(by)}`;
+        pathD += ` L ${f1(tb.x2)} ${f1(by + 3.2)}`;
+        const dispNum = tb.count > tb.tmActual && tb.count % tb.tmActual === 0 ? tb.count : tb.tmActual;
+        parts.push(`<path d="${pathD}" fill="none" stroke="#374151" stroke-width="0.9"/>`);
+        parts.push(`<text x="${f1(mid)}" y="${f1(by + 2.8)}" text-anchor="middle" font-size="8.5" font-weight="700" font-style="italic" fill="#374151">${dispNum}</text>`);
       }
 
       for (let lvl = 1; lvl <= 3; lvl++) {
@@ -413,7 +469,14 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
         while (i < uls.length) {
           if (uls[i].lines < lvl) { i++; continue; }
           let j = i;
-          while (j + 1 < uls.length && uls[j + 1].lines >= lvl && uls[j + 1].beat === uls[i].beat) j++;
+          while (
+            j + 1 < uls.length &&
+            uls[j + 1].lines >= lvl &&
+            ((uls[i].grpId > 0 && uls[j + 1].grpId === uls[i].grpId) ||
+              (uls[i].grpId === 0 && uls[j + 1].grpId === 0 && uls[j + 1].beat === uls[i].beat))
+          ) {
+            j++;
+          }
           parts.push(`<line x1="${f1(uls[i].x1)}" y1="${f1(ly)}" x2="${f1(uls[j].x2)}" y2="${f1(ly)}" class="jp-ul"/>`);
           i = j + 1;
         }
