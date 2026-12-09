@@ -24,7 +24,14 @@ import {
   type EngineSettings,
   type ServerProfile,
 } from './serverProfiles';
-import type { FileReadResult } from './types';
+import type {
+  DesktopCloudManifest,
+  DesktopCloudPingResult,
+  DesktopCloudSingleResult,
+  DesktopCloudStatus,
+  DesktopCloudSummary,
+  FileReadResult,
+} from './types';
 
 export type { ApiError, EngineMode, EngineSettings, ServerProfile, StudioBackend, SyncConflictInfo, SyncSummary };
 
@@ -404,3 +411,145 @@ export const api = {
 export function subscribeEvents(handlers: EventHandlers): () => void {
   return activeBackend().subscribeEvents(handlers);
 }
+
+async function cloudJSON<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (init?.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const res = await remoteBackend.rawFetch(path, { ...init, headers });
+  const text = await res.text();
+  let parsed: Record<string, unknown> = {};
+  if (text) {
+    try {
+      parsed = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      parsed = { error: text };
+    }
+  }
+  if (!res.ok) {
+    const err = new Error(String(parsed.error || `HTTP ${res.status}`)) as ApiError & {
+      statusPayload?: DesktopCloudStatus;
+      resultPayload?: DesktopCloudSingleResult;
+    };
+    err.status = res.status;
+    if (typeof parsed.code === 'string') err.code = parsed.code;
+    if (parsed.status && typeof parsed.status === 'object') {
+      err.statusPayload = parsed.status as DesktopCloudStatus;
+    }
+    if (parsed.result && typeof parsed.result === 'object') {
+      err.resultPayload = parsed.result as DesktopCloudSingleResult;
+    }
+    throw err;
+  }
+  return parsed as unknown as T;
+}
+
+const cloudListeners = new Set<(st: DesktopCloudStatus) => void>();
+function emitCloudStatus(st: DesktopCloudStatus): DesktopCloudStatus {
+  cloudListeners.forEach((fn) => fn(st));
+  return st;
+}
+
+/** Desktop-only native Go cloud sync controller (calls local 127.0.0.1:0 loopback strictly). */
+export const desktopCloud = {
+  onChange(cb: (st: DesktopCloudStatus) => void): () => void {
+    cloudListeners.add(cb);
+    return () => cloudListeners.delete(cb);
+  },
+  async status(): Promise<DesktopCloudStatus> {
+    return emitCloudStatus(await cloudJSON<DesktopCloudStatus>('/api/v1/cloud/status'));
+  },
+  async updateConfig(patch: {
+    enabled?: boolean;
+    autoSyncOnSave?: boolean;
+    serverUrl?: string;
+  }): Promise<DesktopCloudStatus> {
+    return emitCloudStatus(
+      await cloudJSON<DesktopCloudStatus>('/api/v1/cloud/config', {
+        method: 'PUT',
+        body: JSON.stringify(patch),
+      })
+    );
+  },
+  ping(url?: string): Promise<DesktopCloudPingResult> {
+    const q = url ? `?url=${encodeURIComponent(url)}` : '';
+    return cloudJSON<DesktopCloudPingResult>(`/api/v1/cloud/ping${q}`);
+  },
+  async loginAccount(serverUrl: string, username: string, password: string): Promise<DesktopCloudStatus> {
+    return emitCloudStatus(
+      await cloudJSON<DesktopCloudStatus>('/api/v1/cloud/login', {
+        method: 'POST',
+        body: JSON.stringify({ serverUrl, username, password }),
+      })
+    );
+  },
+  async registerAccount(
+    serverUrl: string,
+    username: string,
+    password: string,
+    inviteCode = ''
+  ): Promise<DesktopCloudStatus> {
+    return emitCloudStatus(
+      await cloudJSON<DesktopCloudStatus>('/api/v1/cloud/register', {
+        method: 'POST',
+        body: JSON.stringify({ serverUrl, username, password, inviteCode: inviteCode || undefined }),
+      })
+    );
+  },
+  async loginSecret(serverUrl: string, secret: string, staticToken = false): Promise<DesktopCloudStatus> {
+    return emitCloudStatus(
+      await cloudJSON<DesktopCloudStatus>('/api/v1/cloud/login', {
+        method: 'POST',
+        body: JSON.stringify({ serverUrl, secret, staticToken }),
+      })
+    );
+  },
+  async redeemInvite(inviteCode: string): Promise<DesktopCloudStatus> {
+    return emitCloudStatus(
+      await cloudJSON<DesktopCloudStatus>('/api/v1/cloud/redeem-invite', {
+        method: 'POST',
+        body: JSON.stringify({ inviteCode }),
+      })
+    );
+  },
+  async logout(): Promise<DesktopCloudStatus> {
+    return emitCloudStatus(await cloudJSON<DesktopCloudStatus>('/api/v1/cloud/logout', { method: 'POST' }));
+  },
+  remoteFiles(): Promise<DesktopCloudManifest> {
+    return cloudJSON<DesktopCloudManifest>('/api/v1/cloud/remote-files');
+  },
+  async syncNow(): Promise<{ summary: DesktopCloudSummary; status: DesktopCloudStatus }> {
+    const res = await cloudJSON<{ summary: DesktopCloudSummary; status: DesktopCloudStatus }>('/api/v1/cloud/sync', {
+      method: 'POST',
+    });
+    emitCloudStatus(res.status);
+    return res;
+  },
+  async syncFile(
+    path: string,
+    direction: 'push' | 'pull',
+    force = false
+  ): Promise<{ result: DesktopCloudSingleResult; status: DesktopCloudStatus }> {
+    const res = await cloudJSON<{ result: DesktopCloudSingleResult; status: DesktopCloudStatus }>(
+      '/api/v1/cloud/sync-file',
+      {
+        method: 'POST',
+        body: JSON.stringify({ path, direction, force }),
+      }
+    );
+    emitCloudStatus(res.status);
+    return res;
+  },
+  async resolveConflict(
+    path: string,
+    choice: 'keep-local' | 'use-remote' | 'save-copy'
+  ): Promise<DesktopCloudStatus> {
+    return emitCloudStatus(
+      await cloudJSON<DesktopCloudStatus>('/api/v1/cloud/resolve', {
+        method: 'POST',
+        body: JSON.stringify({ path, choice }),
+      })
+    );
+  },
+};

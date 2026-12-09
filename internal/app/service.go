@@ -18,6 +18,7 @@ import (
 	"tymp-studio/internal/engine"
 	"tymp-studio/internal/jianpu"
 	"tymp-studio/internal/sv2"
+	"tymp-studio/internal/syncclient"
 	"tymp-studio/internal/workspace"
 )
 
@@ -32,6 +33,7 @@ type Options struct {
 	DisableRegister   bool
 	AllowAIFullAccess bool
 	IsDesktop         bool
+	CloudConfigPath   string // optional override for desktop cloud_sync.json (used in tests)
 	AuthConfig        auth.Config
 }
 
@@ -66,6 +68,7 @@ type Service struct {
 	Converter *converter.Pipeline
 	Audio     *audio.Server
 	AI        *ai.Orchestrator
+	Cloud     *syncclient.Manager // non-nil strictly in desktop GUI mode (IsDesktop=true)
 
 	subMu sync.RWMutex
 	subs  map[int]func(Event)
@@ -177,6 +180,16 @@ func NewService(opts Options) (*Service, error) {
 			s.Broadcast(Event{Topic: "file_changed", Data: map[string]string{"path": ev.Turn.FilePath, "source": "ai"}})
 		}
 	})
+	if opts.IsDesktop {
+		s.Cloud = syncclient.NewManager(opts.CloudConfigPath, func(path, source, sha string) {
+			s.Broadcast(Event{Topic: "file_changed", Data: map[string]string{
+				"path":          path,
+				"source":        source,
+				"sha256":        sha,
+				"workspaceRoot": s.currentStore().Root(),
+			}})
+		})
+	}
 	return s, nil
 }
 

@@ -375,3 +375,80 @@ export interface SnapshotInfo {
   size: number;
   reason: string;
 }
+
+export interface DesktopCloudConflict {
+  path: string;
+  kind: 'modify' | 'create-exists' | 'delete-modified';
+  scopeKey?: string;
+  localSha256: string;
+  remoteSha256: string;
+  baseSha256: string;
+  remoteMtime?: string;
+  detail?: string;
+}
+
+export interface DesktopCloudSummary {
+  pushed: number;
+  pulled: number;
+  deleted: number;
+  metaSynced: number;
+  skipped: number;
+  conflicts: DesktopCloudConflict[];
+  errors: string[];
+  changedPaths?: string[];
+  syncedAt: string;
+}
+
+export interface DesktopCloudStatus {
+  enabled: boolean;
+  autoSyncOnSave: boolean;
+  serverUrl: string;
+  connected: boolean;
+  authKind?: string;
+  username?: string;
+  role?: string;
+  aiAccess: boolean;
+  aiInviteConfigured: boolean;
+  remoteWorkspace?: string;
+  localWorkspace?: string;
+  scopeKey?: string;
+  expiresAt?: string;
+  syncing: boolean;
+  lastSyncAt?: string;
+  lastError?: string;
+  lastSummary?: DesktopCloudSummary;
+  conflicts: DesktopCloudConflict[];
+  trackedCount: number;
+}
+
+export interface DesktopCloudPingResult {
+  ok: boolean;
+  latencyMs: number;
+  apiVersion?: number;
+  headless?: boolean;
+  authEnabled: boolean;
+  authenticated: boolean;
+  accountsEnabled: boolean;
+  allowRegister: boolean;
+  username?: string;
+  role?: string;
+  aiAccess?: boolean;
+  version?: string;
+  capabilities?: Record<string, boolean>;
+  error?: string;
+}
+
+export interface DesktopCloudManifest {
+  workspaceRoot: string;
+  generatedAt: string;
+  entries: Array<{ path: string; sha256: string; size: number; mtime: string }>;
+}
+
+export interface DesktopCloudSingleResult {
+  ok: boolean;
+  path: string;
+  direction: 'push' | 'pull';
+  sha256?: string;
+  conflict?: DesktopCloudConflict;
+  message: string;
+}

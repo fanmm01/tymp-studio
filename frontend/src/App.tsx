@@ -16,7 +16,8 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { api, engineController, isWailsDesktop, subscribeEvents, type EngineMode } from './api/client';
+import { api, desktopCloud, engineController, isWailsDesktop, subscribeEvents, type EngineMode } from './api/client';
+import type { DesktopCloudStatus } from './api/types';
 import { audioEngine } from './audio/AudioEngine';
 import { OctaveGridEditor } from './canvas/OctaveGridEditor';
 import type { TouchSelectMode } from './canvas/touchGestureController';
@@ -76,6 +77,7 @@ const StudioInner: React.FC = () => {
   const [engineMode, setEngineMode] = useState<EngineMode>(() => engineController.getMode());
   const [subscriptionKey, setSubscriptionKey] = useState<string>(() => engineController.getSubscriptionKey());
   const [pendingSyncCount, setPendingSyncCount] = useState(() => engineController.getPendingSyncCount());
+  const [cloudStatus, setCloudStatus] = useState<DesktopCloudStatus | null>(null);
   const autoCollapsedRef = useRef(false);
 
   useEffect(() => {
@@ -88,6 +90,26 @@ const StudioInner: React.FC = () => {
   }, []);
 
   const booted = useStudioStore((s) => s.booted);
+  const systemWsRoot = useStudioStore((s) => s.system?.workspaceRoot ?? '');
+
+  useEffect(() => {
+    if (!booted || !isWailsDesktop()) return;
+    let alive = true;
+    // Reads local 127.0.0.1:0 loopback config only — makes zero external network calls when sync is off.
+    void desktopCloud
+      .status()
+      .then((st) => {
+        if (alive) setCloudStatus(st);
+      })
+      .catch(() => { /* ignore */ });
+    const unsub = desktopCloud.onChange((st) => {
+      if (alive) setCloudStatus(st);
+    });
+    return () => {
+      alive = false;
+      unsub();
+    };
+  }, [booted, systemWsRoot]);
   const playing = useStudioStore((s) => s.playing);
   const theme = useStudioStore((s) => s.theme);
   const themeMode = useStudioStore((s) => s.themeMode);
@@ -349,6 +371,18 @@ const StudioInner: React.FC = () => {
         engineMode={isWailsDesktop() ? undefined : engineMode}
         pendingSyncCount={pendingSyncCount}
         onOpenServerPair={isWailsDesktop() ? undefined : () => setModal('server-pair')}
+        desktopCloud={
+          isWailsDesktop() && cloudStatus
+            ? {
+                connected: cloudStatus.connected,
+                enabled: cloudStatus.enabled,
+                username: cloudStatus.username,
+                conflictCount: cloudStatus.conflicts?.length ?? 0,
+                serverUrl: cloudStatus.serverUrl,
+              }
+            : null
+        }
+        onOpenDesktopCloud={isWailsDesktop() ? () => setModal('desktop-cloud') : undefined}
       />
 
       <input

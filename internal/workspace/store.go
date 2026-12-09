@@ -136,7 +136,8 @@ func (s *Store) SafePath(rel string) (string, error) {
 	}
 	baseLow := strings.ToLower(filepath.Base(cleaned))
 	if baseLow == ".tymp-users.json" || baseLow == ".tymp-users.json.tmp" ||
-		baseLow == ".tymp-sessions.json" || baseLow == ".tymp-sessions.json.tmp" {
+		baseLow == ".tymp-sessions.json" || baseLow == ".tymp-sessions.json.tmp" ||
+		baseLow == ".tymp-cloud-sync.json" || baseLow == ".tymp-cloud-sync.json.tmp" {
 		return "", ErrPathEscape
 	}
 	joined := filepath.Join(s.realRoot, cleaned)

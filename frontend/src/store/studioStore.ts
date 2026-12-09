@@ -72,6 +72,7 @@ export type ModalKind =
   | 'keymap'
   | 'elevate'
   | 'server-pair'
+  | 'desktop-cloud'
   | 'theme';
 
 export interface UnsavedPromptState {
@@ -1611,6 +1612,17 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
     applyExternalReload: async (path, source) => {
       const st = get();
+      if (source === 'cloud-delete') {
+        void st.refreshFiles();
+        if (path === st.filePath) {
+          if (st.dirty) {
+            st.showToast(`云端已删除 ${path}，但当前编辑器有未保存改动，已保留缓冲区`, 'warn');
+          } else {
+            st.showToast(`云端同步已移除 ${path}（本地已留存快照）`, 'info');
+          }
+        }
+        return;
+      }
       if (path !== st.filePath) {
         void st.refreshFiles();
         return;
@@ -1629,6 +1641,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
           return;
         }
         cancelPendingParse();
+        editVersion++;
         const entry: AppliedUndo = {
           label: `热重载 (${source})`,
           beforeText: cur.content,
@@ -1645,7 +1658,12 @@ export const useStudioStore = create<StudioState>((set, get) => {
           undoStack: [...cur.undoStack.slice(-199), entry],
           redoStack: [],
         });
-        cur.showToast(`AI (${source}) 已更新乐谱，已压入 Undo 栈 (Ctrl+Z 可撤)`, 'success');
+        cur.showToast(
+          source === 'cloud-sync'
+            ? '云端同步已更新当前乐谱，已压入 Undo 栈 (Ctrl+Z 可撤)'
+            : `AI (${source}) 已更新乐谱，已压入 Undo 栈 (Ctrl+Z 可撤)`,
+          'success'
+        );
       } catch {
         // ignore transient errors
       }

@@ -23,6 +23,7 @@ import (
 	"tymp-studio/internal/engine"
 	"tymp-studio/internal/jianpu"
 	"tymp-studio/internal/sv2"
+	"tymp-studio/internal/syncclient"
 	"tymp-studio/internal/workspace"
 
 	"github.com/gorilla/websocket"
@@ -818,6 +819,9 @@ func (s *HTTPServer) routes() {
 				writeErr(w, code, err)
 				return
 			}
+			if s.svc.Cloud != nil && s.svc.Opts.IsDesktop {
+				s.svc.Cloud.AutoPushFileIfTracked(usvc.Store, body.Path)
+			}
 			writeJSON(w, 200, map[string]any{"ok": true, "sha256": sha})
 		case http.MethodDelete:
 			p := r.URL.Query().Get("path")
@@ -925,6 +929,9 @@ func (s *HTTPServer) routes() {
 			}
 			writeErr(w, code, err)
 			return
+		}
+		if s.svc.Cloud != nil && s.svc.Opts.IsDesktop {
+			s.svc.Cloud.AutoPushMetaIfTracked(usvc.Store, body.Path)
 		}
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	}))
@@ -1423,6 +1430,239 @@ func (s *HTTPServer) routes() {
 		}
 		w.WriteHeader(http.StatusNotFound)
 	}))
+
+	// Desktop-only optional cloud sync endpoints (strictly unavailable / 404 on remote servers)
+	if s.svc.Opts.IsDesktop && s.svc.Cloud != nil {
+		s.mux.HandleFunc("/api/v1/cloud/status", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			writeJSON(w, 200, s.svc.Cloud.Status(s.svc.Store.Root()))
+		})
+
+		s.mux.HandleFunc("/api/v1/cloud/config", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPut && r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			var patch syncclient.ConfigPatch
+			if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&patch); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			st, err := s.svc.Cloud.UpdateConfig(s.svc.Store.Root(), patch)
+			if err != nil {
+				writeJSON(w, 400, map[string]any{"error": err.Error(), "status": st})
+				return
+			}
+			writeJSON(w, 200, st)
+		})
+
+		s.mux.HandleFunc("/api/v1/cloud/ping", func(w http.ResponseWriter, r *http.Request) {
+			rawURL := strings.TrimSpace(r.URL.Query().Get("url"))
+			if r.Method == http.MethodPost && rawURL == "" {
+				var body struct {
+					URL string `json:"url"`
+				}
+				_ = json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&body)
+				rawURL = body.URL
+			}
+			writeJSON(w, 200, s.svc.Cloud.Ping(r.Context(), rawURL))
+		})
+
+		s.mux.HandleFunc("/api/v1/cloud/login", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			var body struct {
+				ServerURL   string `json:"serverUrl"`
+				Username    string `json:"username"`
+				Password    string `json:"password"`
+				Secret      string `json:"secret"`
+				StaticToken bool   `json:"staticToken"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&body); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			var (
+				st  syncclient.Status
+				err error
+			)
+			if strings.TrimSpace(body.Username) != "" {
+				st, err = s.svc.Cloud.LoginAccount(r.Context(), s.svc.Store.Root(), body.ServerURL, body.Username, body.Password)
+			} else {
+				st, err = s.svc.Cloud.LoginSecret(r.Context(), s.svc.Store.Root(), body.ServerURL, body.Secret, body.StaticToken)
+			}
+			if err != nil {
+				writeErr(w, http.StatusUnauthorized, err)
+				return
+			}
+			writeJSON(w, 200, st)
+		})
+
+		s.mux.HandleFunc("/api/v1/cloud/register", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			var body struct {
+				ServerURL  string `json:"serverUrl"`
+				Username   string `json:"username"`
+				Password   string `json:"password"`
+				InviteCode string `json:"inviteCode"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&body); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			st, err := s.svc.Cloud.RegisterAccount(r.Context(), s.svc.Store.Root(), body.ServerURL, body.Username, body.Password, body.InviteCode)
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, st)
+		})
+
+		s.mux.HandleFunc("/api/v1/cloud/redeem-invite", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			var body struct {
+				InviteCode string `json:"inviteCode"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&body); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			st, err := s.svc.Cloud.RedeemInvite(r.Context(), s.svc.Store.Root(), body.InviteCode)
+			if err != nil {
+				writeErr(w, http.StatusForbidden, err)
+				return
+			}
+			writeJSON(w, 200, st)
+		})
+
+		s.mux.HandleFunc("/api/v1/cloud/logout", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			st, err := s.svc.Cloud.Logout(r.Context(), s.svc.Store.Root())
+			if err != nil {
+				writeErr(w, 500, err)
+				return
+			}
+			writeJSON(w, 200, st)
+		})
+
+		s.mux.HandleFunc("/api/v1/cloud/remote-files", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			man, err := s.svc.Cloud.ListRemoteFiles(r.Context())
+			if err != nil {
+				code := 502
+				if errors.Is(err, syncclient.ErrNotConnected) {
+					code = 401
+				}
+				writeErr(w, code, err)
+				return
+			}
+			writeJSON(w, 200, man)
+		})
+
+		s.mux.HandleFunc("/api/v1/cloud/sync", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
+			defer cancel()
+			sum, err := s.svc.Cloud.SyncNow(ctx, s.svc.Store)
+			if err != nil {
+				code := 502
+				if errors.Is(err, syncclient.ErrNotConnected) {
+					code = 401
+				}
+				writeErr(w, code, err)
+				return
+			}
+			writeJSON(w, 200, map[string]any{
+				"summary": sum,
+				"status":  s.svc.Cloud.Status(s.svc.Store.Root()),
+			})
+		})
+
+		s.mux.HandleFunc("/api/v1/cloud/sync-file", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			var body struct {
+				Path      string `json:"path"`
+				Direction string `json:"direction"` // push | pull
+				Force     bool   `json:"force"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&body); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+			defer cancel()
+			res, err := s.svc.Cloud.SyncSingleFile(ctx, s.svc.Store, body.Path, body.Direction, body.Force)
+			if err != nil {
+				if errors.Is(err, syncclient.ErrConflict) && res != nil {
+					writeJSON(w, http.StatusConflict, map[string]any{
+						"error":  res.Message,
+						"code":   "conflict",
+						"result": res,
+						"status": s.svc.Cloud.Status(s.svc.Store.Root()),
+					})
+					return
+				}
+				code := 500
+				if errors.Is(err, syncclient.ErrNotConnected) {
+					code = 401
+				} else if errors.Is(err, workspace.ErrPathEscape) {
+					code = 403
+				}
+				writeErr(w, code, err)
+				return
+			}
+			writeJSON(w, 200, map[string]any{
+				"result": res,
+				"status": s.svc.Cloud.Status(s.svc.Store.Root()),
+			})
+		})
+
+		s.mux.HandleFunc("/api/v1/cloud/resolve", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			var body struct {
+				Path   string `json:"path"`
+				Choice string `json:"choice"` // keep-local | use-remote | save-copy
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&body); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+			defer cancel()
+			st, err := s.svc.Cloud.ResolveConflict(ctx, s.svc.Store, body.Path, body.Choice)
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 200, st)
+		})
+	}
 
 	// Embedded SPA frontend
 	if s.staticFS != nil {

@@ -16,6 +16,7 @@ import {
 import { api, engineController, type ApiError } from '../api/client';
 import { loadRememberedAccount, saveRememberedAccount } from '../api/serverProfiles';
 import type { Sv2Instance, Sv2PushPlan } from '../api/types';
+import { DesktopCloudSyncModal } from './DesktopCloudSyncModal';
 import { ServerPairModal } from './ServerPairModal';
 import { ThemeModal } from './ThemeSwitcher';
 import { useStudioStore } from '../store/studioStore';
@@ -1588,6 +1589,7 @@ export const StudioModals: React.FC = () => {
       {modal === 'palette' && <CommandPalette onClose={close} />}
       {modal === 'keymap' && <KeymapHelpModal onClose={close} />}
       {modal === 'server-pair' && <ServerPairModal onClose={close} />}
+      {modal === 'desktop-cloud' && <DesktopCloudSyncModal onClose={close} />}
       {modal === 'theme' && <ThemeModal onClose={close} />}
       {unsavedPrompt && <UnsavedGuardModal />}
       {saveConflict && <SaveConflictModal />}

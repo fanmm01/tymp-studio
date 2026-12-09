@@ -53,6 +53,14 @@ export interface TopBarProps {
   engineMode?: 'hybrid' | 'remote' | 'offline';
   pendingSyncCount?: number;
   onOpenServerPair?: () => void;
+  desktopCloud?: {
+    connected: boolean;
+    enabled: boolean;
+    username?: string;
+    conflictCount: number;
+    serverUrl?: string;
+  } | null;
+  onOpenDesktopCloud?: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -60,6 +68,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   engineMode,
   pendingSyncCount = 0,
   onOpenServerPair,
+  desktopCloud,
+  onOpenDesktopCloud,
 }) => {
   const viewport = useViewportMode();
   const isPhone = viewport.layoutTier === 'phone';
@@ -509,6 +519,38 @@ export const TopBar: React.FC<TopBarProps> = ({
             {engineMode === 'hybrid' ? '🟢' : engineMode === 'remote' ? '🌐' : '✈️'}
             <span>{modeLabel}</span>
             {pendingSyncCount > 0 && <span className="mode-capsule-badge">{pendingSyncCount}</span>}
+          </button>
+        )}
+        {onOpenDesktopCloud && (
+          <button
+            type="button"
+            className={`btn btn-ghost-border ${desktopCloud?.connected && desktopCloud.enabled ? 'btn-active' : ''}`}
+            onClick={onOpenDesktopCloud}
+            title={
+              desktopCloud?.connected
+                ? `云同步${desktopCloud.enabled ? '已启用' : '已暂停'} · @${desktopCloud.username || 'admin'} · ${desktopCloud.serverUrl || ''}`
+                : '桌面端可选云同步：连接 154.8.155.71:27865 与手机端双向同步乐谱'
+            }
+            data-testid="desktop-cloud-btn"
+            style={{ gap: 5 }}
+          >
+            {desktopCloud?.connected && desktopCloud.enabled ? (
+              <Cloud size={13} color="var(--success)" />
+            ) : (
+              <CloudOff size={13} />
+            )}
+            <span>
+              {desktopCloud?.connected
+                ? desktopCloud.username
+                  ? `@${desktopCloud.username}`
+                  : '云端'
+                : '云同步'}
+            </span>
+            {desktopCloud && desktopCloud.conflictCount > 0 && (
+              <span className="mode-capsule-badge" style={{ background: 'var(--warn)', color: '#111' }}>
+                {desktopCloud.conflictCount}
+              </span>
+            )}
           </button>
         )}
         <button
