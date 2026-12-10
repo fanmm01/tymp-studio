@@ -893,7 +893,7 @@ func (s *HTTPServer) routes() {
 			Path string              `json:"path"`
 			Spec engine.NewScoreSpec `json:"spec"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&body); err != nil {
 			writeErr(w, 400, err)
 			return
 		}
@@ -930,7 +930,7 @@ func (s *HTTPServer) routes() {
 			Meta          workspace.ProjectMeta `json:"meta"`
 			WorkspaceRoot string                `json:"workspaceRoot"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&body); err != nil {
 			writeErr(w, 400, err)
 			return
 		}
@@ -970,7 +970,7 @@ func (s *HTTPServer) routes() {
 			Path   string `json:"path"`
 			SnapID string `json:"snapId"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&body); err != nil {
 			writeErr(w, 400, err)
 			return
 		}
@@ -1255,7 +1255,7 @@ func (s *HTTPServer) routes() {
 		var body struct {
 			ConfirmToken string `json:"confirmToken"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&body); err != nil {
 			writeErr(w, 400, err)
 			return
 		}
@@ -1324,7 +1324,7 @@ func (s *HTTPServer) routes() {
 			Secret     string `json:"secret"`
 			TTLMinutes int    `json:"ttlMinutes"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&body); err != nil {
 			writeErr(w, 400, err)
 			return
 		}

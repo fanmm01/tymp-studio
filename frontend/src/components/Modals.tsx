@@ -1533,6 +1533,8 @@ const CommandPalette: React.FC<{ onClose: () => void }> = ({ onClose }) => {
       { label: '新增声部 / 段落 (tympTools)', kbd: '', run: () => st.setModal('add-track') },
       { label: '重排拍号与标尺 (tympTools remeter)', kbd: '', run: () => st.setModal('remeter') },
       { label: '补全 / 对齐节拍指示 (#timestamp:)', kbd: '', run: () => void st.syncTimestampRulersNow() },
+      { label: 'AI: 新建空白会话（开启全新上下文）', kbd: '', run: () => { st.setRightTab('ai'); st.createNewAiSession(); } },
+      { label: 'AI: 清空当前会话并重置上下文', kbd: '', run: () => { st.setRightTab('ai'); st.clearCurrentAiSession(); } },
       {
         label: `切换空格键默认行为（当前：${SPACEBAR_BEHAVIOR_META[st.spacebarBehavior].shortLabel}）`,
         kbd: '',

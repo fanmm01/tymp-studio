@@ -207,6 +207,40 @@ export interface SparseLyricDraft {
   text: string;
 }
 
+export interface StoredChatToolError {
+  toolName: string;
+  error: string;
+}
+
+export interface StoredChatMessage {
+  id: string;
+  role: 'user' | 'ai';
+  turnId?: string;
+  aiSource?: AiSource;
+  permission?: PermissionMode;
+  requestedModel?: string;
+  model?: string;
+  text: string;
+  thoughts: string[];
+  tools: string[];
+  toolErrors?: StoredChatToolError[];
+  artifacts?: AiArtifactInfo[];
+  error?: string;
+  pending?: boolean;
+  timestamp: string;
+}
+
+export interface AiSessionRecord {
+  id: string;
+  title: string;
+  source: AiSource;
+  conversationId?: string;
+  createdAt: string;
+  updatedAt: string;
+  lastModel?: string;
+  messages: StoredChatMessage[];
+}
+
 export interface ProjectMeta {
   version: number;
   pitchMode?: PitchMode;
@@ -215,6 +249,9 @@ export interface ProjectMeta {
   mixer?: Record<string, MixerChannel>;
   conversationId?: string;
   cloudConversationId?: string;
+  aiSessions?: AiSessionRecord[];
+  activeAiSessionId?: string;
+  activeCloudAiSessionId?: string;
   sv2InstanceId?: string;
   sv2ProjectFilter?: string;
   lyricDrafts?: SparseLyricDraft[];

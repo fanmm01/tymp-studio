@@ -71,18 +71,67 @@ type SparseLyricDraft struct {
 	Text      string `json:"text"`
 }
 
+type AIToolError struct {
+	ToolName string `json:"toolName"`
+	Error    string `json:"error"`
+}
+
+type AIArtifactRef struct {
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Title          string `json:"title,omitempty"`
+	Kind           string `json:"kind"`
+	TurnID         string `json:"turnId,omitempty"`
+	ConversationID string `json:"conversationId,omitempty"`
+	Source         string `json:"source,omitempty"`
+	SizeBytes      int64  `json:"sizeBytes"`
+	CreatedAt      string `json:"createdAt,omitempty"`
+	UpdatedAt      string `json:"updatedAt,omitempty"`
+}
+
+type AIStoredMessage struct {
+	ID             string          `json:"id"`
+	Role           string          `json:"role"` // user | ai
+	TurnID         string          `json:"turnId,omitempty"`
+	AISource       string          `json:"aiSource,omitempty"`
+	Permission     string          `json:"permission,omitempty"`
+	RequestedModel string          `json:"requestedModel,omitempty"`
+	Model          string          `json:"model,omitempty"`
+	Text           string          `json:"text"`
+	Thoughts       []string        `json:"thoughts,omitempty"`
+	Tools          []string        `json:"tools,omitempty"`
+	ToolErrors     []AIToolError   `json:"toolErrors,omitempty"`
+	Artifacts      []AIArtifactRef `json:"artifacts,omitempty"`
+	Error          string          `json:"error,omitempty"`
+	Timestamp      string          `json:"timestamp"`
+}
+
+type AISessionRecord struct {
+	ID             string            `json:"id"`
+	Title          string            `json:"title"`
+	Source         string            `json:"source,omitempty"` // local | cloud
+	ConversationID string            `json:"conversationId,omitempty"`
+	CreatedAt      string            `json:"createdAt"`
+	UpdatedAt      string            `json:"updatedAt"`
+	LastModel      string            `json:"lastModel,omitempty"`
+	Messages       []AIStoredMessage `json:"messages"`
+}
+
 type ProjectMeta struct {
-	Version          int                     `json:"version"`
-	PitchMode        string                  `json:"pitchMode,omitempty"` // octave-band | diatonic-roll | chromatic-roll
-	AuxMode          string                  `json:"auxMode,omitempty"`   // auto | expanded | compact
-	CollapsedVoices  []int                   `json:"collapsedVoices,omitempty"`
-	Mixer            map[string]MixerChannel `json:"mixer,omitempty"`
-	ConversationID      string                  `json:"conversationId,omitempty"`
-	CloudConversationID string                  `json:"cloudConversationId,omitempty"`
-	Sv2InstanceID    string                  `json:"sv2InstanceId,omitempty"`
-	Sv2ProjectFilter string                  `json:"sv2ProjectFilter,omitempty"`
-	LyricDrafts      []SparseLyricDraft      `json:"lyricDrafts,omitempty"`
-	CustomKeymap     map[string]string       `json:"customKeymap,omitempty"`
+	Version                int                     `json:"version"`
+	PitchMode              string                  `json:"pitchMode,omitempty"` // octave-band | diatonic-roll | chromatic-roll
+	AuxMode                string                  `json:"auxMode,omitempty"`   // auto | expanded | compact
+	CollapsedVoices        []int                   `json:"collapsedVoices,omitempty"`
+	Mixer                  map[string]MixerChannel `json:"mixer,omitempty"`
+	ConversationID         string                  `json:"conversationId,omitempty"`
+	CloudConversationID    string                  `json:"cloudConversationId,omitempty"`
+	AISessions             []AISessionRecord       `json:"aiSessions,omitempty"`
+	ActiveAISessionID      string                  `json:"activeAiSessionId,omitempty"`
+	ActiveCloudAISessionID string                  `json:"activeCloudAiSessionId,omitempty"`
+	Sv2InstanceID          string                  `json:"sv2InstanceId,omitempty"`
+	Sv2ProjectFilter       string                  `json:"sv2ProjectFilter,omitempty"`
+	LyricDrafts            []SparseLyricDraft      `json:"lyricDrafts,omitempty"`
+	CustomKeymap           map[string]string       `json:"customKeymap,omitempty"`
 }
 
 type SnapshotInfo struct {
@@ -639,13 +688,88 @@ func (s *Store) LoadMeta(rel string) (*ProjectMeta, error) {
 	return &pm, nil
 }
 
+const (
+	maxStoredAISessions     = 30
+	maxStoredAIMsgsPerSess  = 120
+	maxStoredAIThoughts     = 20
+	maxStoredAIThoughtRunes = 2000
+	maxStoredAITextRunes    = 32000
+)
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || len(s) <= maxRunes {
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes])
+}
+
+func sanitizeAISessions(sessions []AISessionRecord, activeLocal, activeCloud string) []AISessionRecord {
+	if len(sessions) == 0 {
+		return nil
+	}
+	cp := make([]AISessionRecord, 0, len(sessions))
+	seen := make(map[string]bool, len(sessions))
+	for _, s := range sessions {
+		id := strings.TrimSpace(s.ID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		s.ID = id
+		s.Title = truncateRunes(strings.TrimSpace(s.Title), 120)
+		if s.Source != "cloud" {
+			s.Source = "local"
+		}
+		msgs := s.Messages
+		if len(msgs) > maxStoredAIMsgsPerSess {
+			msgs = msgs[len(msgs)-maxStoredAIMsgsPerSess:]
+		}
+		cleanMsgs := make([]AIStoredMessage, 0, len(msgs))
+		for _, m := range msgs {
+			m.Text = truncateRunes(m.Text, maxStoredAITextRunes)
+			m.Error = truncateRunes(m.Error, 4000)
+			if len(m.Thoughts) > maxStoredAIThoughts {
+				m.Thoughts = m.Thoughts[len(m.Thoughts)-maxStoredAIThoughts:]
+			}
+			if len(m.Thoughts) > 0 {
+				th := make([]string, len(m.Thoughts))
+				for i, t := range m.Thoughts {
+					th[i] = truncateRunes(t, maxStoredAIThoughtRunes)
+				}
+				m.Thoughts = th
+			}
+			cleanMsgs = append(cleanMsgs, m)
+		}
+		s.Messages = cleanMsgs
+		cp = append(cp, s)
+	}
+	if len(cp) > maxStoredAISessions {
+		sort.SliceStable(cp, func(i, j int) bool {
+			iAct := cp[i].ID == activeLocal || cp[i].ID == activeCloud
+			jAct := cp[j].ID == activeLocal || cp[j].ID == activeCloud
+			if iAct != jAct {
+				return iAct
+			}
+			return cp[i].UpdatedAt > cp[j].UpdatedAt
+		})
+		cp = cp[:maxStoredAISessions]
+	}
+	return cp
+}
+
 func (s *Store) SaveMeta(rel string, pm *ProjectMeta) error {
 	mp, err := s.metaPath(rel)
 	if err != nil {
 		return err
 	}
-	pm.Version = 1
-	b, err := json.MarshalIndent(pm, "", "  ")
+	cp := *pm
+	cp.Version = 1
+	cp.AISessions = sanitizeAISessions(cp.AISessions, cp.ActiveAISessionID, cp.ActiveCloudAISessionID)
+	b, err := json.MarshalIndent(&cp, "", "  ")
 	if err != nil {
 		return err
 	}

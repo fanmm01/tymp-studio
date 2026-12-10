@@ -5,6 +5,7 @@ import { localWorkspace } from '../storage/opfsStore';
 import type {
   AiArtifactInfo,
   AiModelInfo,
+  AiSessionRecord,
   AiSource,
   AiStreamEvent,
   AstResponse,
@@ -36,6 +37,19 @@ import {
 } from '../editor/documentModel';
 import { syncTimestampRulers } from '../editor/timestampRuler';
 import type { SpacebarBehavior } from '../editor/spaceTransaction';
+import {
+  applySessionsToMeta,
+  clearAllSessionsForScope,
+  clearSessionById,
+  collectSessionArtifacts,
+  createEmptySession,
+  DEFAULT_SESSION_TITLE,
+  deleteSessionById,
+  deriveSessionTitle,
+  hydrateSessionsFromMeta,
+  renameSessionById,
+  updateSessionById,
+} from '../editor/aiSessionManager';
 import { audioEngine } from '../audio/AudioEngine';
 import {
   applyThemeToDocument,
@@ -68,6 +82,7 @@ export interface ChatMessage {
   role: 'user' | 'ai';
   turnId?: string;
   aiSource?: AiSource;
+  permission?: PermissionMode;
   requestedModel?: string;
   model?: string; // strictly runtime-confirmed model reported by server stream events
   text: string;
@@ -209,6 +224,12 @@ interface StudioState {
   sv2AutoPush: boolean;
   activeTurnId: string | null;
   activeTurnSource: AiSource | null;
+  activeTurnSessionId: string | null;
+  activeTurnFilePath: string | null;
+  aiSessions: AiSessionRecord[];
+  activeAiSessionId: string | null;
+  activeLocalAiSessionId: string | null;
+  activeCloudAiSessionId: string | null;
   messages: ChatMessage[];
   proposals: PatchProposal[];
   turns: TurnRecord[];
@@ -317,6 +338,12 @@ interface StudioState {
   sendAiPrompt: (prompt: string, selectionNote?: string) => Promise<void>;
   killAiTurn: () => Promise<void>;
   handleAiEvent: (ev: AiStreamEvent) => void;
+  createNewAiSession: () => void;
+  switchAiSession: (sessionId: string) => Promise<void>;
+  clearCurrentAiSession: () => void;
+  renameAiSession: (sessionId: string, title: string) => void;
+  deleteAiSession: (sessionId: string) => void;
+  clearAllAiSessions: (scope?: AiSource | 'all') => void;
   acceptProposal: (id: string) => Promise<void>;
   rejectProposal: (id: string) => Promise<void>;
   rollbackTurn: (turnId: string) => Promise<void>;
@@ -547,6 +574,27 @@ export const useStudioStore = create<StudioState>((set, get) => {
     pendingMetaMap.set(key, entry);
   };
 
+  const persistMetaImmediate = (path: string, meta: ProjectMeta) => {
+    if (!path) return;
+    const wsRoot = get().system?.workspaceRoot ?? '';
+    const key = metaKey(wsRoot, path);
+    const prev = pendingMetaMap.get(key);
+    if (prev?.timer !== null && prev?.timer !== undefined) {
+      clearTimeout(prev.timer);
+    }
+    pendingMetaMap.set(key, {
+      timer: null,
+      workspaceRoot: wsRoot,
+      path,
+      meta,
+      inFlight: prev?.inFlight ?? false,
+      dirtyAgain: prev?.inFlight ? true : false,
+    });
+    void sendPendingMetaEntry(key, undefined, (p, msg) => {
+      get().showToast(`侧车元数据保存失败 (${p}): ${msg}`, 'warn');
+    });
+  };
+
   const flushAllPendingMeta = async (opts?: { keepalive?: boolean; workspaceRoot?: string }) => {
     const keys = [...pendingMetaMap.keys()].filter((k) => {
       if (!opts?.workspaceRoot) return true;
@@ -700,6 +748,12 @@ export const useStudioStore = create<StudioState>((set, get) => {
     sv2AutoPush: false,
     activeTurnId: null,
     activeTurnSource: null,
+    activeTurnSessionId: null,
+    activeTurnFilePath: null,
+    aiSessions: [],
+    activeAiSessionId: null,
+    activeLocalAiSessionId: null,
+    activeCloudAiSessionId: null,
     messages: [],
     proposals: [],
     turns: [],
@@ -1026,6 +1080,12 @@ export const useStudioStore = create<StudioState>((set, get) => {
         playing: false,
         playCol: 0,
         playSec: 0,
+        aiSessions: [],
+        activeAiSessionId: null,
+        activeLocalAiSessionId: null,
+        activeCloudAiSessionId: null,
+        messages: [],
+        aiArtifacts: [],
         proposals: [],
         turns: [],
         activeDiffProposalId: null,
@@ -1097,13 +1157,21 @@ export const useStudioStore = create<StudioState>((set, get) => {
           }
         } catch { /* ignore */ }
       }
+      const effectiveSource: AiSource = isWailsDesktop() ? get().aiSource : 'local';
+      const hydrated = hydrateSessionsFromMeta(meta, effectiveSource);
+      const hydratedMeta = applySessionsToMeta(
+        meta,
+        hydrated.sessions,
+        hydrated.activeLocalId,
+        hydrated.activeCloudId
+      );
       set((s) => ({
         filePath: res.path,
         content: restoredContent,
         savedContent: res.content,
         savedSha: res.sha256,
         dirty: restoredDirty,
-        meta,
+        meta: hydratedMeta,
         ast: safeAst,
         parseError: res.parseError ?? '',
         parseLoading: false,
@@ -1120,6 +1188,14 @@ export const useStudioStore = create<StudioState>((set, get) => {
         playing: false,
         playCol: 0,
         playSec: 0,
+        aiSessions: hydrated.sessions,
+        activeAiSessionId: hydrated.activeSession.id,
+        activeLocalAiSessionId: hydrated.activeLocalId,
+        activeCloudAiSessionId: hydrated.activeCloudId,
+        messages: hydrated.activeSession.messages,
+        aiArtifacts: hydrated.artifacts,
+        proposals: [],
+        turns: [],
         activeDiffProposalId: null,
         activeDiffTurnId: null,
         gridFocusNonce: s.gridFocusNonce + 1,
@@ -1822,6 +1898,35 @@ export const useStudioStore = create<StudioState>((set, get) => {
       }
       modelsReqSeq++;
       const nextModel = loadSavedAiModel(source);
+      const baseSessions = st.aiSessions.length > 0
+        ? st.aiSessions
+        : hydrateSessionsFromMeta(st.meta, st.aiSource).sessions;
+      let nextLocalId = st.activeLocalAiSessionId;
+      let nextCloudId = st.activeCloudAiSessionId;
+      let nextSessions = [...baseSessions];
+      let targetSessId = source === 'cloud' ? nextCloudId : nextLocalId;
+      if (!targetSessId || !nextSessions.some((x) => x.id === targetSessId && x.source === source)) {
+        const existing = nextSessions.find((x) => x.source === source);
+        if (existing) {
+          targetSessId = existing.id;
+        } else {
+          const fresh = createEmptySession(source);
+          if (source === 'cloud' && st.meta.cloudConversationId && !nextSessions.some((x) => x.source === 'cloud')) {
+            fresh.conversationId = st.meta.cloudConversationId;
+            fresh.title = '历史云端会话 (已迁移)';
+          } else if (source === 'local' && st.meta.conversationId && !nextSessions.some((x) => x.source === 'local')) {
+            fresh.conversationId = st.meta.conversationId;
+            fresh.title = '历史会话 (已迁移)';
+          }
+          nextSessions = [fresh, ...nextSessions];
+          targetSessId = fresh.id;
+        }
+      }
+      if (source === 'cloud') nextCloudId = targetSessId;
+      else nextLocalId = targetSessId;
+      const targetSess = nextSessions.find((x) => x.id === targetSessId)!;
+      const nextMeta = applySessionsToMeta(st.meta, nextSessions, nextLocalId, nextCloudId);
+
       const nextState: Partial<StudioState> = {
         aiSource: source,
         aiSourceExplicit: explicit ? true : st.aiSourceExplicit,
@@ -1831,6 +1936,13 @@ export const useStudioStore = create<StudioState>((set, get) => {
         aiLastUsedModel: source === 'local' ? (st.system?.ai.lastUsedModel ?? '') : (st.cloudAiStatus?.status.lastUsedModel ?? ''),
         aiModelsLoading: false,
         aiModelsError: '',
+        aiSessions: nextSessions,
+        activeAiSessionId: targetSess.id,
+        activeLocalAiSessionId: nextLocalId,
+        activeCloudAiSessionId: nextCloudId,
+        messages: targetSess.messages,
+        aiArtifacts: collectSessionArtifacts(targetSess),
+        meta: nextMeta,
       };
       if (source === 'cloud') {
         const cloudCanFull = Boolean(st.cloudAiStatus?.allowAiFullAccess && st.desktopCloudStatus?.role !== 'user');
@@ -2064,6 +2176,184 @@ export const useStudioStore = create<StudioState>((set, get) => {
     setAiEffort: (aiEffort) => set({ aiEffort }),
     setSv2AutoPush: (sv2AutoPush) => set({ sv2AutoPush }),
 
+    createNewAiSession: () => {
+      const st = get();
+      if (!st.filePath) {
+        st.showToast('请先打开一个 .tymp 乐谱文件', 'warn');
+        return;
+      }
+      const activeSource: AiSource = isWailsDesktop() ? st.aiSource : 'local';
+      const cur = st.aiSessions.find((x) => x.id === st.activeAiSessionId);
+      if (cur && cur.source === activeSource && cur.messages.length === 0 && !cur.conversationId) {
+        st.showToast('当前已是空白新会话，可直接输入编曲指令', 'info');
+        return;
+      }
+      const fresh = createEmptySession(activeSource);
+      const nextSessions = [fresh, ...st.aiSessions];
+      const nextLocalId = activeSource === 'local' ? fresh.id : st.activeLocalAiSessionId;
+      const nextCloudId = activeSource === 'cloud' ? fresh.id : st.activeCloudAiSessionId;
+      const nextMeta = applySessionsToMeta(st.meta, nextSessions, nextLocalId, nextCloudId);
+      set({
+        aiSessions: nextSessions,
+        activeAiSessionId: fresh.id,
+        activeLocalAiSessionId: nextLocalId,
+        activeCloudAiSessionId: nextCloudId,
+        messages: [],
+        aiArtifacts: [],
+        proposals: [],
+        turns: [],
+        activeDiffProposalId: null,
+        activeDiffTurnId: null,
+        meta: nextMeta,
+      });
+      persistMetaImmediate(st.filePath, nextMeta);
+      st.showToast('已新建空白 AI 会话（全新上下文）', 'info');
+    },
+
+    switchAiSession: async (sessionId) => {
+      const st = get();
+      const target = st.aiSessions.find((x) => x.id === sessionId);
+      if (!target) return;
+      if (isWailsDesktop() && target.source !== st.aiSource) {
+        if (st.activeTurnId) {
+          st.showToast('当前有正在执行的 AI 回合，暂无法跨本机/云端来源切换会话', 'warn');
+          return;
+        }
+        await get().setAiSource(target.source, { explicit: true });
+      }
+      const cur = get();
+      const chosen = cur.aiSessions.find((x) => x.id === sessionId);
+      if (!chosen) return;
+      const nextLocalId = chosen.source === 'local' ? chosen.id : cur.activeLocalAiSessionId;
+      const nextCloudId = chosen.source === 'cloud' ? chosen.id : cur.activeCloudAiSessionId;
+      const nextMeta = applySessionsToMeta(cur.meta, cur.aiSessions, nextLocalId, nextCloudId);
+      set({
+        activeAiSessionId: chosen.id,
+        activeLocalAiSessionId: nextLocalId,
+        activeCloudAiSessionId: nextCloudId,
+        messages: chosen.messages,
+        aiArtifacts: collectSessionArtifacts(chosen),
+        activeDiffProposalId: null,
+        activeDiffTurnId: null,
+        meta: nextMeta,
+      });
+      persistMetaImmediate(cur.filePath, nextMeta);
+    },
+
+    clearCurrentAiSession: () => {
+      const st = get();
+      if (!st.activeAiSessionId) {
+        set({ messages: [], aiArtifacts: [], proposals: [], turns: [] });
+        return;
+      }
+      if (st.activeTurnId && st.activeTurnSessionId === st.activeAiSessionId) {
+        st.showToast('当前会话有正在运行的 AI 回合，请先点击「终止 AI」后再清空', 'warn');
+        return;
+      }
+      const nextSessions = clearSessionById(st.aiSessions, st.activeAiSessionId);
+      const nextMeta = applySessionsToMeta(
+        st.meta,
+        nextSessions,
+        st.activeLocalAiSessionId,
+        st.activeCloudAiSessionId
+      );
+      set({
+        aiSessions: nextSessions,
+        messages: [],
+        aiArtifacts: [],
+        proposals: [],
+        turns: [],
+        activeDiffProposalId: null,
+        activeDiffTurnId: null,
+        meta: nextMeta,
+      });
+      persistMetaImmediate(st.filePath, nextMeta);
+      st.showToast('已清空当前 AI 会话（下次发送将开启全新上下文）', 'info');
+    },
+
+    renameAiSession: (sessionId, title) => {
+      const st = get();
+      const nextSessions = renameSessionById(st.aiSessions, sessionId, title);
+      const nextMeta = applySessionsToMeta(
+        st.meta,
+        nextSessions,
+        st.activeLocalAiSessionId,
+        st.activeCloudAiSessionId
+      );
+      set({ aiSessions: nextSessions, meta: nextMeta });
+      persistMetaImmediate(st.filePath, nextMeta);
+    },
+
+    deleteAiSession: (sessionId) => {
+      const st = get();
+      if (st.activeTurnId && st.activeTurnSessionId === sessionId) {
+        st.showToast('该会话正在执行 AI 回合，请先终止后再删除', 'warn');
+        return;
+      }
+      const activeSource: AiSource = isWailsDesktop() ? st.aiSource : 'local';
+      const res = deleteSessionById(
+        st.aiSessions,
+        sessionId,
+        activeSource,
+        st.activeLocalAiSessionId,
+        st.activeCloudAiSessionId
+      );
+      const nextMeta = applySessionsToMeta(st.meta, res.sessions, res.activeLocalId, res.activeCloudId);
+      set({
+        aiSessions: res.sessions,
+        activeAiSessionId: res.activeSession.id,
+        activeLocalAiSessionId: res.activeLocalId,
+        activeCloudAiSessionId: res.activeCloudId,
+        messages: res.activeSession.messages,
+        aiArtifacts: collectSessionArtifacts(res.activeSession),
+        activeDiffProposalId: null,
+        activeDiffTurnId: null,
+        meta: nextMeta,
+      });
+      persistMetaImmediate(st.filePath, nextMeta);
+      st.showToast('已删除该条 AI 会话记录', 'info');
+    },
+
+    clearAllAiSessions: (scope = 'all') => {
+      const st = get();
+      if (st.activeTurnId) {
+        const activeRunningSource = st.activeTurnSource ?? 'local';
+        if (scope === 'all' || scope === activeRunningSource) {
+          st.showToast('当前有正在运行的 AI 回合，请先终止后再清空全部历史', 'warn');
+          return;
+        }
+      }
+      const activeSource: AiSource = isWailsDesktop() ? st.aiSource : 'local';
+      const res = clearAllSessionsForScope(
+        st.aiSessions,
+        scope,
+        activeSource,
+        st.activeLocalAiSessionId,
+        st.activeCloudAiSessionId
+      );
+      const nextMeta = applySessionsToMeta(st.meta, res.sessions, res.activeLocalId, res.activeCloudId);
+      set({
+        aiSessions: res.sessions,
+        activeAiSessionId: res.activeSession.id,
+        activeLocalAiSessionId: res.activeLocalId,
+        activeCloudAiSessionId: res.activeCloudId,
+        messages: res.activeSession.messages,
+        aiArtifacts: [],
+        proposals: [],
+        turns: [],
+        activeDiffProposalId: null,
+        activeDiffTurnId: null,
+        meta: nextMeta,
+      });
+      persistMetaImmediate(st.filePath, nextMeta);
+      st.showToast(
+        scope === 'all'
+          ? '已清空当前乐谱的全部 AI 会话历史'
+          : `已清空当前乐谱的${scope === 'cloud' ? '云端' : '本机'} AI 会话历史`,
+        'info'
+      );
+    },
+
     sendAiPrompt: async (prompt, selectionNote) => {
       const st = get();
       if (!prompt.trim()) return;
@@ -2100,26 +2390,73 @@ export const useStudioStore = create<StudioState>((set, get) => {
         st.showToast('请先打开一个 .tymp 乐谱文件', 'warn');
         return;
       }
+
+      const nowIso = new Date().toISOString();
+      let curSessions = st.aiSessions;
+      let curLocalId = st.activeLocalAiSessionId;
+      let curCloudId = st.activeCloudAiSessionId;
+      let targetSessionId = st.activeAiSessionId;
+      let targetSession = curSessions.find((x) => x.id === targetSessionId && x.source === activeSource);
+      if (!targetSession) {
+        const hyd = hydrateSessionsFromMeta(st.meta, activeSource, nowIso);
+        curSessions = hyd.sessions;
+        curLocalId = hyd.activeLocalId;
+        curCloudId = hyd.activeCloudId;
+        targetSession = hyd.activeSession;
+        targetSessionId = targetSession.id;
+      }
+      const targetFilePath = st.filePath;
+      const runPermission = st.permissionMode;
+      const sendConversationId =
+        targetSession.conversationId ||
+        (curSessions.length <= 1
+          ? (useDesktopCloud ? st.meta.cloudConversationId : st.meta.conversationId)
+          : undefined);
+
       const userMsg: ChatMessage = {
         id: 'u-' + Date.now(),
         role: 'user',
         aiSource: isWailsDesktop() ? activeSource : undefined,
+        permission: runPermission,
         text: prompt,
         thoughts: [],
         tools: [],
-        timestamp: new Date().toISOString(),
+        timestamp: nowIso,
       };
-      set((s) => ({ messages: [...s.messages, userMsg], rightTab: 'ai' }));
+      const nextSessionsWithUser = updateSessionById(curSessions, targetSessionId!, (sess) => {
+        const shouldAutoTitle =
+          sess.messages.length === 0 &&
+          (!sess.title || sess.title === DEFAULT_SESSION_TITLE || sess.title.includes('(已迁移)'));
+        return {
+          ...sess,
+          title: shouldAutoTitle ? deriveSessionTitle(prompt) : sess.title,
+          updatedAt: nowIso,
+          messages: [...sess.messages, userMsg],
+        };
+      });
+      const activeAfterUser = nextSessionsWithUser.find((x) => x.id === targetSessionId)!;
+      const metaAfterUser = applySessionsToMeta(st.meta, nextSessionsWithUser, curLocalId, curCloudId);
+      set({
+        aiSessions: nextSessionsWithUser,
+        activeAiSessionId: targetSessionId,
+        activeLocalAiSessionId: curLocalId,
+        activeCloudAiSessionId: curCloudId,
+        messages: activeAfterUser.messages,
+        meta: metaAfterUser,
+        rightTab: 'ai',
+      });
+      persistMetaDebounced(targetFilePath, metaAfterUser);
+
       try {
         const effectiveModelForEffort = st.aiModel || st.aiDefaultModel || '';
         const chatPayload = {
-          filePath: st.filePath,
+          filePath: targetFilePath,
           currentText: st.content,
           prompt,
-          conversationId: useDesktopCloud ? st.meta.cloudConversationId : st.meta.conversationId,
+          conversationId: sendConversationId,
           model: st.aiModel,
           effort: modelHasEffortSuffix(effectiveModelForEffort) ? '' : st.aiEffort,
-          permission: st.permissionMode,
+          permission: runPermission,
           sv2AutoPush: useDesktopCloud ? false : st.sv2AutoPush,
           selectionNote,
         };
@@ -2128,41 +2465,63 @@ export const useStudioStore = create<StudioState>((set, get) => {
           : await api.aiChat(chatPayload);
         const requestedModel = st.aiModel || undefined;
         set((s) => {
-          const existingIdx = s.messages.findIndex((m) => m.role === 'ai' && m.turnId === res.turnId);
+          const sessionsNow = s.aiSessions;
+          const ownSess = sessionsNow.find((x) => x.id === targetSessionId);
+          if (!ownSess) {
+            return {};
+          }
+          const existingIdx = ownSess.messages.findIndex((m) => m.role === 'ai' && m.turnId === res.turnId);
+          let nextMsgs: ChatMessage[];
+          let stillRunning = true;
           if (existingIdx >= 0) {
-            // Fast WebSocket events (`delta`/`done`/`error`) arrived BEFORE HTTP `/ai/chat` returned!
-            // Preserve streamed text, runtime-confirmed model, and terminal pending state — never duplicate or lock activeTurnId.
-            const messages = [...s.messages];
-            const prev = messages[existingIdx];
-            messages[existingIdx] = {
+            nextMsgs = [...ownSess.messages];
+            const prev = nextMsgs[existingIdx];
+            nextMsgs[existingIdx] = {
               ...prev,
               aiSource: prev.aiSource || (isWailsDesktop() ? activeSource : undefined),
+              permission: prev.permission || runPermission,
               requestedModel: prev.requestedModel || requestedModel,
             };
-            const stillRunning = prev.pending !== false && !prev.error;
-            return {
-              messages,
-              activeTurnId: stillRunning ? res.turnId : s.activeTurnId,
-              activeTurnSource: stillRunning ? activeSource : s.activeTurnSource,
+            stillRunning = prev.pending !== false && !prev.error;
+          } else {
+            const aiMsg: ChatMessage = {
+              id: 'a-' + res.turnId,
+              role: 'ai',
+              turnId: res.turnId,
+              aiSource: isWailsDesktop() ? activeSource : undefined,
+              permission: runPermission,
+              requestedModel,
+              text: '',
+              thoughts: [],
+              tools: [],
+              pending: true,
+              timestamp: new Date().toISOString(),
             };
+            nextMsgs = [...ownSess.messages, aiMsg];
           }
-          const aiMsg: ChatMessage = {
-            id: 'a-' + res.turnId,
-            role: 'ai',
-            turnId: res.turnId,
-            aiSource: isWailsDesktop() ? activeSource : undefined,
-            requestedModel,
-            // model remains undefined until server stream reports a runtime-confirmed model!
-            text: '',
-            thoughts: [],
-            tools: [],
-            pending: true,
-            timestamp: new Date().toISOString(),
-          };
+          const nextSessions = updateSessionById(sessionsNow, targetSessionId!, (sess) => ({
+            ...sess,
+            updatedAt: new Date().toISOString(),
+            messages: nextMsgs,
+          }));
+          const nextMeta = applySessionsToMeta(
+            s.meta,
+            nextSessions,
+            s.activeLocalAiSessionId,
+            s.activeCloudAiSessionId
+          );
+          if (s.filePath === targetFilePath) {
+            persistMetaDebounced(targetFilePath, nextMeta);
+          }
+          const viewingOwner = s.activeAiSessionId === targetSessionId && s.filePath === targetFilePath;
           return {
-            activeTurnId: res.turnId,
-            activeTurnSource: activeSource,
-            messages: [...s.messages, aiMsg],
+            aiSessions: nextSessions,
+            meta: s.filePath === targetFilePath ? nextMeta : s.meta,
+            messages: viewingOwner ? nextMsgs : s.messages,
+            activeTurnId: stillRunning ? res.turnId : s.activeTurnId,
+            activeTurnSource: stillRunning ? activeSource : s.activeTurnSource,
+            activeTurnSessionId: stillRunning ? targetSessionId : s.activeTurnSessionId,
+            activeTurnFilePath: stillRunning ? targetFilePath : s.activeTurnFilePath,
           };
         });
       } catch (e) {
@@ -2172,21 +2531,41 @@ export const useStudioStore = create<StudioState>((set, get) => {
           else void get().refreshAuth();
         }
         const msg = e instanceof Error ? e.message : String(e);
-        set((s) => ({
-          messages: [
-            ...s.messages,
-            {
-              id: 'err-' + Date.now(),
-              role: 'ai',
-              aiSource: isWailsDesktop() ? activeSource : undefined,
-              text: '',
-              thoughts: [],
-              tools: [],
-              error: msg,
-              timestamp: new Date().toISOString(),
-            },
-          ],
-        }));
+        const errMsg: ChatMessage = {
+          id: 'err-' + Date.now(),
+          role: 'ai',
+          aiSource: isWailsDesktop() ? activeSource : undefined,
+          permission: runPermission,
+          text: '',
+          thoughts: [],
+          tools: [],
+          error: msg,
+          pending: false,
+          timestamp: new Date().toISOString(),
+        };
+        set((s) => {
+          const nextSessions = updateSessionById(s.aiSessions, targetSessionId!, (sess) => ({
+            ...sess,
+            updatedAt: errMsg.timestamp,
+            messages: [...sess.messages, errMsg],
+          }));
+          const own = nextSessions.find((x) => x.id === targetSessionId);
+          const nextMeta = applySessionsToMeta(
+            s.meta,
+            nextSessions,
+            s.activeLocalAiSessionId,
+            s.activeCloudAiSessionId
+          );
+          if (s.filePath === targetFilePath) {
+            persistMetaImmediate(targetFilePath, nextMeta);
+          }
+          const viewingOwner = s.activeAiSessionId === targetSessionId && s.filePath === targetFilePath;
+          return {
+            aiSessions: nextSessions,
+            meta: s.filePath === targetFilePath ? nextMeta : s.meta,
+            messages: viewingOwner && own ? own.messages : s.messages,
+          };
+        });
       }
     },
 
@@ -2198,7 +2577,44 @@ export const useStudioStore = create<StudioState>((set, get) => {
       try {
         if (useDesktopCloud) await desktopCloud.aiKill(tid);
         else await api.aiKill(tid);
-        set({ activeTurnId: null, activeTurnSource: null });
+        const ownerSessId = st.activeTurnSessionId ?? st.activeAiSessionId;
+        const nowIso = new Date().toISOString();
+        set((s) => {
+          let nextSessions = s.aiSessions;
+          let nextMessages = s.messages;
+          let nextMeta = s.meta;
+          if (ownerSessId && s.aiSessions.some((x) => x.id === ownerSessId)) {
+            nextSessions = updateSessionById(s.aiSessions, ownerSessId, (sess) => ({
+              ...sess,
+              updatedAt: nowIso,
+              messages: sess.messages.map((m) =>
+                m.role === 'ai' && m.turnId === tid && m.pending
+                  ? { ...m, pending: false, error: m.error || '已手动终止本次 AI 执行' }
+                  : m
+              ),
+            }));
+            const own = nextSessions.find((x) => x.id === ownerSessId);
+            if (ownerSessId === s.activeAiSessionId && own) {
+              nextMessages = own.messages;
+            }
+            nextMeta = applySessionsToMeta(
+              s.meta,
+              nextSessions,
+              s.activeLocalAiSessionId,
+              s.activeCloudAiSessionId
+            );
+            persistMetaImmediate(s.filePath, nextMeta);
+          }
+          return {
+            aiSessions: nextSessions,
+            messages: nextMessages,
+            meta: nextMeta,
+            activeTurnId: null,
+            activeTurnSource: null,
+            activeTurnSessionId: null,
+            activeTurnFilePath: null,
+          };
+        });
         get().showToast(useDesktopCloud ? '已强制终止云端 AI 进程树' : '已强制终止 AI 进程树', 'warn');
       } catch (e) {
         get().showToast(`终止失败: ${e instanceof Error ? e.message : String(e)}`, 'danger');
@@ -2210,26 +2626,70 @@ export const useStudioStore = create<StudioState>((set, get) => {
         const desktop = isWailsDesktop();
         const evSource: AiSource = ev.source ?? (desktop ? (s.activeTurnSource ?? s.aiSource) : 'local');
         const evModel = (ev.model || ev.turn?.model || '').trim();
-        const messages = [...s.messages];
-        let idx = messages.findIndex((m) => m.role === 'ai' && m.turnId === ev.turnId);
+        const evTime = ev.timestamp || new Date().toISOString();
+
+        // Determine which saved session owns this turn so background turns never corrupt another session!
+        let sessions = s.aiSessions;
+        let activeLocalId = s.activeLocalAiSessionId;
+        let activeCloudId = s.activeCloudAiSessionId;
+        let activeAiSessionId = s.activeAiSessionId;
+
+        let ownerSess =
+          sessions.find((sess) => sess.messages.some((m) => m.role === 'ai' && m.turnId === ev.turnId)) ??
+          (s.activeTurnId === ev.turnId && s.activeTurnSessionId
+            ? sessions.find((sess) => sess.id === s.activeTurnSessionId)
+            : undefined);
+
+        // If user switched to a completely different score while an old turn finished, clear activeTurn cleanly without polluting the new score's chat!
+        if (!ownerSess && s.activeTurnId === ev.turnId && s.activeTurnFilePath && s.filePath && s.activeTurnFilePath !== s.filePath) {
+          const ended = ev.type === 'done' || ev.type === 'error';
+          return ended
+            ? {
+                activeTurnId: null,
+                activeTurnSource: null,
+                activeTurnSessionId: null,
+                activeTurnFilePath: null,
+              }
+            : {};
+        }
+
+        if (!ownerSess) {
+          ownerSess = sessions.find((sess) => sess.id === activeAiSessionId);
+        }
+        if (!ownerSess) {
+          const fresh = createEmptySession(evSource, evTime);
+          fresh.messages = [...s.messages];
+          sessions = [fresh, ...sessions];
+          ownerSess = fresh;
+          activeAiSessionId = fresh.id;
+          if (evSource === 'cloud') activeCloudId = fresh.id;
+          else activeLocalId = fresh.id;
+        }
+        const ownerSessId = ownerSess.id;
+        const viewingOwner = ownerSessId === activeAiSessionId;
+
+        const sessMessages = [...ownerSess.messages];
+        let idx = sessMessages.findIndex((m) => m.role === 'ai' && m.turnId === ev.turnId);
         if (idx < 0 && ev.type !== 'proposal' && ev.type !== 'turn_applied') {
-          messages.push({
+          sessMessages.push({
             id: 'a-' + ev.turnId,
             role: 'ai',
             turnId: ev.turnId,
             aiSource: desktop ? evSource : undefined,
+            permission: ev.turn?.permission ?? s.permissionMode,
             model: evModel || undefined,
             text: '',
             thoughts: [],
             tools: [],
             pending: true,
-            timestamp: ev.timestamp,
+            timestamp: evTime,
           });
-          idx = messages.length - 1;
+          idx = sessMessages.length - 1;
         }
         if (idx >= 0) {
-          const m = { ...messages[idx] };
+          const m = { ...sessMessages[idx] };
           if (desktop && !m.aiSource) m.aiSource = evSource;
+          if (!m.permission && ev.turn?.permission) m.permission = ev.turn.permission;
           if (evModel) m.model = evModel;
           if (ev.type === 'thought' && ev.text) m.thoughts = [...m.thoughts, ev.text];
           else if (ev.type === 'delta' && ev.text) m.text += ev.text;
@@ -2259,21 +2719,32 @@ export const useStudioStore = create<StudioState>((set, get) => {
             }
             m.pending = false;
           }
-          messages[idx] = m;
+          sessMessages[idx] = m;
         }
 
+        const nextSessions = updateSessionById(sessions, ownerSessId, (sess) => ({
+          ...sess,
+          conversationId: ev.conversationId || sess.conversationId,
+          lastModel: evModel || sess.lastModel,
+          updatedAt: evTime,
+          messages: sessMessages,
+        }));
+        const updatedOwner = nextSessions.find((x) => x.id === ownerSessId)!;
+
         let aiArtifacts = s.aiArtifacts;
-        const mergeGlobalArtifact = (rawArt: AiArtifactInfo) => {
-          const taggedArt: AiArtifactInfo = desktop
-            ? { ...rawArt, source: rawArt.source ?? evSource }
-            : rawArt;
-          aiArtifacts = [taggedArt, ...aiArtifacts.filter((a) => a.id !== taggedArt.id)];
-        };
-        if (ev.type === 'artifact' && ev.artifact) {
-          mergeGlobalArtifact(ev.artifact);
-        } else if (ev.type === 'done' && ev.turn?.artifacts?.length) {
-          for (const rawArt of ev.turn.artifacts) {
-            mergeGlobalArtifact(rawArt);
+        if (viewingOwner) {
+          const mergeGlobalArtifact = (rawArt: AiArtifactInfo) => {
+            const taggedArt: AiArtifactInfo = desktop
+              ? { ...rawArt, source: rawArt.source ?? evSource }
+              : rawArt;
+            aiArtifacts = [taggedArt, ...aiArtifacts.filter((a) => a.id !== taggedArt.id)];
+          };
+          if (ev.type === 'artifact' && ev.artifact) {
+            mergeGlobalArtifact(ev.artifact);
+          } else if (ev.type === 'done' && ev.turn?.artifacts?.length) {
+            for (const rawArt of ev.turn.artifacts) {
+              mergeGlobalArtifact(rawArt);
+            }
           }
         }
 
@@ -2300,17 +2771,15 @@ export const useStudioStore = create<StudioState>((set, get) => {
         const endedActive = (ev.type === 'done' || ev.type === 'error') && s.activeTurnId === ev.turnId;
         const activeTurnId = endedActive ? null : s.activeTurnId;
         const activeTurnSource = endedActive ? null : s.activeTurnSource;
+        const activeTurnSessionId = endedActive ? null : s.activeTurnSessionId;
+        const activeTurnFilePath = endedActive ? null : s.activeTurnFilePath;
 
-        let meta = s.meta;
-        if (ev.conversationId) {
-          if (desktop && evSource === 'cloud') {
-            if (ev.conversationId !== s.meta.cloudConversationId) {
-              meta = { ...s.meta, cloudConversationId: ev.conversationId };
-              persistMetaDebounced(s.filePath, meta);
-            }
-          } else if (ev.conversationId !== s.meta.conversationId) {
-            meta = { ...s.meta, conversationId: ev.conversationId };
-            persistMetaDebounced(s.filePath, meta);
+        const nextMeta = applySessionsToMeta(s.meta, nextSessions, activeLocalId, activeCloudId);
+        if (s.filePath) {
+          if (ev.type === 'done' || ev.type === 'error' || ev.type === 'artifact' || ev.conversationId) {
+            persistMetaImmediate(s.filePath, nextMeta);
+          } else if (ev.type === 'delta' || ev.type === 'thought' || ev.type === 'tool_call' || ev.type === 'tool_result') {
+            persistMetaDebounced(s.filePath, nextMeta);
           }
         }
 
@@ -2324,7 +2793,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
               }
             : s.cloudAiStatus;
         return {
-          messages,
+          aiSessions: nextSessions,
+          activeAiSessionId,
+          activeLocalAiSessionId: activeLocalId,
+          activeCloudAiSessionId: activeCloudId,
+          messages: viewingOwner ? updatedOwner.messages : s.messages,
           proposals,
           turns,
           aiArtifacts,
@@ -2332,7 +2805,9 @@ export const useStudioStore = create<StudioState>((set, get) => {
           activeDiffTurnId,
           activeTurnId,
           activeTurnSource,
-          meta,
+          activeTurnSessionId,
+          activeTurnFilePath,
+          meta: nextMeta,
           aiLastUsedModel,
           cloudAiStatus,
         };
@@ -2521,13 +2996,17 @@ export const useStudioStore = create<StudioState>((set, get) => {
         st.showToast('当前有正在执行的 AI 回合，请先等待完成', 'warn');
         return;
       }
+      // Only promote from read-only `plan` to `patch-review`; never silently downgrade `workspace-auto` or `host-unrestricted`!
+      const nextPerm: PermissionMode = st.permissionMode === 'plan' ? 'patch-review' : st.permissionMode;
       set({
-        permissionMode: 'patch-review',
+        permissionMode: nextPerm,
         activeArtifact: null,
         rightTab: 'ai',
       });
       await get().sendAiPrompt(
-        `我已审阅并认可方案「${artifact.title || artifact.name}」（${artifact.name}）。请严格按此方案实施修改，并使用 tymp_patch_lines 或 tymp_propose_patch 提交补丁供我 Diff 与试听审批。`
+        nextPerm === 'patch-review'
+          ? `我已审阅并认可方案「${artifact.title || artifact.name}」（${artifact.name}）。请严格按此方案实施修改，并使用 tymp_patch_lines 或 tymp_propose_patch 提交补丁供我 Diff 与试听审批。`
+          : `我已审阅并认可方案「${artifact.title || artifact.name}」（${artifact.name}）。请严格按此方案实施修改并验证 C99 解析无报错。`
       );
     },
 

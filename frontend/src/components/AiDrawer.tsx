@@ -2,13 +2,20 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronUp,
   Cloud,
+  Copy,
+  Eraser,
   FileText,
+  History,
   KeyRound,
   Laptop,
   Lock,
   OctagonX,
+  Pencil,
   Play,
+  Plus,
   RefreshCw,
   RotateCcw,
   Send,
@@ -16,10 +23,17 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Trash2,
   X,
 } from 'lucide-react';
 import { desktopCloud, engineController, isWailsDesktop } from '../api/client';
-import type { PermissionMode } from '../api/types';
+import type { AiSource, PermissionMode } from '../api/types';
+import {
+  DEFAULT_SESSION_TITLE,
+  MAX_AI_SESSIONS,
+  formatRelativeSessionTime,
+  formatSessionAsMarkdown,
+} from '../editor/aiSessionManager';
 import { selectionSummary } from '../editor/selectionModel';
 import { modelHasEffortSuffix, useStudioStore } from '../store/studioStore';
 import { MarkdownView } from './MarkdownView';
@@ -85,6 +99,10 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
   const sv2AutoPush = useStudioStore((s) => s.sv2AutoPush);
   const setSv2AutoPush = useStudioStore((s) => s.setSv2AutoPush);
   const activeTurnId = useStudioStore((s) => s.activeTurnId);
+  const activeTurnSessionId = useStudioStore((s) => s.activeTurnSessionId);
+  const filePath = useStudioStore((s) => s.filePath);
+  const aiSessions = useStudioStore((s) => s.aiSessions);
+  const activeAiSessionId = useStudioStore((s) => s.activeAiSessionId);
   const messages = useStudioStore((s) => s.messages);
   const proposals = useStudioStore((s) => s.proposals);
   const turns = useStudioStore((s) => s.turns);
@@ -94,6 +112,13 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
   const activeDiffTurnId = useStudioStore((s) => s.activeDiffTurnId);
   const sendAiPrompt = useStudioStore((s) => s.sendAiPrompt);
   const killAiTurn = useStudioStore((s) => s.killAiTurn);
+  const createNewAiSession = useStudioStore((s) => s.createNewAiSession);
+  const switchAiSession = useStudioStore((s) => s.switchAiSession);
+  const clearCurrentAiSession = useStudioStore((s) => s.clearCurrentAiSession);
+  const renameAiSession = useStudioStore((s) => s.renameAiSession);
+  const deleteAiSession = useStudioStore((s) => s.deleteAiSession);
+  const clearAllAiSessions = useStudioStore((s) => s.clearAllAiSessions);
+  const showToast = useStudioStore((s) => s.showToast);
   const acceptProposal = useStudioStore((s) => s.acceptProposal);
   const rejectProposal = useStudioStore((s) => s.rejectProposal);
   const rollbackTurn = useStudioStore((s) => s.rollbackTurn);
@@ -112,6 +137,13 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
   const [inviteBusy, setInviteBusy] = useState(false);
   const [inviteErr, setInviteErr] = useState('');
   const [ignoreSelChip, setIgnoreSelChip] = useState(false);
+  const [showSessionList, setShowSessionList] = useState(false);
+  const [sessionSearch, setSessionSearch] = useState('');
+  const [sessionFilterSource, setSessionFilterSource] = useState<'all' | AiSource>('all');
+  const [confirmClearCurrent, setConfirmClearCurrent] = useState(false);
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const isDesktop = isWailsDesktop();
@@ -233,6 +265,32 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
     void sendAiPrompt(text, note);
   };
 
+  const activeSession = aiSessions.find((s) => s.id === activeAiSessionId) ?? null;
+  const runningOtherSession =
+    activeTurnId && activeTurnSessionId && activeTurnSessionId !== activeAiSessionId
+      ? aiSessions.find((s) => s.id === activeTurnSessionId) ?? null
+      : null;
+  const currentHasHistory = Boolean(messages.length > 0 || activeSession?.conversationId);
+  const savedNonEmptyCount = aiSessions.filter((s) => s.messages.length > 0 || Boolean(s.conversationId)).length;
+  const filteredSessions = aiSessions.filter((s) => {
+    if (isDesktop && sessionFilterSource !== 'all' && s.source !== sessionFilterSource) return false;
+    const q = sessionSearch.trim().toLowerCase();
+    if (!q) return true;
+    if ((s.title || '').toLowerCase().includes(q)) return true;
+    if ((s.lastModel || '').toLowerCase().includes(q)) return true;
+    return s.messages.some((m) => (m.text || '').toLowerCase().includes(q));
+  });
+
+  const handleCopySessionMd = async (sess: (typeof aiSessions)[number]) => {
+    const md = formatSessionAsMarkdown(sess, filePath);
+    try {
+      await navigator.clipboard.writeText(md);
+      showToast('已复制该会话的 Markdown 记录到剪贴板', 'success');
+    } catch {
+      showToast('剪贴板写入失败，请手动选中复制', 'warn');
+    }
+  };
+
   return (
     <aside className="sidebar sidebar-right" style={width ? { width } : undefined}>
       <div className="tab-strip" style={{ justifyContent: 'space-between', padding: '0 10px', gap: 6 }}>
@@ -330,6 +388,387 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
           </div>
         </div>
       )}
+
+      {/* AI Session Bar: Current Session Switcher + New Session + Clear Session */}
+      <div
+        data-testid="ai-session-bar"
+        style={{
+          padding: '5px 10px',
+          borderBottom: '1px solid var(--border-subtle)',
+          background: 'var(--bg-panel)',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 5,
+          flexShrink: 0,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          <button
+            type="button"
+            data-testid="ai-session-switcher-btn"
+            className="btn btn-sm btn-ghost-border"
+            style={{
+              flex: 1,
+              minWidth: 0,
+              height: 24,
+              padding: '0 7px',
+              justifyContent: 'space-between',
+              fontSize: 11,
+              gap: 5,
+            }}
+            title={
+              activeSession
+                ? `当前会话: ${activeSession.title}${activeSession.conversationId ? ` (${activeSession.conversationId.slice(0, 8)})` : ' (新上下文)'} · 点击展开/收起会话列表`
+                : '点击查看或切换 AI 会话记录'
+            }
+            onClick={() => {
+              setShowSessionList((v) => !v);
+              setConfirmClearCurrent(false);
+              setConfirmClearAll(false);
+            }}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0, overflow: 'hidden' }}>
+              <History size={12} color="var(--accent)" style={{ flexShrink: 0 }} />
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 600 }}>
+                {activeSession?.title || DEFAULT_SESSION_TITLE}
+              </span>
+              {savedNonEmptyCount > 0 && (
+                <span className="badge badge-info" style={{ fontSize: 9.5, padding: '0 4px', flexShrink: 0 }}>
+                  {savedNonEmptyCount}
+                </span>
+              )}
+            </span>
+            {showSessionList ? <ChevronUp size={12} style={{ flexShrink: 0 }} /> : <ChevronDown size={12} style={{ flexShrink: 0 }} />}
+          </button>
+
+          <button
+            type="button"
+            data-testid="ai-session-new-btn"
+            className="btn btn-sm btn-ghost-border"
+            style={{ height: 24, padding: '0 7px', fontSize: 11, gap: 3, flexShrink: 0 }}
+            title="新建空白会话（开启全新 agy 上下文，原会话自动保留在历史中）"
+            disabled={!filePath}
+            onClick={() => {
+              setConfirmClearCurrent(false);
+              createNewAiSession();
+            }}
+          >
+            <Plus size={12} /> 新会话
+          </button>
+
+          {confirmClearCurrent ? (
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 3, flexShrink: 0 }}>
+              <button
+                type="button"
+                data-testid="ai-session-clear-confirm"
+                className="btn btn-sm btn-danger"
+                style={{ height: 24, padding: '0 6px', fontSize: 10.5 }}
+                onClick={() => {
+                  setConfirmClearCurrent(false);
+                  clearCurrentAiSession();
+                }}
+              >
+                确认清空
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                style={{ height: 24, padding: '0 5px', fontSize: 10.5 }}
+                onClick={() => setConfirmClearCurrent(false)}
+              >
+                取消
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              data-testid="ai-session-clear-btn"
+              className="btn btn-icon btn-sm btn-ghost-border"
+              style={{ width: 24, height: 24, flexShrink: 0 }}
+              title="清空当前会话消息并重置上下文"
+              disabled={!currentHasHistory || Boolean(activeTurnId && activeTurnSessionId === activeAiSessionId)}
+              onClick={() => {
+                if (messages.length > 0) setConfirmClearCurrent(true);
+                else clearCurrentAiSession();
+              }}
+            >
+              <Eraser size={12} />
+            </button>
+          )}
+        </div>
+
+        {/* Collapsible Session History Manager */}
+        {showSessionList && (
+          <div
+            data-testid="ai-session-history-panel"
+            style={{
+              border: '1px solid var(--border-strong)',
+              borderRadius: 8,
+              background: 'var(--bg-panel-alt)',
+              padding: 6,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 6,
+            }}
+          >
+            {(aiSessions.length >= 3 || (isDesktop && aiSessions.some((s) => s.source === 'cloud') && aiSessions.some((s) => s.source === 'local'))) && (
+              <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                {aiSessions.length >= 3 && (
+                  <input
+                    type="text"
+                    value={sessionSearch}
+                    onChange={(e) => setSessionSearch(e.target.value)}
+                    placeholder="搜索历史会话标题或内容…"
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      height: 24,
+                      fontSize: 11,
+                      padding: '2px 7px',
+                      borderRadius: 5,
+                      border: '1px solid var(--border-subtle)',
+                      background: 'var(--bg-input)',
+                    }}
+                  />
+                )}
+                {isDesktop && (
+                  <div style={{ display: 'inline-flex', gap: 2, flexShrink: 0 }}>
+                    {(['all', 'local', 'cloud'] as const).map((src) => (
+                      <button
+                        key={src}
+                        type="button"
+                        className={`btn btn-sm ${sessionFilterSource === src ? 'btn-primary' : 'btn-ghost-border'}`}
+                        style={{ height: 22, padding: '0 6px', fontSize: 10 }}
+                        onClick={() => setSessionFilterSource(src)}
+                      >
+                        {src === 'all' ? '全部' : src === 'cloud' ? '云端' : '本机'}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div style={{ maxHeight: 230, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
+              {filteredSessions.length === 0 ? (
+                <div style={{ fontSize: 11, color: 'var(--text-muted)', padding: '8px 4px', textAlign: 'center' }}>
+                  没有匹配的会话记录
+                </div>
+              ) : (
+                filteredSessions.map((sess) => {
+                  const isCurrent = sess.id === activeAiSessionId;
+                  const isRunning = Boolean(activeTurnId && activeTurnSessionId === sess.id);
+                  const lastMsg = sess.messages[sess.messages.length - 1];
+                  const snippet = lastMsg
+                    ? (lastMsg.text || lastMsg.error || (lastMsg.tools.length ? `调用 ${lastMsg.tools[lastMsg.tools.length - 1]}` : '')).replace(/\s+/g, ' ').slice(0, 48)
+                    : sess.conversationId
+                      ? '已绑定 agy 历史上下文（发送消息继续）'
+                      : '空白新会话';
+                  const isRenaming = renamingId === sess.id;
+                  return (
+                    <div
+                      key={sess.id}
+                      data-testid={`ai-session-item-${sess.id}`}
+                      onClick={() => {
+                        if (isRenaming) return;
+                        void switchAiSession(sess.id);
+                        setShowSessionList(false);
+                      }}
+                      style={{
+                        padding: '6px 7px',
+                        borderRadius: 7,
+                        border: `1px solid ${isCurrent ? 'var(--accent)' : 'var(--border-subtle)'}`,
+                        background: isCurrent ? 'rgba(99,102,241,0.10)' : 'var(--bg-panel)',
+                        cursor: isRenaming ? 'default' : 'pointer',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 3,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 4, justifyContent: 'space-between' }}>
+                        {isRenaming ? (
+                          <input
+                            autoFocus
+                            value={renameDraft}
+                            onChange={(e) => setRenameDraft(e.target.value)}
+                            onClick={(e) => e.stopPropagation()}
+                            onKeyDown={(e) => {
+                              e.stopPropagation();
+                              if (e.key === 'Enter') {
+                                renameAiSession(sess.id, renameDraft);
+                                setRenamingId(null);
+                              } else if (e.key === 'Escape') {
+                                setRenamingId(null);
+                              }
+                            }}
+                            onBlur={() => {
+                              if (renameDraft.trim()) renameAiSession(sess.id, renameDraft);
+                              setRenamingId(null);
+                            }}
+                            style={{
+                              flex: 1,
+                              minWidth: 0,
+                              height: 22,
+                              fontSize: 11,
+                              padding: '1px 5px',
+                              borderRadius: 4,
+                              border: '1px solid var(--accent)',
+                              background: 'var(--bg-input)',
+                            }}
+                          />
+                        ) : (
+                          <span
+                            style={{
+                              fontSize: 11.5,
+                              fontWeight: isCurrent ? 700 : 600,
+                              color: 'var(--text-primary)',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                              flex: 1,
+                              minWidth: 0,
+                            }}
+                          >
+                            {sess.title || DEFAULT_SESSION_TITLE}
+                          </span>
+                        )}
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2, flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            className="btn btn-icon btn-sm"
+                            style={{ width: 20, height: 20, padding: 0 }}
+                            title="重命名会话"
+                            onClick={() => {
+                              setRenamingId(sess.id);
+                              setRenameDraft(sess.title || DEFAULT_SESSION_TITLE);
+                            }}
+                          >
+                            <Pencil size={10} />
+                          </button>
+                          {sess.messages.length > 0 && (
+                            <button
+                              type="button"
+                              className="btn btn-icon btn-sm"
+                              style={{ width: 20, height: 20, padding: 0 }}
+                              title="复制会话记录 (Markdown)"
+                              onClick={() => void handleCopySessionMd(sess)}
+                            >
+                              <Copy size={10} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn btn-icon btn-sm"
+                            style={{ width: 20, height: 20, padding: 0, color: 'var(--danger)' }}
+                            title={isRunning ? '会话运行中，无法删除' : '删除此会话'}
+                            disabled={isRunning}
+                            onClick={() => deleteAiSession(sess.id)}
+                          >
+                            <Trash2 size={10} />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', fontSize: 9.5, color: 'var(--text-muted)' }}>
+                        {isRunning && <span className="badge badge-warn" style={{ fontSize: 9, padding: '0 4px' }}>运行中</span>}
+                        {isDesktop && (
+                          <span className={`badge ${sess.source === 'cloud' ? 'badge-accent' : 'badge-info'}`} style={{ fontSize: 9, padding: '0 4px' }}>
+                            {sess.source === 'cloud' ? '云端' : '本机'}
+                          </span>
+                        )}
+                        {sess.conversationId && (
+                          <span className="badge badge-info" style={{ fontSize: 9, padding: '0 4px' }} title={`Conversation ID: ${sess.conversationId}`}>
+                            上下文已存
+                          </span>
+                        )}
+                        {sess.lastModel && (
+                          <code style={{ fontFamily: 'var(--font-mono)', fontSize: 9, maxWidth: 115, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {sess.lastModel}
+                          </code>
+                        )}
+                        <span>{sess.messages.length} 条</span>
+                        <span style={{ marginLeft: 'auto' }}>{formatRelativeSessionTime(sess.updatedAt)}</span>
+                      </div>
+                      <div style={{ fontSize: 10.5, color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {snippet}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, paddingTop: 4, borderTop: '1px solid var(--border-subtle)', fontSize: 10, color: 'var(--text-muted)' }}>
+              <span>已保留 {aiSessions.length}/{MAX_AI_SESSIONS} · 随乐谱持久化同步</span>
+              {confirmClearAll ? (
+                <div style={{ display: 'inline-flex', gap: 3 }}>
+                  <button
+                    type="button"
+                    data-testid="ai-session-clear-all-confirm"
+                    className="btn btn-sm btn-danger"
+                    style={{ height: 20, padding: '0 6px', fontSize: 10 }}
+                    onClick={() => {
+                      setConfirmClearAll(false);
+                      clearAllAiSessions('all');
+                      setShowSessionList(false);
+                    }}
+                  >
+                    确认清空全部
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ height: 20, padding: '0 5px', fontSize: 10 }}
+                    onClick={() => setConfirmClearAll(false)}
+                  >
+                    取消
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="ai-session-clear-all-btn"
+                  className="btn btn-sm"
+                  style={{ height: 20, padding: '0 6px', fontSize: 10, color: 'var(--danger)' }}
+                  disabled={savedNonEmptyCount === 0 || Boolean(activeTurnId)}
+                  onClick={() => setConfirmClearAll(true)}
+                >
+                  清空全部历史
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {runningOtherSession && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 6,
+              padding: '4px 7px',
+              borderRadius: 6,
+              background: 'var(--warn-soft)',
+              border: '1px solid var(--warn)',
+              fontSize: 10.5,
+              color: 'var(--warn)',
+            }}
+          >
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              会话「{runningOtherSession.title}」正在运行中…
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost-border"
+              style={{ height: 20, padding: '0 6px', fontSize: 10, flexShrink: 0 }}
+              onClick={() => void switchAiSession(runningOtherSession.id)}
+            >
+              查看进度
+            </button>
+          </div>
+        )}
+      </div>
 
       {/* 4-tier Permission & Model Bar */}
       <div
@@ -684,11 +1123,16 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
 
         {messages.map((m) => (
           <div key={m.id} className={`chat-msg ${m.role}`}>
-            {m.role === 'ai' && (m.model || m.requestedModel || !m.pending || m.aiSource) && (
+            {m.role === 'ai' && (m.model || m.requestedModel || !m.pending || m.aiSource || m.permission) && (
               <div style={{ fontSize: 9.5, color: 'var(--text-muted)', marginBottom: 3, fontFamily: 'var(--font-mono)', display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
                 {isDesktop && m.aiSource && (
                   <span className={`badge ${m.aiSource === 'cloud' ? 'badge-accent' : 'badge-info'}`} style={{ fontSize: 9, padding: '0 4px' }}>
                     {m.aiSource === 'cloud' ? '云端' : '本机'}
+                  </span>
+                )}
+                {m.permission && PERM_META[m.permission] && (
+                  <span className={`badge ${PERM_META[m.permission].badgeClass}`} style={{ fontSize: 9, padding: '0 4px' }}>
+                    {PERM_META[m.permission].tag}
                   </span>
                 )}
                 {m.model ? (
