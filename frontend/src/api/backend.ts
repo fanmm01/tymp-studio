@@ -4,6 +4,7 @@ import type {
   AstResponse,
   AuthSessionResult,
   AuthStatus,
+  DesktopCloudStatus,
   FileReadResult,
   InstrumentCatalog,
   PatchProposal,
@@ -29,6 +30,7 @@ export interface EventHandlers {
   onAi?: (ev: AiStreamEvent) => void;
   onFileChanged?: (info: { path: string; source: string; sha256?: string }) => void;
   onWorkspaceChanged?: (info: { root: string }) => void;
+  onCloudStatus?: (status: DesktopCloudStatus) => void;
 }
 
 export interface SyncManifestEntry {

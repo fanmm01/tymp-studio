@@ -3,6 +3,7 @@ package syncclient_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -260,5 +261,151 @@ func TestDesktopLoopbackCloudEndpoints(t *testing.T) {
 	rp.Body.Close()
 	if rp.StatusCode != 200 || !pr.OK {
 		t.Fatalf("unexpected desktop /api/v1/cloud/ping: code=%d pr=%+v", rp.StatusCode, pr)
+	}
+}
+
+func TestDesktopRememberPasswordDPAPIAndSessionExpiryAutoLogout(t *testing.T) {
+	const inviteTok = "tok-dpapi-exp"
+	_, remoteTS, _ := startRemoteServer(t, inviteTok)
+	ctx := context.Background()
+	revokeTokenOnServer := func(tok string) {
+		req, _ := http.NewRequest(http.MethodPost, remoteTS.URL+"/api/v1/auth/logout", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("server-side revoke failed: %v", err)
+		}
+		resp.Body.Close()
+	}
+
+	deskWs := t.TempDir()
+	deskStore, err := workspace.NewStore(deskWs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "cloud_sync.json")
+	mgr := syncclient.NewManager(cfgPath, nil)
+
+	var statusEvents []syncclient.Status
+	mgr.SetStatusCallback(func() string { return deskWs }, func(st syncclient.Status) {
+		statusEvents = append(statusEvents, st)
+	})
+
+	boolPtr := func(v bool) *bool { return &v }
+	const plainPw = "MySuperSecretPass!987"
+
+	// 1. Register with rememberMe=true + rememberPassword=true
+	st, err := mgr.RegisterAccount(ctx, deskWs, remoteTS.URL, "bob", plainPw, "", syncclient.AuthOptions{
+		RememberMe:       boolPtr(true),
+		RememberPassword: boolPtr(true),
+	})
+	if err != nil {
+		t.Fatalf("RegisterAccount failed: %v", err)
+	}
+	if !st.Connected || !st.RememberMe || !st.RememberPassword || !st.HasSavedPassword || st.SavedUsername != "bob" {
+		t.Fatalf("expected remembered password metadata in status, got %+v", st)
+	}
+	// Neither Status JSON nor cloud_sync.json on disk may contain plaintext password!
+	statusJSON, _ := json.Marshal(st)
+	if strings.Contains(string(statusJSON), plainPw) || strings.Contains(string(statusJSON), "savedPasswordEnc") {
+		t.Fatalf("Status JSON leaked password: %s", string(statusJSON))
+	}
+	diskCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(diskCfg), plainPw) {
+		t.Fatalf("cloud_sync.json stored plaintext password! %s", string(diskCfg))
+	}
+	if !strings.Contains(string(diskCfg), "savedPasswordEnc") {
+		t.Fatalf("expected encrypted savedPasswordEnc in cloud_sync.json")
+	}
+
+	// 2. Logout clears token while preserving remembered encrypted password for 1-click re-login
+	st, err = mgr.Logout(ctx, deskWs)
+	if err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
+	if st.Connected || st.Enabled || !st.HasSavedPassword || st.SavedUsername != "bob" {
+		t.Fatalf("Logout must clear session while keeping saved credential: %+v", st)
+	}
+
+	// 3. Reload Manager from disk & login with password="" + UseSavedPassword=true (DPAPI/AES-GCM decrypt!)
+	mgr2 := syncclient.NewManager(cfgPath, nil)
+	mgr2.SetStatusCallback(func() string { return deskWs }, func(s syncclient.Status) {
+		statusEvents = append(statusEvents, s)
+	})
+	st, err = mgr2.LoginAccount(ctx, deskWs, remoteTS.URL, "bob", "", syncclient.AuthOptions{
+		RememberMe:       boolPtr(true),
+		RememberPassword: boolPtr(true),
+		UseSavedPassword: true,
+	})
+	if err != nil || !st.Connected || st.Username != "bob" {
+		t.Fatalf("UseSavedPassword re-login failed: err=%v st=%+v", err, st)
+	}
+
+	// 4. Revoke server-side sessions (simulating expired/invalidated session) -> VerifySession auto-logs out fake login!
+	// Read current token from disk only in test to revoke it on remote server
+	var rawCfg syncclient.Config
+	b, _ := os.ReadFile(cfgPath)
+	_ = json.Unmarshal(b, &rawCfg)
+	revokeTokenOnServer(rawCfg.Token)
+
+	// VerifySession detects authenticated=false and clears fake login while keeping HasSavedPassword
+	vst := mgr2.VerifySession(ctx, deskWs)
+	if vst.Connected || vst.Enabled || !vst.SessionExpired || !vst.HasSavedPassword {
+		t.Fatalf("VerifySession should auto-logout expired fake login: %+v", vst)
+	}
+
+	// 5. Re-login with saved password, revoke again, then call ListRemoteFiles / SyncNow -> must return ErrSessionExpired & auto-logout!
+	st, err = mgr2.LoginAccount(ctx, deskWs, remoteTS.URL, "bob", "", syncclient.AuthOptions{
+		UseSavedPassword: true,
+	})
+	if err != nil || !st.Connected {
+		t.Fatalf("second UseSavedPassword login failed: err=%v st=%+v", err, st)
+	}
+	b, _ = os.ReadFile(cfgPath)
+	_ = json.Unmarshal(b, &rawCfg)
+	revokeTokenOnServer(rawCfg.Token)
+
+	if _, err := mgr2.ListRemoteFiles(ctx); !errors.Is(err, syncclient.ErrSessionExpired) {
+		t.Fatalf("expected ErrSessionExpired from ListRemoteFiles on 401, got %v", err)
+	}
+	stAfter401 := mgr2.Status(deskWs)
+	if stAfter401.Connected || stAfter401.Enabled || !stAfter401.SessionExpired || !stAfter401.HasSavedPassword {
+		t.Fatalf("401 should auto-logout desktop cloud while preserving saved password: %+v", stAfter401)
+	}
+
+	// Same check on SyncNow + local ExpiresAt check
+	st, err = mgr2.LoginAccount(ctx, deskWs, remoteTS.URL, "bob", "", syncclient.AuthOptions{
+		UseSavedPassword: true,
+	})
+	if err != nil || !st.Connected {
+		t.Fatalf("third UseSavedPassword login failed: err=%v st=%+v", err, st)
+	}
+	// Backdate ExpiresAt in cloud_sync.json -> new Manager.Status() MUST auto-expire locally with zero network calls!
+	b, _ = os.ReadFile(cfgPath)
+	_ = json.Unmarshal(b, &rawCfg)
+	rawCfg.ExpiresAt = time.Now().Add(-2 * time.Minute).UTC().Format(time.RFC3339)
+	patched, _ := json.MarshalIndent(rawCfg, "", "  ")
+	_ = os.WriteFile(cfgPath, patched, 0o600)
+
+	mgr3 := syncclient.NewManager(cfgPath, nil)
+	expSt := mgr3.Status(deskWs)
+	if expSt.Connected || expSt.Enabled || !expSt.SessionExpired || !expSt.HasSavedPassword {
+		t.Fatalf("local ExpiresAt check should auto-logout expired session: %+v", expSt)
+	}
+	if _, err := mgr3.SyncNow(ctx, deskStore); !errors.Is(err, syncclient.ErrNotConnected) && !errors.Is(err, syncclient.ErrSessionExpired) {
+		t.Fatalf("expected disconnected/expired error on SyncNow after local expiry, got %v", err)
+	}
+
+	// 6. ClearSavedPassword erases encrypted password immediately
+	cleared, err := mgr3.ClearSavedPassword(deskWs)
+	if err != nil || cleared.HasSavedPassword || cleared.RememberPassword {
+		t.Fatalf("ClearSavedPassword failed: err=%v st=%+v", err, cleared)
+	}
+	diskAfterClear, _ := os.ReadFile(cfgPath)
+	if strings.Contains(string(diskAfterClear), "savedPasswordEnc") {
+		t.Fatalf("savedPasswordEnc still on disk after ClearSavedPassword!")
 	}
 }

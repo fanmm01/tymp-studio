@@ -6,12 +6,15 @@ import {
   ArrowUpFromLine,
   Cloud,
   CloudOff,
+  Eye,
+  EyeOff,
   FolderOpen,
   KeyRound,
   Lock,
   LogOut,
   RefreshCw,
   Shield,
+  Trash2,
   User,
   X,
 } from 'lucide-react';
@@ -38,10 +41,14 @@ export const DesktopCloudSyncModal: React.FC<{ onClose: () => void }> = ({ onClo
   const [tab, setTab] = useState<'login' | 'register' | 'secret'>('login');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [passwordDirty, setPasswordDirty] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
   const [confirmPassword, setConfirmPassword] = useState('');
   const [inviteCode, setInviteCode] = useState('');
   const [secret, setSecret] = useState('');
   const [staticToken, setStaticToken] = useState(false);
+  const [rememberMe, setRememberMe] = useState(true);
+  const [rememberPassword, setRememberPassword] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
   const [authErr, setAuthErr] = useState('');
 
@@ -57,24 +64,61 @@ export const DesktopCloudSyncModal: React.FC<{ onClose: () => void }> = ({ onClo
 
   useEffect(() => {
     let alive = true;
+    const applyStatus = (st: DesktopCloudStatus, initial = false) => {
+      if (!alive) return;
+      setStatus(st);
+      if (initial) {
+        if (st.serverUrl) setServerUrl(st.serverUrl);
+        if (st.savedUsername) setUsername((prev) => prev || st.savedUsername || '');
+        if (typeof st.rememberMe === 'boolean') setRememberMe(st.rememberMe);
+        if (typeof st.rememberPassword === 'boolean') setRememberPassword(st.rememberPassword);
+      } else if (st.savedUsername && !st.connected) {
+        setUsername((prev) => prev || st.savedUsername || '');
+      }
+    };
     void desktopCloud
       .status()
       .then((st) => {
-        if (!alive) return;
-        setStatus(st);
-        if (st.serverUrl) setServerUrl(st.serverUrl);
+        applyStatus(st, true);
+        if (alive && st.connected) {
+          void desktopCloud.verify().then((verified) => applyStatus(verified, false)).catch(() => {});
+        }
       })
       .catch((e) => {
         if (alive) showToast(`读取云同步状态失败: ${e instanceof Error ? e.message : String(e)}`, 'danger');
       });
     const unsub = desktopCloud.onChange((st) => {
-      if (alive) setStatus(st);
+      applyStatus(st, false);
     });
     return () => {
       alive = false;
       unsub();
     };
   }, [showToast]);
+
+  const canUseSavedPassword = Boolean(
+    tab === 'login' &&
+      status?.hasSavedPassword &&
+      !passwordDirty &&
+      !password &&
+      status.savedUsername &&
+      username.trim().toLowerCase() === status.savedUsername.toLowerCase() &&
+      (serverUrl.trim() || DEFAULT_SERVER_URL).replace(/\/+$/, '').toLowerCase() ===
+        (status.serverUrl || DEFAULT_SERVER_URL).replace(/\/+$/, '').toLowerCase()
+  );
+
+  const handleClearSavedPassword = async () => {
+    try {
+      const st = await desktopCloud.clearSavedPassword();
+      setStatus(st);
+      setRememberPassword(false);
+      setPassword('');
+      setPasswordDirty(false);
+      showToast('已清除本机 DPAPI 保存的云端密码', 'info');
+    } catch (e) {
+      showToast(`清除失败: ${e instanceof Error ? e.message : String(e)}`, 'danger');
+    }
+  };
 
   const handlePing = async () => {
     setPinging(true);
@@ -109,7 +153,7 @@ export const DesktopCloudSyncModal: React.FC<{ onClose: () => void }> = ({ onClo
       }
       setAuthBusy(true);
       try {
-        const st = await desktopCloud.loginSecret(target, secret.trim(), staticToken);
+        const st = await desktopCloud.loginSecret(target, secret.trim(), staticToken, { rememberMe });
         setStatus(st);
         setSecret('');
         showToast(`已连接云端服务端 ${st.serverUrl}`, 'success');
@@ -122,7 +166,7 @@ export const DesktopCloudSyncModal: React.FC<{ onClose: () => void }> = ({ onClo
     }
 
     const u = username.trim();
-    if (!u || !password) {
+    if (!u || (!password && !canUseSavedPassword)) {
       setAuthErr('请输入用户名和密码');
       return;
     }
@@ -145,10 +189,18 @@ export const DesktopCloudSyncModal: React.FC<{ onClose: () => void }> = ({ onClo
     try {
       const st =
         tab === 'register'
-          ? await desktopCloud.registerAccount(target, u, password, inviteCode.trim())
-          : await desktopCloud.loginAccount(target, u, password);
+          ? await desktopCloud.registerAccount(target, u, password, inviteCode.trim(), {
+              rememberMe,
+              rememberPassword,
+            })
+          : await desktopCloud.loginAccount(target, u, canUseSavedPassword ? '' : password, {
+              rememberMe,
+              rememberPassword,
+              useSavedPassword: canUseSavedPassword,
+            });
       setStatus(st);
       setPassword('');
+      setPasswordDirty(false);
       setConfirmPassword('');
       setInviteCode('');
       showToast(
@@ -634,6 +686,29 @@ export const DesktopCloudSyncModal: React.FC<{ onClose: () => void }> = ({ onClo
           ) : (
             /* Login / Register / Secret Connect Form */
             <form onSubmit={(e) => void handleAuthSubmit(e)} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {status?.sessionExpired && (
+                <div
+                  data-testid="desktop-session-expired-banner"
+                  style={{
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: 8,
+                    padding: '8px 10px',
+                    borderRadius: 7,
+                    background: 'rgba(245, 158, 11, 0.14)',
+                    border: '1px solid rgba(245, 158, 11, 0.45)',
+                    color: 'var(--warn)',
+                    fontSize: 12,
+                    lineHeight: 1.45,
+                  }}
+                >
+                  <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+                  <span>
+                    {status.lastError || '检测到云端登录会话已过期，已自动退出云端连接，请重新登录。'}
+                    {status.hasSavedPassword ? '（已加载本机加密记住的密码，直接点击下方登录即可）' : ''}
+                  </span>
+                </div>
+              )}
               <div className="field">
                 <label>云端服务端地址（默认 {DEFAULT_SERVER_URL}）</label>
                 <div style={{ display: 'flex', gap: 6 }}>
@@ -699,13 +774,57 @@ export const DesktopCloudSyncModal: React.FC<{ onClose: () => void }> = ({ onClo
                       />
                     </div>
                     <div className="field">
-                      <label>密码</label>
-                      <input
-                        type="password"
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        placeholder={tab === 'register' ? '至少 6 位密码' : '输入账号密码'}
-                      />
+                      <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                        <span>
+                          密码
+                          {canUseSavedPassword && (
+                            <span className="badge badge-success" style={{ marginLeft: 6, fontSize: 10, padding: '1px 5px' }}>
+                              已记住密码
+                            </span>
+                          )}
+                        </span>
+                        {status?.hasSavedPassword && tab === 'login' && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost-border"
+                            style={{ height: 20, padding: '0 6px', fontSize: 10.5, gap: 3 }}
+                            onClick={() => void handleClearSavedPassword()}
+                            title="擦除本机 DPAPI 保存的加密密码"
+                          >
+                            <Trash2 size={10} /> 清除
+                          </button>
+                        )}
+                      </label>
+                      <div style={{ display: 'flex', gap: 5, alignItems: 'center' }}>
+                        <input
+                          style={{ flex: 1 }}
+                          type={showPassword ? 'text' : 'password'}
+                          value={password}
+                          onChange={(e) => {
+                            setPassword(e.target.value);
+                            setPasswordDirty(true);
+                          }}
+                          placeholder={
+                            canUseSavedPassword
+                              ? '••••••••（已加密记住，直接点登录或重输覆盖）'
+                              : tab === 'register'
+                              ? '至少 6 位密码'
+                              : '输入账号密码'
+                          }
+                        />
+                        {!canUseSavedPassword && (
+                          <button
+                            type="button"
+                            className="btn btn-icon btn-ghost-border"
+                            style={{ width: 32, height: 32, flexShrink: 0 }}
+                            onClick={() => setShowPassword((v) => !v)}
+                            aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                            title={showPassword ? '隐藏密码' : '显示密码'}
+                          >
+                            {showPassword ? <EyeOff size={13} /> : <Eye size={13} />}
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                   {tab === 'register' && (
@@ -733,11 +852,48 @@ export const DesktopCloudSyncModal: React.FC<{ onClose: () => void }> = ({ onClo
                 </>
               )}
 
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                {!(tab === 'secret' && staticToken) && (
+                  <label style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 7, color: 'var(--text-secondary)', cursor: 'pointer', userSelect: 'none' }}>
+                    <input
+                      type="checkbox"
+                      checked={rememberMe}
+                      onChange={(e) => setRememberMe(e.target.checked)}
+                    />
+                    <span>
+                      保持登录（<strong>30 天</strong>免重复登录，重启服务端不掉线）
+                    </span>
+                  </label>
+                )}
+                {tab !== 'secret' && (
+                  <label style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 7, color: 'var(--text-secondary)', cursor: 'pointer', userSelect: 'none' }}>
+                    <input
+                      type="checkbox"
+                      checked={rememberPassword}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setRememberPassword(checked);
+                        if (!checked && status?.hasSavedPassword) {
+                          void handleClearSavedPassword();
+                        }
+                      }}
+                    />
+                    <span>记住密码（本机 DPAPI 加密保存，密码明文不回传界面）</span>
+                  </label>
+                )}
+              </div>
+
               {authErr && <div style={{ color: 'var(--danger)', fontSize: 12 }}>{authErr}</div>}
 
               <button type="submit" className="btn btn-primary" style={{ alignSelf: 'flex-start', height: 35 }} disabled={authBusy}>
                 <Lock size={13} />{' '}
-                {authBusy ? '连接验证中…' : tab === 'register' ? '注册并连接云端' : '登录并连接云端'}
+                {authBusy
+                  ? '连接验证中…'
+                  : tab === 'register'
+                  ? '注册并连接云端'
+                  : canUseSavedPassword
+                  ? '使用已记住密码登录'
+                  : '登录并连接云端'}
               </button>
             </form>
           )}

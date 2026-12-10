@@ -168,8 +168,9 @@ function tokenizeRange(
     const cp0 = music.codePointAt(i)!;
     const chLen0 = cp0 > 0xffff ? 2 : 1;
 
-    // Standalone '-' = hold/extend syllable
-    if (music[i] === '-' && (i + 1 >= end || music[i + 1] === ' ' || music[i + 1] === '\t')) {
+    // Leading '-' = hold/extend syllable (matches C99 next_lyric_token: consumes one '-' at a time,
+    // so '星-多' / '星--多' / ' - ' split identically while 'hello-world' stays a single English word)
+    if (music[i] === '-') {
       out.push({ slot: slot++, text: '-', isHold: true, startOffset: i, endOffset: i + 1, segmentIdx: segIdx });
       i++;
       continue;

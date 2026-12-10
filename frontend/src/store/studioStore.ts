@@ -1,5 +1,7 @@
 import { create } from 'zustand';
-import { api, type ApiError } from '../api/client';
+import { api, engineController, isWailsDesktop, type ApiError } from '../api/client';
+import { getNetworkStatus } from '../platform/mobileBridge';
+import { localWorkspace } from '../storage/opfsStore';
 import type {
   AiModelInfo,
   AiStreamEvent,
@@ -95,6 +97,7 @@ interface StudioState {
   // Boot & auth
   booted: boolean;
   auth: AuthStatus | null;
+  sessionExpiredNotice: string;
   system: SystemInfo | null;
   instruments: InstrumentCatalog | null;
 
@@ -184,6 +187,9 @@ interface StudioState {
   // Actions
   boot: () => Promise<void>;
   refreshAuth: () => Promise<void>;
+  clearSessionExpiredNotice: () => void;
+  handleSessionExpired: (reason?: string) => Promise<void>;
+  verifyActiveSession: () => Promise<void>;
   refreshSystemInfo: () => Promise<void>;
   redeemInviteCode: (inviteCode: string) => Promise<boolean>;
   refreshFiles: () => Promise<void>;
@@ -491,9 +497,14 @@ export const useStudioStore = create<StudioState>((set, get) => {
     );
   };
 
+  let expiringSession = false;
+  let verifyingSession = false;
+  const EXPIRED_DRAFT_KEY = 'tymp_expired_remote_draft_v1';
+
   return {
     booted: false,
     auth: null,
+    sessionExpiredNotice: '',
     system: null,
     instruments: null,
 
@@ -584,7 +595,10 @@ export const useStudioStore = create<StudioState>((set, get) => {
     boot: async () => {
       try {
         const auth = await api.authStatus();
-        set({ auth });
+        set({
+          auth,
+          ...(auth.authenticated ? { sessionExpiredNotice: '' } : {}),
+        });
         if (auth.authEnabled && !auth.authenticated) {
           set({ booted: true });
           return;
@@ -631,7 +645,110 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
     refreshAuth: async () => {
       const auth = await api.authStatus();
-      set({ auth });
+      set({ auth, ...(auth.authenticated ? { sessionExpiredNotice: '' } : {}) });
+    },
+
+    clearSessionExpiredNotice: () => {
+      set({ sessionExpiredNotice: '' });
+    },
+
+    handleSessionExpired: async (reason) => {
+      if (isWailsDesktop() || expiringSession) return;
+      const st = get();
+      const mode = engineController.getMode();
+      if (mode === 'offline') return;
+      expiringSession = true;
+      try {
+        // Protect any unsaved edits BEFORE leaving the editor so zero keystrokes are lost!
+        let draftSavedNote = '';
+        if (st.dirty && st.filePath) {
+          const scopeKey = engineController.getActiveScopeKey();
+          if (mode === 'hybrid') {
+            try {
+              const saved = await localWorkspace.writeFile(
+                st.filePath,
+                st.content,
+                'session-expired-backup',
+                true,
+                scopeKey
+              );
+              await localWorkspace.enqueueOutbox(
+                {
+                  path: st.filePath,
+                  op: 'save',
+                  content: st.content,
+                  localSha256: saved.sha256,
+                  baseSha256: st.savedSha || '',
+                  reason: 'session-expired-backup',
+                },
+                scopeKey
+              );
+              draftSavedNote = '（未保存修改已自动存入本地离线队列，重登录后自动同步）';
+            } catch { /* ignore */ }
+          } else if (typeof sessionStorage !== 'undefined') {
+            try {
+              sessionStorage.setItem(
+                EXPIRED_DRAFT_KEY,
+                JSON.stringify({
+                  scopeKey,
+                  path: st.filePath,
+                  content: st.content,
+                  savedAt: new Date().toISOString(),
+                })
+              );
+              draftSavedNote = '（未保存修改已暂存，重登录后自动恢复）';
+            } catch { /* ignore */ }
+          }
+        }
+        audioEngine.stop(true);
+        await engineController.clearActiveSessionToken();
+        const notice = (reason || '登录会话已过期或失效，已自动退出，请重新登录') + draftSavedNote;
+        set((prev) => ({
+          auth: {
+            ...(prev.auth ?? {
+              authEnabled: true,
+              authenticated: false,
+              allowAiFullAccess: false,
+              elevated: false,
+              elevatedUntil: '',
+            }),
+            authEnabled: true,
+            authenticated: false,
+            username: undefined,
+            role: undefined,
+            aiAccess: false,
+          },
+          sessionExpiredNotice: notice,
+          activeTurnId: null,
+          playing: false,
+        }));
+        get().showToast(notice, 'warn');
+      } finally {
+        expiringSession = false;
+      }
+    },
+
+    verifyActiveSession: async () => {
+      if (isWailsDesktop() || verifyingSession || expiringSession) return;
+      const mode = engineController.getMode();
+      if (mode === 'offline') return;
+      const st = get();
+      if (!st.auth?.authenticated) return;
+      verifyingSession = true;
+      try {
+        const net = await getNetworkStatus();
+        if (!net.connected) return;
+        const latest = await api.authStatus();
+        if (latest.authEnabled && !latest.authenticated) {
+          await get().handleSessionExpired('检测到登录会话已过期，已自动退出，请重新登录');
+        } else if (latest.authenticated) {
+          set({ auth: latest, sessionExpiredNotice: '' });
+        }
+      } catch {
+        // Network error / transient timeout: keep current session untouched (never false-logout offline)
+      } finally {
+        verifyingSession = false;
+      }
     },
 
     refreshSystemInfo: async () => {
@@ -803,12 +920,30 @@ export const useStudioStore = create<StudioState>((set, get) => {
       const pitchMode = meta.pitchMode ?? get().pitchMode;
       const auxMode = meta.auxMode ?? get().auxMode;
       audioEngine.setMixer(meta.mixer ?? {});
+      // Restore any remote-mode unsaved draft stashed during an automatic expired-session logout
+      let restoredContent = res.content;
+      let restoredDirty = false;
+      if (typeof sessionStorage !== 'undefined' && !isWailsDesktop()) {
+        try {
+          const rawDraft = sessionStorage.getItem(EXPIRED_DRAFT_KEY);
+          if (rawDraft) {
+            const parsed = JSON.parse(rawDraft) as { path?: string; content?: string };
+            if (parsed.path === res.path && typeof parsed.content === 'string') {
+              sessionStorage.removeItem(EXPIRED_DRAFT_KEY);
+              if (parsed.content !== res.content) {
+                restoredContent = parsed.content;
+                restoredDirty = true;
+              }
+            }
+          }
+        } catch { /* ignore */ }
+      }
       set((s) => ({
         filePath: res.path,
-        content: res.content,
+        content: restoredContent,
         savedContent: res.content,
         savedSha: res.sha256,
-        dirty: false,
+        dirty: restoredDirty,
         meta,
         ast: safeAst,
         parseError: res.parseError ?? '',
@@ -830,7 +965,10 @@ export const useStudioStore = create<StudioState>((set, get) => {
         activeDiffTurnId: null,
         gridFocusNonce: s.gridFocusNonce + 1,
       }));
-      if (res.parseError) {
+      if (restoredDirty) {
+        scheduleParse(restoredContent);
+        get().showToast('已自动恢复会话过期前未保存的编辑内容（请及时 Ctrl+S 保存）', 'info');
+      } else if (res.parseError) {
         get().showToast(`C 核心解析告警: ${res.parseError}`, 'danger');
       } else if (res.content.length === 0) {
         get().showToast(`提示：${res.path} 当前为空文件（0 字节），可点击「+ 组/声部」新建段落组`, 'warn');

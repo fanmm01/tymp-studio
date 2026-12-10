@@ -405,6 +405,10 @@ export class HybridSyncBackend implements StudioBackend {
           };
           conflicts.push(info);
           this.setScopeConflict(ctx.scopeKey, info);
+        } else if (ae.status === 401) {
+          errors.push('登录已过期，已自动退出，请重新登录');
+          this.onStateChanged?.();
+          return { pushed, conflicts, errors };
         } else if (isNetworkFailure(err)) {
           errors.push(`网络中断，保留 ${item.path} 待重连补传`);
           break;
@@ -429,6 +433,10 @@ export class HybridSyncBackend implements StudioBackend {
         await localWorkspace.ackMetaOutboxRevision(mi.path, mi.revisionId, mi.metaSha256, ctx.scopeKey);
         pushed++;
       } catch (err) {
+        if ((err as ApiError)?.status === 401) {
+          errors.push('登录已过期，已自动退出，请重新登录');
+          break;
+        }
         if (isNetworkFailure(err)) {
           errors.push(`网络中断，保留 ${mi.path} 侧车元数据待补传`);
           break;

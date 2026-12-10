@@ -18,6 +18,15 @@ import {
 } from 'lucide-react';
 import { api, engineController, type EngineMode, type ServerProfile, type SyncConflictInfo } from '../api/client';
 import {
+  canEncryptCredentialsLocally,
+  clearSavedCredential,
+  credentialStorageBackendLabel,
+  isRememberPasswordEnabled,
+  loadSavedCredential,
+  saveCredential,
+  setRememberPasswordEnabled,
+} from '../api/savedCredentials';
+import {
   DEFAULT_SERVER_URL,
   exchangePasswordForToken,
   loadRememberedAccount,
@@ -64,7 +73,25 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
   const [authInput, setAuthInput] = useState('');
   const [authInputKind, setAuthInputKind] = useState<'account-login' | 'account-register' | 'password' | 'token' | 'none'>('account-login');
   const [rememberMe, setRememberMe] = useState<boolean>(() => loadRememberedAccount().remember);
+  const canEncryptPw = canEncryptCredentialsLocally();
+  const [rememberPassword, setRememberPassword] = useState<boolean>(() => canEncryptPw && isRememberPasswordEnabled());
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (authInputKind !== 'account-login') return;
+    const norm = normalizeServerUrl(url);
+    if (!norm) return;
+    let alive = true;
+    void loadSavedCredential(norm).then((cred) => {
+      if (!alive || !cred) return;
+      setAcctUser((prev) => prev || cred.username);
+      setAuthInput((prev) => prev || cred.password);
+      setRememberPassword(true);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [url, authInputKind]);
 
   useEffect(() => {
     void engineController.refreshPendingCount();
@@ -156,6 +183,12 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
         resolvedAuthKind = 'account';
         persistToken = res.rememberMe !== false;
         saveRememberedAccount(rememberMe, res.username || acctUser.trim());
+        setRememberPasswordEnabled(rememberPassword && canEncryptPw);
+        if (rememberPassword && canEncryptPw) {
+          await saveCredential(normUrl, res.username || acctUser.trim(), authInput);
+        } else {
+          await clearSavedCredential(normUrl);
+        }
       } else if (authInputKind === 'account-register') {
         if (!acctUser.trim() || !authInput) {
           showToast('请输入要注册的用户名和密码（≥6 位）', 'warn');
@@ -169,6 +202,12 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
         resolvedAuthKind = 'account';
         persistToken = res.rememberMe !== false;
         saveRememberedAccount(rememberMe, res.username || acctUser.trim());
+        setRememberPasswordEnabled(rememberPassword && canEncryptPw);
+        if (rememberPassword && canEncryptPw) {
+          await saveCredential(normUrl, res.username || acctUser.trim(), authInput);
+        } else {
+          await clearSavedCredential(normUrl);
+        }
       } else if (authInputKind === 'password' && authInput.trim()) {
         const res = await exchangePasswordForToken(normUrl, authInput.trim(), rememberMe);
         token = res.token;
@@ -688,30 +727,61 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
             )}
 
             {(authInputKind === 'account-login' || authInputKind === 'account-register' || authInputKind === 'password') && (
-              <label
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 7,
-                  fontSize: 12,
-                  color: 'var(--text-secondary)',
-                  cursor: 'pointer',
-                  userSelect: 'none',
-                }}
-              >
-                <input
-                  type="checkbox"
-                  checked={rememberMe}
-                  onChange={(e) => {
-                    const checked = e.target.checked;
-                    setRememberMe(checked);
-                    if (!checked) saveRememberedAccount(false, '');
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                <label
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 7,
+                    fontSize: 12,
+                    color: 'var(--text-secondary)',
+                    cursor: 'pointer',
+                    userSelect: 'none',
                   }}
-                />
-                <span>
-                  记住账号（<strong>30 天</strong>免重复登录；取消勾选则仅在本次运行内存中有效）
-                </span>
-              </label>
+                >
+                  <input
+                    type="checkbox"
+                    checked={rememberMe}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setRememberMe(checked);
+                      if (!checked) saveRememberedAccount(false, '');
+                    }}
+                  />
+                  <span>
+                    保持登录（<strong>30 天</strong>免重复登录；取消勾选则仅本次运行有效）
+                  </span>
+                </label>
+                {(authInputKind === 'account-login' || authInputKind === 'account-register') && (
+                  <label
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 7,
+                      fontSize: 12,
+                      color: canEncryptPw ? 'var(--text-secondary)' : 'var(--text-muted)',
+                      cursor: canEncryptPw ? 'pointer' : 'not-allowed',
+                      userSelect: 'none',
+                    }}
+                    title={credentialStorageBackendLabel()}
+                  >
+                    <input
+                      type="checkbox"
+                      disabled={!canEncryptPw}
+                      checked={canEncryptPw && rememberPassword}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setRememberPassword(checked);
+                        setRememberPasswordEnabled(checked);
+                        if (!checked && url.trim()) {
+                          void clearSavedCredential(normalizeServerUrl(url));
+                        }
+                      }}
+                    />
+                    <span>记住密码（{credentialStorageBackendLabel()}）</span>
+                  </label>
+                )}
+              </div>
             )}
 
             <button

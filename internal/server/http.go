@@ -1441,6 +1441,27 @@ func (s *HTTPServer) routes() {
 			writeJSON(w, 200, s.svc.Cloud.Status(s.svc.Store.Root()))
 		})
 
+		s.mux.HandleFunc("/api/v1/cloud/verify", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost && r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			writeJSON(w, 200, s.svc.Cloud.VerifySession(r.Context(), s.svc.Store.Root()))
+		})
+
+		s.mux.HandleFunc("/api/v1/cloud/saved-credentials", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodDelete && r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			st, err := s.svc.Cloud.ClearSavedPassword(s.svc.Store.Root())
+			if err != nil {
+				writeErr(w, 500, err)
+				return
+			}
+			writeJSON(w, 200, st)
+		})
+
 		s.mux.HandleFunc("/api/v1/cloud/config", func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPut && r.Method != http.MethodPost {
 				w.WriteHeader(http.StatusMethodNotAllowed)
@@ -1477,24 +1498,32 @@ func (s *HTTPServer) routes() {
 				return
 			}
 			var body struct {
-				ServerURL   string `json:"serverUrl"`
-				Username    string `json:"username"`
-				Password    string `json:"password"`
-				Secret      string `json:"secret"`
-				StaticToken bool   `json:"staticToken"`
+				ServerURL        string `json:"serverUrl"`
+				Username         string `json:"username"`
+				Password         string `json:"password"`
+				Secret           string `json:"secret"`
+				StaticToken      bool   `json:"staticToken"`
+				RememberMe       *bool  `json:"rememberMe"`
+				RememberPassword *bool  `json:"rememberPassword"`
+				UseSavedPassword bool   `json:"useSavedPassword"`
 			}
 			if err := json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&body); err != nil {
 				writeErr(w, 400, err)
 				return
 			}
+			authOpts := syncclient.AuthOptions{
+				RememberMe:       body.RememberMe,
+				RememberPassword: body.RememberPassword,
+				UseSavedPassword: body.UseSavedPassword,
+			}
 			var (
 				st  syncclient.Status
 				err error
 			)
-			if strings.TrimSpace(body.Username) != "" {
-				st, err = s.svc.Cloud.LoginAccount(r.Context(), s.svc.Store.Root(), body.ServerURL, body.Username, body.Password)
+			if strings.TrimSpace(body.Username) != "" || body.UseSavedPassword {
+				st, err = s.svc.Cloud.LoginAccount(r.Context(), s.svc.Store.Root(), body.ServerURL, body.Username, body.Password, authOpts)
 			} else {
-				st, err = s.svc.Cloud.LoginSecret(r.Context(), s.svc.Store.Root(), body.ServerURL, body.Secret, body.StaticToken)
+				st, err = s.svc.Cloud.LoginSecret(r.Context(), s.svc.Store.Root(), body.ServerURL, body.Secret, body.StaticToken, authOpts)
 			}
 			if err != nil {
 				writeErr(w, http.StatusUnauthorized, err)
@@ -1509,16 +1538,22 @@ func (s *HTTPServer) routes() {
 				return
 			}
 			var body struct {
-				ServerURL  string `json:"serverUrl"`
-				Username   string `json:"username"`
-				Password   string `json:"password"`
-				InviteCode string `json:"inviteCode"`
+				ServerURL        string `json:"serverUrl"`
+				Username         string `json:"username"`
+				Password         string `json:"password"`
+				InviteCode       string `json:"inviteCode"`
+				RememberMe       *bool  `json:"rememberMe"`
+				RememberPassword *bool  `json:"rememberPassword"`
 			}
 			if err := json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&body); err != nil {
 				writeErr(w, 400, err)
 				return
 			}
-			st, err := s.svc.Cloud.RegisterAccount(r.Context(), s.svc.Store.Root(), body.ServerURL, body.Username, body.Password, body.InviteCode)
+			authOpts := syncclient.AuthOptions{
+				RememberMe:       body.RememberMe,
+				RememberPassword: body.RememberPassword,
+			}
+			st, err := s.svc.Cloud.RegisterAccount(r.Context(), s.svc.Store.Root(), body.ServerURL, body.Username, body.Password, body.InviteCode, authOpts)
 			if err != nil {
 				writeErr(w, 400, err)
 				return
@@ -1540,6 +1575,10 @@ func (s *HTTPServer) routes() {
 			}
 			st, err := s.svc.Cloud.RedeemInvite(r.Context(), s.svc.Store.Root(), body.InviteCode)
 			if err != nil {
+				if errors.Is(err, syncclient.ErrSessionExpired) {
+					writeJSON(w, http.StatusUnauthorized, map[string]any{"error": err.Error(), "code": "session_expired", "status": st})
+					return
+				}
 				writeErr(w, http.StatusForbidden, err)
 				return
 			}
@@ -1566,6 +1605,10 @@ func (s *HTTPServer) routes() {
 			}
 			man, err := s.svc.Cloud.ListRemoteFiles(r.Context())
 			if err != nil {
+				if errors.Is(err, syncclient.ErrSessionExpired) {
+					writeJSON(w, http.StatusUnauthorized, map[string]any{"error": err.Error(), "code": "session_expired", "status": s.svc.Cloud.Status(s.svc.Store.Root())})
+					return
+				}
 				code := 502
 				if errors.Is(err, syncclient.ErrNotConnected) {
 					code = 401
@@ -1585,6 +1628,10 @@ func (s *HTTPServer) routes() {
 			defer cancel()
 			sum, err := s.svc.Cloud.SyncNow(ctx, s.svc.Store)
 			if err != nil {
+				if errors.Is(err, syncclient.ErrSessionExpired) {
+					writeJSON(w, http.StatusUnauthorized, map[string]any{"error": err.Error(), "code": "session_expired", "status": s.svc.Cloud.Status(s.svc.Store.Root())})
+					return
+				}
 				code := 502
 				if errors.Is(err, syncclient.ErrNotConnected) {
 					code = 401
@@ -1616,6 +1663,10 @@ func (s *HTTPServer) routes() {
 			defer cancel()
 			res, err := s.svc.Cloud.SyncSingleFile(ctx, s.svc.Store, body.Path, body.Direction, body.Force)
 			if err != nil {
+				if errors.Is(err, syncclient.ErrSessionExpired) {
+					writeJSON(w, http.StatusUnauthorized, map[string]any{"error": err.Error(), "code": "session_expired", "status": s.svc.Cloud.Status(s.svc.Store.Root())})
+					return
+				}
 				if errors.Is(err, syncclient.ErrConflict) && res != nil {
 					writeJSON(w, http.StatusConflict, map[string]any{
 						"error":  res.Message,
@@ -1657,6 +1708,10 @@ func (s *HTTPServer) routes() {
 			defer cancel()
 			st, err := s.svc.Cloud.ResolveConflict(ctx, s.svc.Store, body.Path, body.Choice)
 			if err != nil {
+				if errors.Is(err, syncclient.ErrSessionExpired) {
+					writeJSON(w, http.StatusUnauthorized, map[string]any{"error": err.Error(), "code": "session_expired", "status": st})
+					return
+				}
 				writeErr(w, 400, err)
 				return
 			}

@@ -3063,6 +3063,54 @@ static int row_looks_like_bare_lyrics(const char *music, const GroupState *gs) {
     return 0;
 }
 
+/* 判断显式 lyrics 注释头部行正文是否包含真实歌词文本或纯 '-' 延音占位:
+ * 只要出现任意中文/全角字符、英文单词、或非空正文仅由 '-' 延音组成即返回 1，
+ * 避免正文添加 '-' / '\'' / '.' 等字符后误落入 scan_items_scoped 被判为纯机动行而整行清空！
+ * 同时保留历史文件把 lyrics 头部行借作纯机动行(仅含 . ' * 如 FINALE.txt:L8)的兼容。 */
+static int lyric_row_has_text(const char *music, const GroupState *gs) {
+    if (!music) return 0;
+    const char *p = music;
+    int saw_non_pipe = 0;
+    int all_dashes = 1;
+    while (*p) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        if (*p == '|' || *p == '\\') {
+            while (*p && *p != ' ' && *p != '\t') p++;
+            continue;
+        }
+        const char *q = p;
+        while (*q && *q != ' ' && *q != '\t') q++;
+        MarkDef md; int used = 0;
+        if (parse_mark_def(p, &used, &md) && used > 0) {
+            free(md.content);
+            p = q; continue;
+        }
+        saw_non_pipe = 1;
+        int all_alpha = 1, alen = 0;
+        for (const char *t = p; t < q; ) {
+            int ul = utf8_len_of(t);
+            if (ul >= 3) {
+                /* 任意 UTF-8 三字节及以上字符(汉字、全角标点如 「…—！？ 等)必为歌词文本 */
+                return 1;
+            }
+            char c = *t;
+            if (c != '-') all_dashes = 0;
+            if (isalpha((unsigned char)c)) alen++;
+            else if (c != '\'' && c != '-' && c != ',' && c != '.' && c != '!' && c != '?')
+                all_alpha = 0;
+            t++;
+        }
+        if (all_alpha && alen >= 2) {
+            int ml = 0, mi = -1;
+            if (!match_mark_scoped(gs, p, NULL, &ml, &mi, NULL) || ml < (int)(q - p))
+                return 1;
+        }
+        p = q;
+    }
+    return (saw_non_pipe && all_dashes) ? 1 : 0;
+}
+
 /* 扫描歌词行或任意文本中的 |力度/|方向 与 <  < / >  > 记号(跳过 *l 引号外时同样扫描) */
 static void scan_row_directions(const char *s, GroupState *gs, int work, int scope, int part_row) {
     if (!s) return;
@@ -3939,15 +3987,17 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
             const char *h = r->head;
             int lbelow = 0;
             char *ltext = extract_lyric_text(r->music, &lbelow);
-            int is_bare_lyr = (!ltext && !strstr(h, "liric") && !strstr(h, "lyric") &&
+            int head_says_lyric = (strstr(h, "liric") != NULL || strstr(h, "lyric") != NULL);
+            int is_bare_lyr = (!ltext && !head_says_lyric &&
                                !strstr(h, "chords") && row_looks_like_bare_lyrics(r->music, &ctx.gs));
-            if (ltext || strstr(h, "liric") || strstr(h, "lyric") || is_bare_lyr) {
+            int has_lyr_text = (!ltext && head_says_lyric && lyric_row_has_text(r->music, &ctx.gs));
+            if (ltext || head_says_lyric || is_bare_lyr) {
                 g_diag_line = r->lineno;
                 r->role = ROW_LYRIC;
                 /* 无论旋律区还是伴奏区,歌词行内的力度/方向记号均正常读取(rule_0_3.txt:20/143) */
                 scan_row_directions(r->music, &ctx.gs, g->work, 0, -1);
                 int is_aux_only = 0;
-                if (!ltext && !is_bare_lyr) {
+                if (!ltext && !is_bare_lyr && !has_lyr_text) {
                     scan_items_scoped(r->music, (int)strlen(r->music), &ctx.gs,
                                       row_scope[i][0] ? row_scope[i] : NULL, &its[i]);
                     int he = 0;
@@ -3956,7 +4006,7 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
                     is_aux_only = (its[i].n > 0 && !he);
                 }
                 /* 伴奏区内的歌词行不作为歌词附着(rule_0_3.txt:20),仅提取力度 */
-                if (!g->body_accomp[i] && (ltext || is_bare_lyr || !is_aux_only)) {
+                if (!g->body_accomp[i] && (ltext || is_bare_lyr || has_lyr_text || !is_aux_only)) {
                     if (nlyric < 512) {
                         lyric_rows[nlyric] = i;
                         lyric_below[nlyric] = lbelow;

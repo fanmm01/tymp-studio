@@ -1053,3 +1053,152 @@ func TestTempoVbPreservedAfterMeterChangeAndOutOfOrderSvp(t *testing.T) {
 		}
 	}
 }
+
+func TestBareLyricRowWithDashPreservesAllSyllablesAndLegacyAux(t *testing.T) {
+	eng := engine.New("../../core")
+	defer eng.Close()
+	ctx := context.Background()
+
+	type parsedAST struct {
+		Rows []struct {
+			Line          int    `json:"line"`
+			Role          string `json:"role"`
+			OwnerVoiceIdx int    `json:"ownerVoiceIdx"`
+		} `json:"rows"`
+		Voices []struct {
+			Line       int   `json:"line"`
+			LyricLines []int `json:"lyricLines"`
+			Notes      []struct {
+				Col      int     `json:"col"`
+				Degree   int     `json:"degree"`
+				Step     string  `json:"step"`
+				Alter    int     `json:"alter"`
+				Octave   int     `json:"octave"`
+				Lyric    *string `json:"lyric"`
+				TieLyric bool    `json:"tieLyric"`
+			} `json:"notes"`
+		} `json:"voices"`
+	}
+
+	// Case 1: Bare /*lyrics*/ rows with '-' must preserve ALL lyrics and MUST NOT leak flat '-' onto below harmony!
+	score1 := strings.Join([]string{
+		"Lyric Dash Safety by Tester",
+		"{ |4/4 |=C |vb100 }||",
+		">4                 ||1   2   3   4   5   6   ",
+		"/*lyrics*/         ||「听 说 - 你 今 天」       ",
+		"[/*Harmony*/ >4    ||3   4   5   6   7   1   ",
+		"/*lyrics*/         ||听 - 说 你 今 天         ",
+		"}||",
+		"",
+	}, "\n")
+	raw1, err := eng.ParseAST(ctx, score1, false)
+	if err != nil {
+		t.Fatalf("ParseAST score1 failed: %v", err)
+	}
+	var ast1 parsedAST
+	if err := json.Unmarshal(raw1, &ast1); err != nil {
+		t.Fatalf("unmarshal ast1: %v", err)
+	}
+	if len(ast1.Voices) != 2 {
+		t.Fatalf("expected 2 voices in score1, got %d", len(ast1.Voices))
+	}
+	if len(ast1.Voices[0].LyricLines) != 1 || ast1.Voices[0].LyricLines[0] != 4 {
+		t.Fatalf("expected v0.lyricLines=[4], got %v", ast1.Voices[0].LyricLines)
+	}
+	if len(ast1.Voices[1].LyricLines) != 1 || ast1.Voices[1].LyricLines[0] != 6 {
+		t.Fatalf("expected v1.lyricLines=[6], got %v", ast1.Voices[1].LyricLines)
+	}
+	wantV0 := []string{"「听", "说", "", "你", "今", "天」"}
+	for i, w := range wantV0 {
+		got := ""
+		if ast1.Voices[0].Notes[i].Lyric != nil {
+			got = *ast1.Voices[0].Notes[i].Lyric
+		}
+		if got != w {
+			t.Fatalf("v0 note[%d] lyric mismatch: want %q, got %q", i, w, got)
+		}
+	}
+	if !ast1.Voices[0].Notes[2].TieLyric {
+		t.Fatalf("expected v0 note[2] tieLyric=true for '-'")
+	}
+	for i, n := range ast1.Voices[1].Notes {
+		if n.Alter != 0 {
+			t.Fatalf("v1 harmony note[%d] got leaked accidental alter=%d from melody lyric '-'!", i, n.Alter)
+		}
+	}
+	if !ast1.Voices[1].Notes[1].TieLyric || ast1.Voices[1].Notes[2].Lyric == nil || *ast1.Voices[1].Notes[2].Lyric != "说" {
+		t.Fatalf("v1 independent lyrics corrupted after '-': %+v", ast1.Voices[1].Notes)
+	}
+
+	// Case 2: Dashes-only /*lyrics*/ row (e.g. starting with hold placeholders) keeps lyricLines & never flattens below voice
+	score2 := strings.Join([]string{
+		"Dashes Only Lyric by Tester",
+		"{ |4/4 |=C |vb100 }||",
+		">4                 ||1   2   3   4   ",
+		"/*lyrics*/         ||-   -   -   -   ",
+		"[/*Harmony*/ >4    ||3   4   5   6   ",
+		"}||",
+		"",
+	}, "\n")
+	raw2, err := eng.ParseAST(ctx, score2, false)
+	if err != nil {
+		t.Fatalf("ParseAST score2 failed: %v", err)
+	}
+	var ast2 parsedAST
+	if err := json.Unmarshal(raw2, &ast2); err != nil {
+		t.Fatalf("unmarshal ast2: %v", err)
+	}
+	if len(ast2.Voices) != 2 || len(ast2.Voices[0].LyricLines) != 1 || ast2.Voices[0].LyricLines[0] != 4 {
+		t.Fatalf("dashes-only /*lyrics*/ lost lyricLines: %+v", ast2.Voices)
+	}
+	for i, n := range ast2.Voices[1].Notes {
+		if n.Alter != 0 {
+			t.Fatalf("dashes-only /*lyrics*/ leaked flat accidental onto v1 note[%d]", i)
+		}
+	}
+
+	// Case 3: /*lyrics*/ row with Chinese + digit + '-' must NOT turn into a phantom numeric voice!
+	score3 := strings.Join([]string{
+		"Digit In Lyric by Tester",
+		"{ |4/4 |=C |vb100 }||",
+		">4                 ||1   2   3   4   5   ",
+		"/*lyrics*/         ||第 1 天 - 亮       ",
+		"}||",
+		"",
+	}, "\n")
+	raw3, err := eng.ParseAST(ctx, score3, false)
+	if err != nil {
+		t.Fatalf("ParseAST score3 failed: %v", err)
+	}
+	var ast3 parsedAST
+	if err := json.Unmarshal(raw3, &ast3); err != nil {
+		t.Fatalf("unmarshal ast3: %v", err)
+	}
+	if len(ast3.Voices) != 1 {
+		t.Fatalf("expected 1 voice (digit inside /*lyrics*/ must not spawn phantom voice), got %d", len(ast3.Voices))
+	}
+	if ast3.Voices[0].Notes[0].Lyric == nil || *ast3.Voices[0].Notes[0].Lyric != "第" {
+		t.Fatalf("expected lyric '第' on note 0, got %+v", ast3.Voices[0].Notes[0])
+	}
+
+	// Case 4: Legacy compatibility — /*lyrics*/ row reused strictly as octave aux ('.' / '\'' only, like FINALE.txt:L8)
+	score4 := strings.Join([]string{
+		"Legacy Aux On Lyrics Head by Tester",
+		"{ |4/4 |=C |vb100 }||",
+		"/*lyrics*/         ||'   .           ",
+		">4                 ||1   2           ",
+		"}||",
+		"",
+	}, "\n")
+	raw4, err := eng.ParseAST(ctx, score4, false)
+	if err != nil {
+		t.Fatalf("ParseAST score4 failed: %v", err)
+	}
+	var ast4 parsedAST
+	if err := json.Unmarshal(raw4, &ast4); err != nil {
+		t.Fatalf("unmarshal ast4: %v", err)
+	}
+	if len(ast4.Voices) != 1 || len(ast4.Voices[0].LyricLines) != 0 || ast4.Voices[0].Notes[0].Octave != 5 || ast4.Voices[0].Notes[1].Octave != 4 {
+		t.Fatalf("legacy FINALE.txt-style /*lyrics*/ aux row compatibility broken: %+v", ast4.Voices)
+	}
+}

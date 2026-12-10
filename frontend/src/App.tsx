@@ -33,7 +33,7 @@ import { colToMeasureBeat } from './editor/beatNavigation';
 import { selectionStats } from './editor/selectionModel';
 import { usePanelSizes } from './hooks/usePanelSizes';
 import { shouldShowVirtualKeypad, useViewportMode, type LayoutTier } from './hooks/useViewportMode';
-import { keepAwake, registerOpenWithHandler, syncNativeStatusBar } from './platform/mobileBridge';
+import { keepAwake, registerOpenWithHandler, subscribeNetworkStatus, syncNativeStatusBar } from './platform/mobileBridge';
 import { getPresetMeta, subscribeSystemColorScheme } from './themes/themeCatalog';
 import { useStudioStore } from './store/studioStore';
 
@@ -80,6 +80,9 @@ const StudioInner: React.FC = () => {
   const [subscriptionKey, setSubscriptionKey] = useState<string>(() => engineController.getSubscriptionKey());
   const [pendingSyncCount, setPendingSyncCount] = useState(() => engineController.getPendingSyncCount());
   const [cloudStatus, setCloudStatus] = useState<DesktopCloudStatus | null>(null);
+  const lastCloudExpiredToastRef = useRef(false);
+  const lastDesktopVerifyRef = useRef(0);
+  const lastSessionVerifyRef = useRef(0);
   const mountedTierInitRef = useRef(false);
   const prevTierRef = useRef<LayoutTier>(viewport.layoutTier);
   const editorSplitRef = useRef<HTMLDivElement>(null);
@@ -104,21 +107,109 @@ const StudioInner: React.FC = () => {
   useEffect(() => {
     if (!booted || !isWailsDesktop()) return;
     let alive = true;
-    // Reads local 127.0.0.1:0 loopback config only — makes zero external network calls when sync is off.
+    const handleStatusUpdate = (st: DesktopCloudStatus) => {
+      if (!alive) return;
+      setCloudStatus(st);
+      if (st.sessionExpired && !st.connected) {
+        if (!lastCloudExpiredToastRef.current) {
+          lastCloudExpiredToastRef.current = true;
+          useStudioStore
+            .getState()
+            .showToast('云端登录已过期，已自动退出云端连接，请重新登录', 'warn');
+        }
+      } else if (st.connected) {
+        lastCloudExpiredToastRef.current = false;
+      }
+    };
+    // Reads local 127.0.0.1:0 loopback config first; ONLY probes remote server when locally marked connected.
     void desktopCloud
       .status()
       .then((st) => {
-        if (alive) setCloudStatus(st);
+        handleStatusUpdate(st);
+        if (alive && st.connected) {
+          lastDesktopVerifyRef.current = Date.now();
+          void desktopCloud.verify().then(handleStatusUpdate).catch(() => {});
+        }
       })
       .catch(() => { /* ignore */ });
-    const unsub = desktopCloud.onChange((st) => {
-      if (alive) setCloudStatus(st);
-    });
+    const unsub = desktopCloud.onChange(handleStatusUpdate);
+
+    // Re-verify desktop cloud session when returning focus (throttled >= 60s, zero calls when disconnected)
+    const maybeVerifyDesktop = () => {
+      if (!alive || document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastDesktopVerifyRef.current < 60_000) return;
+      lastDesktopVerifyRef.current = now;
+      void desktopCloud.verify().then(handleStatusUpdate).catch(() => {});
+    };
+    window.addEventListener('focus', maybeVerifyDesktop);
+    document.addEventListener('visibilitychange', maybeVerifyDesktop);
     return () => {
       alive = false;
       unsub();
+      window.removeEventListener('focus', maybeVerifyDesktop);
+      document.removeEventListener('visibilitychange', maybeVerifyDesktop);
     };
   }, [booted, systemWsRoot]);
+
+  // Mobile/Web: listen for global 401 session expiry + re-verify on foreground/focus/reconnect
+  useEffect(() => {
+    if (isWailsDesktop()) return;
+    const unsubExpired = engineController.onSessionExpired((ev) => {
+      void useStudioStore.getState().handleSessionExpired(ev.reason);
+    });
+    const maybeVerify = (force = false) => {
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (!force && now - lastSessionVerifyRef.current < 30_000) return;
+      lastSessionVerifyRef.current = now;
+      void useStudioStore.getState().verifyActiveSession();
+    };
+    const onFocus = () => maybeVerify(false);
+    const onVis = () => {
+      if (document.visibilityState === 'visible') maybeVerify(false);
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVis);
+    let wasOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
+    const unsubNet = subscribeNetworkStatus((net) => {
+      if (net.connected && !wasOnline) {
+        maybeVerify(true);
+      }
+      wasOnline = net.connected;
+    });
+    // Capacitor App foreground resume hook (optional when running in native Android/iOS shell)
+    let removeCapApp: (() => Promise<void>) | null = null;
+    const capApp = (window as unknown as {
+      Capacitor?: {
+        Plugins?: {
+          App?: {
+            addListener?: (
+              ev: 'appStateChange',
+              cb: (st: { isActive: boolean }) => void
+            ) => Promise<{ remove: () => Promise<void> }>;
+          };
+        };
+      };
+    }).Capacitor?.Plugins?.App;
+    if (capApp?.addListener) {
+      void capApp
+        .addListener('appStateChange', (st) => {
+          if (st?.isActive) maybeVerify(false);
+        })
+        .then((h) => {
+          removeCapApp = h.remove;
+        })
+        .catch(() => {});
+    }
+    return () => {
+      unsubExpired();
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVis);
+      unsubNet();
+      if (removeCapApp) void removeCapApp().catch(() => {});
+    };
+  }, []);
   const playing = useStudioStore((s) => s.playing);
   const theme = useStudioStore((s) => s.theme);
   const themeMode = useStudioStore((s) => s.themeMode);
@@ -306,6 +397,7 @@ const StudioInner: React.FC = () => {
       onAi: (ev) => { if (!disposed) handleAiEvent(ev); },
       onFileChanged: (info) => { if (!disposed) void applyExternalReload(info.path, info.source); },
       onWorkspaceChanged: (info) => { if (!disposed) void handleWorkspaceChangedExternal(info?.root ?? ''); },
+      onCloudStatus: (st) => { if (!disposed) desktopCloud.emitStatus(st); },
     });
     return () => {
       disposed = true;
@@ -414,6 +506,7 @@ const StudioInner: React.FC = () => {
                 username: cloudStatus.username,
                 conflictCount: cloudStatus.conflicts?.length ?? 0,
                 serverUrl: cloudStatus.serverUrl,
+                sessionExpired: Boolean(cloudStatus.sessionExpired),
               }
             : null
         }

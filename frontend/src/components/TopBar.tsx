@@ -61,6 +61,7 @@ export interface TopBarProps {
     username?: string;
     conflictCount: number;
     serverUrl?: string;
+    sessionExpired?: boolean;
   } | null;
   onOpenDesktopCloud?: () => void;
 }
@@ -221,13 +222,19 @@ export const TopBar: React.FC<TopBarProps> = ({
                 {pendingSyncCount > 0 ? `·${pendingSyncCount}` : ''}
               </span>
             )}
-            {!engineMode && onOpenDesktopCloud && desktopCloud?.connected && (
+            {!engineMode && onOpenDesktopCloud && (desktopCloud?.connected || desktopCloud?.sessionExpired) && (
               <span
-                className={`badge ${desktopCloud.conflictCount > 0 ? 'badge-warn' : desktopCloud.enabled ? 'badge-success' : 'badge-info'}`}
+                className={`badge ${desktopCloud.sessionExpired && !desktopCloud.connected ? 'badge-warn' : desktopCloud.conflictCount > 0 ? 'badge-warn' : desktopCloud.enabled ? 'badge-success' : 'badge-info'}`}
                 style={{ marginLeft: 'auto', flexShrink: 0 }}
-                title={`云同步${desktopCloud.enabled ? '已启用' : '已暂停'}${desktopCloud.username ? ` · @${desktopCloud.username}` : ''}`}
+                title={
+                  desktopCloud.sessionExpired && !desktopCloud.connected
+                    ? '云端登录已过期，请重新登录'
+                    : `云同步${desktopCloud.enabled ? '已启用' : '已暂停'}${desktopCloud.username ? ` · @${desktopCloud.username}` : ''}`
+                }
               >
-                {desktopCloud.conflictCount > 0
+                {desktopCloud.sessionExpired && !desktopCloud.connected
+                  ? '已过期'
+                  : desktopCloud.conflictCount > 0
                   ? `冲突·${desktopCloud.conflictCount}`
                   : desktopCloud.enabled
                   ? '云端'
@@ -619,7 +626,9 @@ export const TopBar: React.FC<TopBarProps> = ({
             className={`btn btn-ghost-border ${isIconOnlyAction && !(desktopCloud && desktopCloud.conflictCount > 0) ? 'btn-icon' : ''} ${desktopCloud?.connected && desktopCloud.enabled ? 'btn-active' : ''}`}
             onClick={onOpenDesktopCloud}
             title={
-              desktopCloud?.connected
+              desktopCloud?.sessionExpired && !desktopCloud.connected
+                ? '云端登录已过期，已自动退出，点击重新登录'
+                : desktopCloud?.connected
                 ? `云同步${desktopCloud.enabled ? '已启用' : '已暂停'} · @${desktopCloud.username || 'admin'} · ${desktopCloud.serverUrl || ''}`
                 : '桌面端可选云同步：连接 154.8.155.71:27865 与手机端双向同步乐谱'
             }
@@ -629,11 +638,13 @@ export const TopBar: React.FC<TopBarProps> = ({
             {desktopCloud?.connected && desktopCloud.enabled ? (
               <Cloud size={13} color="var(--success)" />
             ) : (
-              <CloudOff size={13} />
+              <CloudOff size={13} color={desktopCloud?.sessionExpired && !desktopCloud.connected ? 'var(--warn)' : undefined} />
             )}
             {!isIconOnlyAction && (
               <span style={{ maxWidth: 88, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {desktopCloud?.connected
+                {desktopCloud?.sessionExpired && !desktopCloud.connected
+                  ? '登录过期'
+                  : desktopCloud?.connected
                   ? desktopCloud.username
                     ? `@${desktopCloud.username}`
                     : '云端'

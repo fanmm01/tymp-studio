@@ -189,6 +189,11 @@ func NewService(opts Options) (*Service, error) {
 				"workspaceRoot": s.currentStore().Root(),
 			}})
 		})
+		s.Cloud.SetStatusCallback(func() string {
+			return s.currentStore().Root()
+		}, func(st syncclient.Status) {
+			s.Broadcast(Event{Topic: "cloud_status", Data: st})
+		})
 	}
 	return s, nil
 }

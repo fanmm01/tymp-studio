@@ -66,9 +66,11 @@ export function resolveApiConfig(): Promise<DesktopConfig> {
 
 let settings: EngineSettings = loadEngineSettings();
 const listeners = new Set<() => void>();
+const sessionExpiredListeners = new Set<(info: { reason: string; profileId?: string }) => void>();
 const ephemeralTokens = new Map<string, string>();
 let pendingSyncCount = 0;
 let connectionGeneration = 0;
+let handlingUnauthorized = false;
 
 async function readEffectiveToken(profileId: string | null): Promise<string> {
   if (!profileId) return '';
@@ -162,6 +164,32 @@ const remoteBackend = new RemoteDirectBackend(
       connectionGeneration += 1;
       notifyEngineChange();
     }
+  },
+  (unauthEv) => {
+    if (isWailsDesktopEnv() || handlingUnauthorized) return;
+    const activeId = settings.activeServerId ?? 'same-origin';
+    if (unauthEv.profileId && unauthEv.profileId !== activeId) {
+      // Stale 401 from an old server profile after switching nodes: never log out the new node!
+      return;
+    }
+    handlingUnauthorized = true;
+    void (async () => {
+      try {
+        if (settings.activeServerId && unauthEv.bearerToken) {
+          const curTok = await readEffectiveToken(settings.activeServerId);
+          if (curTok && curTok !== unauthEv.bearerToken) {
+            // User already re-authenticated with a fresh token; ignore delayed 401 from old token.
+            return;
+          }
+        }
+        await engineController.clearActiveSessionToken();
+        sessionExpiredListeners.forEach((fn) =>
+          fn({ reason: '登录会话已过期或失效，已自动退出，请重新登录', profileId: unauthEv.profileId })
+        );
+      } finally {
+        handlingUnauthorized = false;
+      }
+    })();
   }
 );
 const hybridBackend = new HybridSyncBackend(localBackend, remoteBackend, notifyEngineChange);
@@ -207,6 +235,10 @@ export const engineController = {
   onChange(cb: () => void): () => void {
     listeners.add(cb);
     return () => listeners.delete(cb);
+  },
+  onSessionExpired(cb: (info: { reason: string; profileId?: string }) => void): () => void {
+    sessionExpiredListeners.add(cb);
+    return () => sessionExpiredListeners.delete(cb);
   },
   setMode(mode: EngineMode): void {
     settings = { ...settings, mode };
@@ -271,10 +303,22 @@ export const engineController = {
     saveEngineSettings(settings);
     notifyEngineChange();
   },
-  syncAuthProfileMeta(meta: { authenticated?: boolean; username?: string; role?: string; aiAccess?: boolean }): void {
-    if (isWailsDesktopEnv() || !settings.activeServerId || !meta.authenticated) return;
+  syncAuthProfileMeta(meta: { authEnabled?: boolean; authenticated?: boolean; username?: string; role?: string; aiAccess?: boolean }): void {
+    if (isWailsDesktopEnv() || !settings.activeServerId) return;
     const cur = settings.profiles.find((p) => p.id === settings.activeServerId);
     if (!cur) return;
+    if (meta.authEnabled && !meta.authenticated) {
+      // Server explicitly rejected current credentials -> wipe stale profile identity & expired token!
+      if (cur.authKind !== 'none' || cur.username || cur.aiAccess) {
+        void engineController.clearActiveSessionToken();
+      } else {
+        void readEffectiveToken(cur.id).then((tok) => {
+          if (tok) void engineController.clearActiveSessionToken();
+        });
+      }
+      return;
+    }
+    if (!meta.authenticated) return;
     const nextUser = meta.username ? meta.username : cur.username;
     const nextAi = typeof meta.aiAccess === 'boolean' ? meta.aiAccess : cur.aiAccess;
     const nextKind: ServerProfile['authKind'] =
@@ -436,6 +480,7 @@ async function cloudJSON<T>(path: string, init?: RequestInit): Promise<T> {
     if (typeof parsed.code === 'string') err.code = parsed.code;
     if (parsed.status && typeof parsed.status === 'object') {
       err.statusPayload = parsed.status as DesktopCloudStatus;
+      emitCloudStatus(err.statusPayload);
     }
     if (parsed.result && typeof parsed.result === 'object') {
       err.resultPayload = parsed.result as DesktopCloudSingleResult;
@@ -457,8 +502,19 @@ export const desktopCloud = {
     cloudListeners.add(cb);
     return () => cloudListeners.delete(cb);
   },
+  emitStatus(st: DesktopCloudStatus): DesktopCloudStatus {
+    return emitCloudStatus(st);
+  },
   async status(): Promise<DesktopCloudStatus> {
     return emitCloudStatus(await cloudJSON<DesktopCloudStatus>('/api/v1/cloud/status'));
+  },
+  async verify(): Promise<DesktopCloudStatus> {
+    return emitCloudStatus(await cloudJSON<DesktopCloudStatus>('/api/v1/cloud/verify', { method: 'POST' }));
+  },
+  async clearSavedPassword(): Promise<DesktopCloudStatus> {
+    return emitCloudStatus(
+      await cloudJSON<DesktopCloudStatus>('/api/v1/cloud/saved-credentials', { method: 'DELETE' })
+    );
   },
   async updateConfig(patch: {
     enabled?: boolean;
@@ -476,11 +532,23 @@ export const desktopCloud = {
     const q = url ? `?url=${encodeURIComponent(url)}` : '';
     return cloudJSON<DesktopCloudPingResult>(`/api/v1/cloud/ping${q}`);
   },
-  async loginAccount(serverUrl: string, username: string, password: string): Promise<DesktopCloudStatus> {
+  async loginAccount(
+    serverUrl: string,
+    username: string,
+    password: string,
+    opts?: { rememberMe?: boolean; rememberPassword?: boolean; useSavedPassword?: boolean }
+  ): Promise<DesktopCloudStatus> {
     return emitCloudStatus(
       await cloudJSON<DesktopCloudStatus>('/api/v1/cloud/login', {
         method: 'POST',
-        body: JSON.stringify({ serverUrl, username, password }),
+        body: JSON.stringify({
+          serverUrl,
+          username,
+          password,
+          rememberMe: opts?.rememberMe ?? true,
+          rememberPassword: opts?.rememberPassword,
+          useSavedPassword: opts?.useSavedPassword ?? false,
+        }),
       })
     );
   },
@@ -488,20 +556,38 @@ export const desktopCloud = {
     serverUrl: string,
     username: string,
     password: string,
-    inviteCode = ''
+    inviteCode = '',
+    opts?: { rememberMe?: boolean; rememberPassword?: boolean }
   ): Promise<DesktopCloudStatus> {
     return emitCloudStatus(
       await cloudJSON<DesktopCloudStatus>('/api/v1/cloud/register', {
         method: 'POST',
-        body: JSON.stringify({ serverUrl, username, password, inviteCode: inviteCode || undefined }),
+        body: JSON.stringify({
+          serverUrl,
+          username,
+          password,
+          inviteCode: inviteCode || undefined,
+          rememberMe: opts?.rememberMe ?? true,
+          rememberPassword: opts?.rememberPassword,
+        }),
       })
     );
   },
-  async loginSecret(serverUrl: string, secret: string, staticToken = false): Promise<DesktopCloudStatus> {
+  async loginSecret(
+    serverUrl: string,
+    secret: string,
+    staticToken = false,
+    opts?: { rememberMe?: boolean }
+  ): Promise<DesktopCloudStatus> {
     return emitCloudStatus(
       await cloudJSON<DesktopCloudStatus>('/api/v1/cloud/login', {
         method: 'POST',
-        body: JSON.stringify({ serverUrl, secret, staticToken }),
+        body: JSON.stringify({
+          serverUrl,
+          secret,
+          staticToken,
+          rememberMe: opts?.rememberMe ?? true,
+        }),
       })
     );
   },

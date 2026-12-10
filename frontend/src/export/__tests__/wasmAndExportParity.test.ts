@@ -575,4 +575,41 @@ describe('Pure C99 WASM core parity, memory leak check & TS exporters', () => {
       m._free(outLen);
     }
   });
+
+  it('preserves all bare /*lyrics*/ syllables when hyphen "-" is added and never leaks flat accidental onto below voice in WASM', async () => {
+    const m = await loadWasm();
+    const score = [
+      'Lyric Dash Safety by Test',
+      '{ |4/4 |=C |vb100 }||',
+      '>4                 ||1   2   3   4   5   6   ',
+      '/*lyrics*/         ||「听 说 - 你 今 天」       ',
+      '[/*Harmony*/ >4    ||3   4   5   6   7   1   ',
+      '/*lyrics*/         ||听 - 说 你 今 天         ',
+      '}||',
+      '',
+    ].join('\n');
+
+    const wasmAst = wasmParseAst(m, score);
+    expect(wasmAst.voices.length).toBe(2);
+    expect(wasmAst.voices[0].lyricLines).toEqual([4]);
+    expect(wasmAst.voices[1].lyricLines).toEqual([6]);
+    expect(wasmAst.voices[0].notes.map((n) => n.lyric)).toEqual(['「听', '说', null, '你', '今', '天」']);
+    expect(wasmAst.voices[0].notes[2].tieLyric).toBe(true);
+    // Harmony voice MUST NOT receive a leaked flat accidental from melody lyric '-'!
+    expect(wasmAst.voices[1].notes.every((n) => n.alter === 0)).toBe(true);
+    expect(wasmAst.voices[1].notes.map((n) => n.lyric)).toEqual(['听', null, '说', '你', '今', '天']);
+    expect(wasmAst.voices[1].notes[1].tieLyric).toBe(true);
+
+    if (fs.existsSync(nativeXmlExe)) {
+      const tmp = path.join(repoRoot, 'frontend', '.tmp_lyric_dash_parity.tymp');
+      fs.writeFileSync(tmp, score, 'utf8');
+      try {
+        const nativeRaw = execFileSync(nativeXmlExe, ['-json-ast', tmp, '-'], { maxBuffer: 8 * 1024 * 1024 });
+        const nativeAst = JSON.parse(nativeRaw.toString('utf8')) as AstResponse;
+        expect(wasmAst.voices).toEqual(nativeAst.voices);
+      } finally {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      }
+    }
+  });
 });

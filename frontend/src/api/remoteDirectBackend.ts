@@ -13,6 +13,7 @@ import type {
   AstResponse,
   AuthSessionResult,
   AuthStatus,
+  DesktopCloudStatus,
   FileReadResult,
   InstrumentCatalog,
   PatchProposal,
@@ -48,6 +49,13 @@ export interface IssuedTokenMeta {
   rememberMe?: boolean;
 }
 
+export interface UnauthorizedEvent {
+  profileId?: string;
+  baseUrl: string;
+  bearerToken: string;
+  path: string;
+}
+
 export function isWailsDesktopEnv(): boolean {
   return typeof window !== 'undefined' && Boolean((window as unknown as { runtime?: { EventsOn?: unknown } }).runtime?.EventsOn);
 }
@@ -81,13 +89,16 @@ export class RemoteDirectBackend implements StudioBackend {
   public readonly kind = 'remote' as const;
   private getTarget: () => Promise<RemoteTargetConfig>;
   private onTokenIssued?: (token: string, meta?: IssuedTokenMeta) => Promise<void> | void;
+  private onUnauthorized?: (ev: UnauthorizedEvent) => void;
 
   constructor(
     getTarget: () => Promise<RemoteTargetConfig>,
-    onTokenIssued?: (token: string, meta?: IssuedTokenMeta) => Promise<void> | void
+    onTokenIssued?: (token: string, meta?: IssuedTokenMeta) => Promise<void> | void,
+    onUnauthorized?: (ev: UnauthorizedEvent) => void
   ) {
     this.getTarget = getTarget;
     this.onTokenIssued = onTokenIssued;
+    this.onUnauthorized = onUnauthorized;
   }
 
   /** Captures an immutable snapshot of the active remote server target for a scoped operation. */
@@ -99,10 +110,10 @@ export class RemoteDirectBackend implements StudioBackend {
   /** Returns a lightweight facade whose requests are strictly pinned to `pinned` (immune to live node switches). */
   public withPinnedTarget(pinned: RemoteTargetConfig): RemoteDirectBackend {
     const frozen: RemoteTargetConfig = { ...pinned };
-    return new RemoteDirectBackend(async () => frozen, this.onTokenIssued);
+    return new RemoteDirectBackend(async () => frozen, this.onTokenIssued, this.onUnauthorized);
   }
 
-  public async rawFetch(path: string, init?: RequestInit): Promise<Response> {
+  private async rawFetchWithTarget(path: string, init?: RequestInit): Promise<{ res: Response; tgt: RemoteTargetConfig }> {
     const tgt = await this.getTarget();
     const headers = new Headers(init?.headers);
     let baseUrl = tgt.baseUrl;
@@ -121,11 +132,30 @@ export class RemoteDirectBackend implements StudioBackend {
     }
 
     const url = baseUrl ? baseUrl + path : path;
-    return fetch(url, {
+    const res = await fetch(url, {
       credentials: crossOrigin ? 'omit' : 'include',
       ...init,
       headers,
     });
+    if (
+      res.status === 401 &&
+      !path.startsWith('/api/v1/auth/login') &&
+      !path.startsWith('/api/v1/auth/register') &&
+      !path.startsWith('/api/v1/cloud/')
+    ) {
+      this.onUnauthorized?.({
+        profileId: tgt.profileId,
+        baseUrl: tgt.baseUrl,
+        bearerToken: tgt.bearerToken,
+        path,
+      });
+    }
+    return { res, tgt };
+  }
+
+  public async rawFetch(path: string, init?: RequestInit): Promise<Response> {
+    const { res } = await this.rawFetchWithTarget(path, init);
+    return res;
   }
 
   private async reqJSON<T>(path: string, init?: RequestInit): Promise<T> {
@@ -133,7 +163,7 @@ export class RemoteDirectBackend implements StudioBackend {
     if (!headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json');
     }
-    const res = await this.rawFetch(path, { ...init, headers });
+    const { res } = await this.rawFetchWithTarget(path, { ...init, headers });
     if (!res.ok) {
       let msg = `HTTP ${res.status}`;
       let payload: Record<string, unknown> | null = null;
@@ -590,10 +620,14 @@ export class RemoteDirectBackend implements StudioBackend {
       const u3 = winRuntime.EventsOn('tymp:workspace_changed', (d) =>
         handlers.onWorkspaceChanged?.(d as { root: string })
       );
+      const u4 = winRuntime.EventsOn('tymp:cloud_status', (d) =>
+        handlers.onCloudStatus?.(d as DesktopCloudStatus)
+      );
       return () => {
         u1?.();
         u2?.();
         u3?.();
+        u4?.();
       };
     }
 
@@ -618,7 +652,12 @@ export class RemoteDirectBackend implements StudioBackend {
             try {
               const t = await pinned.issueWsTicket();
               qs = `?ticket=${encodeURIComponent(t.ticket)}`;
-            } catch {
+            } catch (err) {
+              if ((err as ApiError)?.status === 401) {
+                // Expired/revoked session token: stop retrying immediately (onUnauthorized already fired).
+                closed = true;
+                return;
+              }
               scheduleRetry();
               return;
             }

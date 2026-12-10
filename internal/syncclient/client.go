@@ -31,10 +31,18 @@ const (
 )
 
 var (
-	ErrNotConnected = errors.New("桌面端尚未连接云端服务端账号")
-	ErrSyncDisabled = errors.New("云端同步开关未开启")
-	ErrConflict     = errors.New("检测到云端同步冲突（409 Conflict）")
+	ErrNotConnected   = errors.New("桌面端尚未连接云端服务端账号")
+	ErrSyncDisabled   = errors.New("云端同步开关未开启")
+	ErrConflict       = errors.New("检测到云端同步冲突（409 Conflict）")
+	ErrSessionExpired = errors.New("云端登录已过期，已自动退出，请重新登录")
 )
+
+// AuthOptions controls session persistence (rememberMe) and OS-encrypted password recall.
+type AuthOptions struct {
+	RememberMe       *bool
+	RememberPassword *bool
+	UseSavedPassword bool
+}
 
 var rePrivateHost = regexp.MustCompile(`^(localhost|127\.|10\.|192\.168\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|172\.(1[6-9]|2\d|3[01])\.)`)
 
@@ -59,7 +67,7 @@ func NormalizeServerURL(raw string) string {
 }
 
 // Config is persisted in user-private OS config dir (`cloud_sync.json`, mode 0600).
-// Token is NEVER serialized into HTTP status responses.
+// Token and SavedPasswordEnc are NEVER serialized into HTTP status responses.
 type Config struct {
 	Enabled            bool         `json:"enabled"`
 	AutoSyncOnSave     bool         `json:"autoSyncOnSave"`
@@ -72,6 +80,11 @@ type Config struct {
 	AIInviteConfigured bool         `json:"aiInviteConfigured"`
 	RemoteWorkspace    string       `json:"remoteWorkspace,omitempty"`
 	ExpiresAt          string       `json:"expiresAt,omitempty"`
+	RememberMe         bool         `json:"rememberMe"`
+	RememberPassword   bool         `json:"rememberPassword"`
+	SavedUsername      string       `json:"savedUsername,omitempty"`
+	SavedPasswordEnc   string       `json:"savedPasswordEnc,omitempty"`
+	SessionExpired     bool         `json:"sessionExpired,omitempty"`
 	LastSyncAt         string       `json:"lastSyncAt,omitempty"`
 	LastError          string       `json:"lastError,omitempty"`
 	LastSummary        *SyncSummary `json:"lastSummary,omitempty"`
@@ -99,6 +112,11 @@ type Status struct {
 	LocalWorkspace     string         `json:"localWorkspace,omitempty"`
 	ScopeKey           string         `json:"scopeKey,omitempty"`
 	ExpiresAt          string         `json:"expiresAt,omitempty"`
+	RememberMe         bool           `json:"rememberMe"`
+	RememberPassword   bool           `json:"rememberPassword"`
+	SavedUsername      string         `json:"savedUsername,omitempty"`
+	HasSavedPassword   bool           `json:"hasSavedPassword"`
+	SessionExpired     bool           `json:"sessionExpired"`
 	Syncing            bool           `json:"syncing"`
 	LastSyncAt         string         `json:"lastSyncAt,omitempty"`
 	LastError          string         `json:"lastError,omitempty"`
@@ -208,11 +226,84 @@ type Manager struct {
 	httpClient *http.Client
 	onChange   NotifyFunc
 
-	mu      sync.RWMutex
-	cfg     Config
-	syncing bool
+	mu         sync.RWMutex
+	cfg        Config
+	syncing    bool
+	wsRootFn   func() string
+	onStatusCb func(Status)
 
 	syncMu sync.Mutex // serializes SyncNow / SyncSingleFile / ResolveConflict
+}
+
+// SetStatusCallback registers a callback fired whenever cloud connection/session state changes
+// asynchronously (e.g. background 401 session expiry auto-logout).
+func (m *Manager) SetStatusCallback(wsRootFn func() string, fn func(Status)) {
+	m.mu.Lock()
+	m.wsRootFn = wsRootFn
+	m.onStatusCb = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) emitStatus() {
+	m.mu.RLock()
+	cb := m.onStatusCb
+	wsFn := m.wsRootFn
+	m.mu.RUnlock()
+	if cb == nil {
+		return
+	}
+	wsRoot := ""
+	if wsFn != nil {
+		wsRoot = wsFn()
+	}
+	cb(m.buildStatus(wsRoot))
+}
+
+func isExpiredTime(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		t, err = time.Parse(time.RFC3339Nano, s)
+		if err != nil {
+			return false
+		}
+	}
+	return !time.Now().Before(t)
+}
+
+// handleSessionExpired atomically clears an expired/revoked session token while preserving
+// ServerURL and any user-opted-in RememberPassword encrypted credentials for 1-click re-login.
+func (m *Manager) handleSessionExpired(expectedURL, expectedToken, reason string) bool {
+	if strings.TrimSpace(expectedToken) == "" {
+		return false
+	}
+	m.mu.Lock()
+	if strings.TrimSpace(m.cfg.Token) == "" ||
+		!strings.EqualFold(m.cfg.ServerURL, expectedURL) ||
+		m.cfg.Token != expectedToken {
+		m.mu.Unlock()
+		return false
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = ErrSessionExpired.Error()
+	}
+	m.cfg.Token = ""
+	m.cfg.AuthKind = ""
+	m.cfg.Username = ""
+	m.cfg.Role = ""
+	m.cfg.AIAccess = false
+	m.cfg.RemoteWorkspace = ""
+	m.cfg.ExpiresAt = ""
+	m.cfg.Enabled = false
+	m.cfg.SessionExpired = true
+	m.cfg.LastError = reason
+	_ = m.saveConfigLocked()
+	m.mu.Unlock()
+	m.emitStatus()
+	return true
 }
 
 // DefaultConfigPath returns `<UserConfigDir>/TympStudio/cloud_sync.json`.
@@ -238,6 +329,7 @@ func NewManager(cfgPath string, onChange NotifyFunc) *Manager {
 		cfg: Config{
 			Enabled:        false,
 			AutoSyncOnSave: true,
+			RememberMe:     true,
 			ServerURL:      DefaultServerURL,
 		},
 	}
@@ -382,6 +474,19 @@ func clearConflict(idx *indexFile, scope, rel string) {
 
 func (m *Manager) Status(wsRoot string) Status {
 	m.mu.RLock()
+	curURL := m.cfg.ServerURL
+	curTok := m.cfg.Token
+	curExp := m.cfg.ExpiresAt
+	m.mu.RUnlock()
+
+	if strings.TrimSpace(curTok) != "" && isExpiredTime(curExp) {
+		m.handleSessionExpired(curURL, curTok, ErrSessionExpired.Error())
+	}
+	return m.buildStatus(wsRoot)
+}
+
+func (m *Manager) buildStatus(wsRoot string) Status {
+	m.mu.RLock()
 	c := m.cfg
 	syncing := m.syncing
 	m.mu.RUnlock()
@@ -418,6 +523,11 @@ func (m *Manager) Status(wsRoot string) Status {
 		LocalWorkspace:     wsRoot,
 		ScopeKey:           scope,
 		ExpiresAt:          c.ExpiresAt,
+		RememberMe:         c.RememberMe,
+		RememberPassword:   c.RememberPassword,
+		SavedUsername:      c.SavedUsername,
+		HasSavedPassword:   strings.TrimSpace(c.SavedPasswordEnc) != "",
+		SessionExpired:     c.SessionExpired,
 		Syncing:            syncing,
 		LastSyncAt:         c.LastSyncAt,
 		LastError:          c.LastError,
@@ -435,7 +545,7 @@ func (m *Manager) UpdateConfig(wsRoot string, patch ConfigPatch) (Status, error)
 			norm = DefaultServerURL
 		}
 		if !strings.EqualFold(norm, m.cfg.ServerURL) {
-			// Clear old credentials whenever target server URL changes so tokens NEVER leak across hosts!
+			// Clear old credentials AND saved passwords whenever target server URL changes so secrets NEVER leak across hosts!
 			m.cfg.ServerURL = norm
 			m.cfg.Token = ""
 			m.cfg.AuthKind = ""
@@ -445,6 +555,10 @@ func (m *Manager) UpdateConfig(wsRoot string, patch ConfigPatch) (Status, error)
 			m.cfg.RemoteWorkspace = ""
 			m.cfg.ExpiresAt = ""
 			m.cfg.Enabled = false
+			m.cfg.SessionExpired = false
+			m.cfg.RememberPassword = false
+			m.cfg.SavedUsername = ""
+			m.cfg.SavedPasswordEnc = ""
 			m.cfg.LastError = ""
 		}
 	}
@@ -506,6 +620,15 @@ func (m *Manager) doJSON(ctx context.Context, baseURL, token, method, path strin
 		if msg == "" {
 			msg = strings.TrimSpace(string(raw))
 		}
+		// Automatically tear down fake-logged-in state when an authenticated request gets 401!
+		if resp.StatusCode == http.StatusUnauthorized &&
+			strings.TrimSpace(token) != "" &&
+			!strings.HasPrefix(path, "/api/v1/auth/login") &&
+			!strings.HasPrefix(path, "/api/v1/auth/register") {
+			if m.handleSessionExpired(baseURL, token, ErrSessionExpired.Error()) {
+				return ErrSessionExpired
+			}
+		}
 		return &httpAPIError{
 			Status:        resp.StatusCode,
 			Code:          ej.Code,
@@ -561,6 +684,9 @@ func (m *Manager) Ping(ctx context.Context, rawURL string) *PingResult {
 	if err != nil {
 		return &PingResult{OK: false, LatencyMs: ms, Error: err.Error()}
 	}
+	if strings.EqualFold(target, curURL) && strings.TrimSpace(curTok) != "" && doc.AuthEnabled && !doc.Authenticated {
+		m.handleSessionExpired(curURL, curTok, ErrSessionExpired.Error())
+	}
 	return &PingResult{
 		OK:              doc.OK,
 		LatencyMs:       ms,
@@ -591,7 +717,96 @@ func (m *Manager) resolveURL(rawURL string) string {
 	return DefaultServerURL
 }
 
-func (m *Manager) finishAuthConnect(ctx context.Context, wsRoot, baseURL, token, authKind, username, role, expiresAt string, aiAccess bool) (Status, error) {
+// VerifySession actively checks whether the currently saved desktop cloud session is still valid.
+// Makes zero network calls when disconnected; on network outage, preserves local state (never false-logouts).
+func (m *Manager) VerifySession(ctx context.Context, wsRoot string) Status {
+	m.mu.RLock()
+	c := m.cfg
+	m.mu.RUnlock()
+
+	if strings.TrimSpace(c.Token) == "" {
+		return m.Status(wsRoot)
+	}
+	if isExpiredTime(c.ExpiresAt) {
+		m.handleSessionExpired(c.ServerURL, c.Token, ErrSessionExpired.Error())
+		return m.Status(wsRoot)
+	}
+	vctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var astat struct {
+		AuthEnabled        bool   `json:"authEnabled"`
+		Authenticated      bool   `json:"authenticated"`
+		Username           string `json:"username"`
+		Role               string `json:"role"`
+		AIAccess           bool   `json:"aiAccess"`
+		AIInviteConfigured bool   `json:"aiInviteConfigured"`
+	}
+	err := m.doJSON(vctx, c.ServerURL, c.Token, http.MethodGet, "/api/v1/auth/status", nil, nil, &astat)
+	if err != nil {
+		// 401 already cleared via handleSessionExpired in doJSON; network outages stay untouched.
+		return m.Status(wsRoot)
+	}
+	if astat.AuthEnabled && !astat.Authenticated {
+		m.handleSessionExpired(c.ServerURL, c.Token, ErrSessionExpired.Error())
+		return m.Status(wsRoot)
+	}
+	if astat.Authenticated {
+		m.mu.Lock()
+		if strings.EqualFold(m.cfg.ServerURL, c.ServerURL) && m.cfg.Token == c.Token {
+			changed := false
+			if astat.Username != "" && m.cfg.Username != astat.Username {
+				m.cfg.Username = astat.Username
+				changed = true
+			}
+			if astat.Role != "" && m.cfg.Role != astat.Role {
+				m.cfg.Role = astat.Role
+				changed = true
+			}
+			if m.cfg.AIAccess != astat.AIAccess {
+				m.cfg.AIAccess = astat.AIAccess
+				changed = true
+			}
+			if m.cfg.AIInviteConfigured != astat.AIInviteConfigured {
+				m.cfg.AIInviteConfigured = astat.AIInviteConfigured
+				changed = true
+			}
+			if m.cfg.SessionExpired {
+				m.cfg.SessionExpired = false
+				changed = true
+			}
+			if changed {
+				_ = m.saveConfigLocked()
+			}
+		}
+		m.mu.Unlock()
+	}
+	return m.Status(wsRoot)
+}
+
+// ClearSavedPassword immediately wipes the DPAPI/AES-GCM encrypted remembered password on disk.
+func (m *Manager) ClearSavedPassword(wsRoot string) (Status, error) {
+	m.mu.Lock()
+	m.cfg.RememberPassword = false
+	m.cfg.SavedPasswordEnc = ""
+	err := m.saveConfigLocked()
+	m.mu.Unlock()
+	m.emitStatus()
+	return m.Status(wsRoot), err
+}
+
+func resolveAuthOptions(opts []AuthOptions) (rememberMe bool, rememberPw *bool, useSaved bool) {
+	rememberMe = true
+	if len(opts) == 0 {
+		return rememberMe, nil, false
+	}
+	o := opts[0]
+	if o.RememberMe != nil {
+		rememberMe = *o.RememberMe
+	}
+	return rememberMe, o.RememberPassword, o.UseSavedPassword
+}
+
+func (m *Manager) finishAuthConnect(ctx context.Context, wsRoot, baseURL, token, authKind, username, role, expiresAt string, aiAccess bool, rememberMe bool, rememberPw *bool, rawPassword string) (Status, error) {
 	// Fetch remote workspace root & authoritative auth status so scopeKey is pinned immediately!
 	remoteWs := ""
 	inviteCfg := true
@@ -619,7 +834,14 @@ func (m *Manager) finishAuthConnect(ctx context.Context, wsRoot, baseURL, token,
 		remoteWs = sys.WorkspaceRoot
 	}
 
+	var encPw string
+	var encErr error
+	if authKind == "account" && rememberPw != nil && *rememberPw && rawPassword != "" {
+		encPw, encErr = protectSecret(m.cfgPath, rawPassword)
+	}
+
 	m.mu.Lock()
+	urlChanged := !strings.EqualFold(m.cfg.ServerURL, baseURL)
 	m.cfg.ServerURL = baseURL
 	m.cfg.Token = token
 	m.cfg.AuthKind = authKind
@@ -629,15 +851,61 @@ func (m *Manager) finishAuthConnect(ctx context.Context, wsRoot, baseURL, token,
 	m.cfg.AIInviteConfigured = inviteCfg
 	m.cfg.RemoteWorkspace = remoteWs
 	m.cfg.ExpiresAt = expiresAt
+	m.cfg.RememberMe = rememberMe
+	m.cfg.SessionExpired = false
 	m.cfg.Enabled = true
 	m.cfg.LastError = ""
+	if urlChanged {
+		m.cfg.SavedPasswordEnc = ""
+		m.cfg.SavedUsername = ""
+		m.cfg.RememberPassword = false
+	}
+	if authKind == "account" {
+		if username != "" {
+			m.cfg.SavedUsername = username
+		}
+		if rememberPw != nil {
+			if *rememberPw {
+				if encErr == nil && encPw != "" {
+					m.cfg.RememberPassword = true
+					m.cfg.SavedPasswordEnc = encPw
+				}
+			} else {
+				m.cfg.RememberPassword = false
+				m.cfg.SavedPasswordEnc = ""
+			}
+		}
+	}
 	err := m.saveConfigLocked()
 	m.mu.Unlock()
+	m.emitStatus()
 	return m.Status(wsRoot), err
 }
 
-func (m *Manager) LoginAccount(ctx context.Context, wsRoot, rawURL, username, password string) (Status, error) {
+func (m *Manager) LoginAccount(ctx context.Context, wsRoot, rawURL, username, password string, opts ...AuthOptions) (Status, error) {
 	baseURL := m.resolveURL(rawURL)
+	rememberMe, rememberPw, useSaved := resolveAuthOptions(opts)
+	trimmedUser := strings.TrimSpace(username)
+
+	if password == "" && useSaved {
+		m.mu.RLock()
+		savedURL := m.cfg.ServerURL
+		savedUser := m.cfg.SavedUsername
+		savedEnc := m.cfg.SavedPasswordEnc
+		m.mu.RUnlock()
+		if savedEnc == "" || !strings.EqualFold(savedURL, baseURL) || (trimmedUser != "" && !strings.EqualFold(savedUser, trimmedUser)) {
+			return m.Status(wsRoot), errors.New("未找到与当前服务端和账号匹配的已保存密码，请手动输入密码")
+		}
+		if trimmedUser == "" {
+			trimmedUser = savedUser
+		}
+		dec, err := unprotectSecret(m.cfgPath, savedEnc)
+		if err != nil {
+			return m.Status(wsRoot), err
+		}
+		password = dec
+	}
+
 	var resp struct {
 		OK        bool   `json:"ok"`
 		Token     string `json:"token"`
@@ -646,25 +914,28 @@ func (m *Manager) LoginAccount(ctx context.Context, wsRoot, rawURL, username, pa
 		Role      string `json:"role"`
 		AIAccess  bool   `json:"aiAccess"`
 	}
-	if err := m.doJSON(ctx, baseURL, "", http.MethodPost, "/api/v1/auth/login", nil, map[string]string{
-		"username": strings.TrimSpace(username),
-		"password": password,
-		"mode":     "token",
+	if err := m.doJSON(ctx, baseURL, "", http.MethodPost, "/api/v1/auth/login", nil, map[string]any{
+		"username":   trimmedUser,
+		"password":   password,
+		"mode":       "token",
+		"rememberMe": rememberMe,
 	}, &resp); err != nil {
 		return m.Status(wsRoot), err
 	}
 	if !resp.OK || resp.Token == "" {
 		return m.Status(wsRoot), errors.New("服务端未返回有效会话令牌")
 	}
-	return m.finishAuthConnect(ctx, wsRoot, baseURL, resp.Token, "account", resp.Username, resp.Role, resp.ExpiresAt, resp.AIAccess)
+	return m.finishAuthConnect(ctx, wsRoot, baseURL, resp.Token, "account", resp.Username, resp.Role, resp.ExpiresAt, resp.AIAccess, rememberMe, rememberPw, password)
 }
 
-func (m *Manager) RegisterAccount(ctx context.Context, wsRoot, rawURL, username, password, inviteCode string) (Status, error) {
+func (m *Manager) RegisterAccount(ctx context.Context, wsRoot, rawURL, username, password, inviteCode string, opts ...AuthOptions) (Status, error) {
 	baseURL := m.resolveURL(rawURL)
-	payload := map[string]string{
-		"username": strings.TrimSpace(username),
-		"password": password,
-		"mode":     "token",
+	rememberMe, rememberPw, _ := resolveAuthOptions(opts)
+	payload := map[string]any{
+		"username":   strings.TrimSpace(username),
+		"password":   password,
+		"mode":       "token",
+		"rememberMe": rememberMe,
 	}
 	if strings.TrimSpace(inviteCode) != "" {
 		payload["inviteCode"] = strings.TrimSpace(inviteCode)
@@ -683,11 +954,12 @@ func (m *Manager) RegisterAccount(ctx context.Context, wsRoot, rawURL, username,
 	if !resp.OK || resp.Token == "" {
 		return m.Status(wsRoot), errors.New("服务端未返回有效会话令牌")
 	}
-	return m.finishAuthConnect(ctx, wsRoot, baseURL, resp.Token, "account", resp.Username, resp.Role, resp.ExpiresAt, resp.AIAccess)
+	return m.finishAuthConnect(ctx, wsRoot, baseURL, resp.Token, "account", resp.Username, resp.Role, resp.ExpiresAt, resp.AIAccess, rememberMe, rememberPw, password)
 }
 
-func (m *Manager) LoginSecret(ctx context.Context, wsRoot, rawURL, secret string, staticToken bool) (Status, error) {
+func (m *Manager) LoginSecret(ctx context.Context, wsRoot, rawURL, secret string, staticToken bool, opts ...AuthOptions) (Status, error) {
 	baseURL := m.resolveURL(rawURL)
+	rememberMe, _, _ := resolveAuthOptions(opts)
 	sec := strings.TrimSpace(secret)
 	if sec == "" {
 		return m.Status(wsRoot), errors.New("请输入管理员密码或 API Token")
@@ -706,7 +978,7 @@ func (m *Manager) LoginSecret(ctx context.Context, wsRoot, rawURL, secret string
 		if st.AuthEnabled && !st.Authenticated {
 			return m.Status(wsRoot), errors.New("Token 无效或已过期")
 		}
-		return m.finishAuthConnect(ctx, wsRoot, baseURL, sec, "token", st.Username, st.Role, "", st.AIAccess)
+		return m.finishAuthConnect(ctx, wsRoot, baseURL, sec, "token", st.Username, st.Role, "", st.AIAccess, true, nil, "")
 	}
 	var resp struct {
 		OK        bool   `json:"ok"`
@@ -716,16 +988,17 @@ func (m *Manager) LoginSecret(ctx context.Context, wsRoot, rawURL, secret string
 		Role      string `json:"role"`
 		AIAccess  bool   `json:"aiAccess"`
 	}
-	if err := m.doJSON(ctx, baseURL, "", http.MethodPost, "/api/v1/auth/login", nil, map[string]string{
-		"secret": sec,
-		"mode":   "token",
+	if err := m.doJSON(ctx, baseURL, "", http.MethodPost, "/api/v1/auth/login", nil, map[string]any{
+		"secret":     sec,
+		"mode":       "token",
+		"rememberMe": rememberMe,
 	}, &resp); err != nil {
 		return m.Status(wsRoot), err
 	}
 	if !resp.OK || resp.Token == "" {
 		return m.Status(wsRoot), errors.New("服务端未返回有效会话令牌")
 	}
-	return m.finishAuthConnect(ctx, wsRoot, baseURL, resp.Token, "secret", resp.Username, resp.Role, resp.ExpiresAt, resp.AIAccess)
+	return m.finishAuthConnect(ctx, wsRoot, baseURL, resp.Token, "secret", resp.Username, resp.Role, resp.ExpiresAt, resp.AIAccess, rememberMe, nil, "")
 }
 
 func (m *Manager) RedeemInvite(ctx context.Context, wsRoot, inviteCode string) (Status, error) {
@@ -778,9 +1051,11 @@ func (m *Manager) Logout(ctx context.Context, wsRoot string) (Status, error) {
 	m.cfg.RemoteWorkspace = ""
 	m.cfg.ExpiresAt = ""
 	m.cfg.Enabled = false
+	m.cfg.SessionExpired = false
 	m.cfg.LastError = ""
 	err := m.saveConfigLocked()
 	m.mu.Unlock()
+	m.emitStatus()
 	return m.Status(wsRoot), err
 }
 
@@ -790,6 +1065,10 @@ func (m *Manager) snapshotConn() (Config, error) {
 	m.mu.RUnlock()
 	if strings.TrimSpace(c.ServerURL) == "" || strings.TrimSpace(c.Token) == "" {
 		return Config{}, ErrNotConnected
+	}
+	if isExpiredTime(c.ExpiresAt) {
+		m.handleSessionExpired(c.ServerURL, c.Token, ErrSessionExpired.Error())
+		return Config{}, ErrSessionExpired
 	}
 	return c, nil
 }
@@ -1061,6 +1340,10 @@ func (m *Manager) SyncNow(ctx context.Context, store *workspace.Store) (*SyncSum
 				if locMetaSha != "" && locMetaSha != baseMetaSha && (remMetaSha == "" || remMetaSha == baseMetaSha) {
 					if pm, lerr := store.LoadMeta(rel); lerr == nil && pm != nil {
 						if perr := m.pushRemoteMeta(ctx, c, remoteWs, rel, pm); perr != nil {
+							if errors.Is(perr, ErrSessionExpired) {
+								_ = saveIndex(wsRoot, idx)
+								return nil, ErrSessionExpired
+							}
 							summary.Errors = append(summary.Errors, fmt.Sprintf("推送元数据 %s 失败: %v", rel, perr))
 						} else {
 							nextMetaBase = locMetaSha
@@ -1094,6 +1377,10 @@ func (m *Manager) SyncNow(ctx context.Context, store *workspace.Store) (*SyncSum
 				// Remote advanced cleanly -> pull with local snapshot backup
 				opened, ferr := m.fetchRemoteRaw(ctx, c, rel)
 				if ferr != nil {
+					if errors.Is(ferr, ErrSessionExpired) {
+						_ = saveIndex(wsRoot, idx)
+						return nil, ErrSessionExpired
+					}
 					summary.Errors = append(summary.Errors, fmt.Sprintf("拉取 %s 失败: %v", rel, ferr))
 					continue
 				}
@@ -1133,6 +1420,10 @@ func (m *Manager) SyncNow(ctx context.Context, store *workspace.Store) (*SyncSum
 				}
 				newSha, perr := m.pushRemoteFile(ctx, c, remoteWs, rel, txt, "desktop-sync", baseSha, false, false)
 				if perr != nil {
+					if errors.Is(perr, ErrSessionExpired) {
+						_ = saveIndex(wsRoot, idx)
+						return nil, ErrSessionExpired
+					}
 					var ae *httpAPIError
 					if errors.As(perr, &ae) && ae.Status == http.StatusConflict {
 						ci := ConflictInfo{
@@ -1201,6 +1492,10 @@ func (m *Manager) SyncNow(ctx context.Context, store *workspace.Store) (*SyncSum
 				}
 				newSha, perr := m.pushRemoteFile(ctx, c, remoteWs, rel, txt, "desktop-sync-new", "", true, false)
 				if perr != nil {
+					if errors.Is(perr, ErrSessionExpired) {
+						_ = saveIndex(wsRoot, idx)
+						return nil, ErrSessionExpired
+					}
 					var ae *httpAPIError
 					if errors.As(perr, &ae) && ae.Status == http.StatusConflict {
 						ci := ConflictInfo{
@@ -1276,6 +1571,10 @@ func (m *Manager) SyncNow(ctx context.Context, store *workspace.Store) (*SyncSum
 				// New remote file -> pull down safely
 				opened, ferr := m.fetchRemoteRaw(ctx, c, rel)
 				if ferr != nil {
+					if errors.Is(ferr, ErrSessionExpired) {
+						_ = saveIndex(wsRoot, idx)
+						return nil, ErrSessionExpired
+					}
 					summary.Errors = append(summary.Errors, fmt.Sprintf("拉取新文件 %s 失败: %v", rel, ferr))
 					continue
 				}
@@ -1309,6 +1608,10 @@ func (m *Manager) SyncNow(ctx context.Context, store *workspace.Store) (*SyncSum
 			if remEnt.SHA256 == baseSha {
 				// Deleted locally while untouched remotely -> conditional DELETE If-Match
 				if derr := m.deleteRemoteFile(ctx, c, remoteWs, rel, baseSha); derr != nil {
+					if errors.Is(derr, ErrSessionExpired) {
+						_ = saveIndex(wsRoot, idx)
+						return nil, ErrSessionExpired
+					}
 					var ae *httpAPIError
 					if errors.As(derr, &ae) && ae.Status == http.StatusConflict {
 						ci := ConflictInfo{

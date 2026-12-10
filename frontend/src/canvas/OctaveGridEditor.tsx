@@ -2259,6 +2259,8 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
       if (inlineLyricCommittingRef.current) return;
       const cur = inlineLyricRef.current;
       if (!cur) return;
+      // Read live DOM input value BEFORE unmounting so fast typing '-' + immediate Enter/blur never drops last char!
+      const liveDraft = inlineLyricInputRef.current ? inlineLyricInputRef.current.value : cur.draft;
       inlineLyricCommittingRef.current = true;
       inlineLyricRef.current = null;
       setInlineLyric(null);
@@ -2271,7 +2273,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
             mode: cur.mode,
             contentStart: cur.contentStart,
             contentEnd: cur.contentEnd,
-            nextSegmentText: cur.draft,
+            nextSegmentText: liveDraft,
             returnCaret: { line: cur.voiceLine, col: cur.clickedCol },
           });
           if (res.tx) {
@@ -2655,9 +2657,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     if (e.button === 2) return;
     const hit = hitTest(e.clientX, e.clientY);
     const hadInline = !!inlineLyricRef.current;
-    if (hadInline) {
-      void commitInlineLyric(false);
-    }
+    const commitPromise = hadInline ? commitInlineLyric(false) : null;
 
     const ctrl = e.ctrlKey || e.metaKey;
     const shift = e.shiftKey;
@@ -2672,8 +2672,12 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
       const targetVoice = hit.voice;
       const cx = e.clientX;
       const hcol = hit.col;
-      if (hadInline) {
-        window.setTimeout(() => openInlineLyricAt(targetVoice, cx, hcol), 0);
+      if (commitPromise) {
+        void commitPromise.then(() => {
+          const freshAst = useStudioStore.getState().ast;
+          const freshVoice = freshAst?.voices.find((v) => v.line === targetVoice.line) ?? targetVoice;
+          openInlineLyricAt(freshVoice, cx, hcol);
+        });
       } else {
         openInlineLyricAt(targetVoice, cx, hcol);
       }

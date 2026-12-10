@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   CheckCircle2,
   Download,
+  Eye,
+  EyeOff,
   Lock,
   Mic2,
   Moon,
@@ -12,9 +14,19 @@ import {
   Settings,
   ShieldAlert,
   Sun,
+  Trash2,
   X,
 } from 'lucide-react';
 import { api, engineController, type ApiError } from '../api/client';
+import {
+  canEncryptCredentialsLocally,
+  clearSavedCredential,
+  credentialStorageBackendLabel,
+  isRememberPasswordEnabled,
+  loadSavedCredential,
+  saveCredential,
+  setRememberPasswordEnabled,
+} from '../api/savedCredentials';
 import { loadRememberedAccount, saveRememberedAccount } from '../api/serverProfiles';
 import type { Sv2Instance, Sv2PushPlan } from '../api/types';
 import { DesktopCloudSyncModal } from './DesktopCloudSyncModal';
@@ -76,17 +88,27 @@ const ModalShell: React.FC<{
 export const LoginScreen: React.FC = () => {
   const boot = useStudioStore((s) => s.boot);
   const auth = useStudioStore((s) => s.auth);
+  const sessionExpiredNotice = useStudioStore((s) => s.sessionExpiredNotice);
+  const clearSessionExpiredNotice = useStudioStore((s) => s.clearSessionExpiredNotice);
   const showToast = useStudioStore((s) => s.showToast);
   const theme = useStudioStore((s) => s.theme);
   const toggleTheme = useStudioStore((s) => s.toggleTheme);
   const accountsEnabled = auth?.accountsEnabled !== false;
   const allowRegister = auth?.allowRegister !== false && accountsEnabled;
 
+  const activeProfile = engineController.getActiveProfile();
+  const engineMode = engineController.getMode();
+  const targetServerUrl = activeProfile?.url || '';
+  const canEncryptPw = canEncryptCredentialsLocally();
+
   const initialRemember = useMemo(() => loadRememberedAccount(), []);
   const [tab, setTab] = useState<'login' | 'register' | 'secret'>(accountsEnabled ? 'login' : 'secret');
   const [showThemePicker, setShowThemePicker] = useState(false);
   const [username, setUsername] = useState(initialRemember.username);
   const [rememberMe, setRememberMe] = useState(initialRemember.remember);
+  const [rememberPassword, setRememberPassword] = useState(() => canEncryptPw && isRememberPasswordEnabled());
+  const [hasSavedCred, setHasSavedCred] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [inviteCode, setInviteCode] = useState('');
@@ -94,13 +116,37 @@ export const LoginScreen: React.FC = () => {
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
 
-  const activeProfile = engineController.getActiveProfile();
-  const engineMode = engineController.getMode();
-
   useEffect(() => {
     if (!accountsEnabled && tab !== 'secret') setTab('secret');
     else if (!allowRegister && tab === 'register') setTab('login');
   }, [accountsEnabled, allowRegister, tab]);
+
+  useEffect(() => {
+    let alive = true;
+    void loadSavedCredential(targetServerUrl).then((cred) => {
+      if (!alive) return;
+      if (cred) {
+        setHasSavedCred(true);
+        setRememberPassword(true);
+        setUsername((prev) => prev || cred.username);
+        setPassword((prev) => prev || cred.password);
+      } else {
+        setHasSavedCred(false);
+      }
+    });
+    return () => {
+      alive = false;
+    };
+  }, [targetServerUrl]);
+
+  const handleClearSavedCred = async () => {
+    await clearSavedCredential(targetServerUrl);
+    setRememberPasswordEnabled(false);
+    setRememberPassword(false);
+    setHasSavedCred(false);
+    setPassword('');
+    showToast('已清除本机保存的加密密码', 'info');
+  };
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -111,6 +157,7 @@ export const LoginScreen: React.FC = () => {
       try {
         await api.login(secret.trim(), rememberMe);
         saveRememberedAccount(rememberMe, rememberMe ? loadRememberedAccount().username : '');
+        clearSessionExpiredNotice();
         await boot();
       } catch (ex) {
         setErr(ex instanceof Error ? ex.message : '认证失败');
@@ -144,16 +191,32 @@ export const LoginScreen: React.FC = () => {
     try {
       if (tab === 'register') {
         const res = await api.registerAccount(u, password, inviteCode.trim(), rememberMe);
-        saveRememberedAccount(rememberMe, res.username || u);
+        const finalUser = res.username || u;
+        saveRememberedAccount(rememberMe, finalUser);
+        setRememberPasswordEnabled(rememberPassword && canEncryptPw);
+        if (rememberPassword && canEncryptPw) {
+          await saveCredential(targetServerUrl, finalUser, password);
+        } else {
+          await clearSavedCredential(targetServerUrl);
+        }
+        clearSessionExpiredNotice();
         showToast(
           res.aiAccess
-            ? `欢迎 @${res.username || u}，已解锁 AI 辅助编曲`
-            : `注册成功 @${res.username || u}（已联机；可在 AI 面板随时输入邀请码解锁 AI）`,
+            ? `欢迎 @${finalUser}，已解锁 AI 辅助编曲`
+            : `注册成功 @${finalUser}（已联机；可在 AI 面板随时输入邀请码解锁 AI）`,
           'success'
         );
       } else {
         const res = await api.loginAccount(u, password, rememberMe);
-        saveRememberedAccount(rememberMe, res.username || u);
+        const finalUser = res.username || u;
+        saveRememberedAccount(rememberMe, finalUser);
+        setRememberPasswordEnabled(rememberPassword && canEncryptPw);
+        if (rememberPassword && canEncryptPw) {
+          await saveCredential(targetServerUrl, finalUser, password);
+        } else {
+          await clearSavedCredential(targetServerUrl);
+        }
+        clearSessionExpiredNotice();
       }
       await boot();
     } catch (ex) {
@@ -220,6 +283,27 @@ export const LoginScreen: React.FC = () => {
           </div>
         </div>
 
+        {sessionExpiredNotice && (
+          <div
+            data-testid="session-expired-banner"
+            style={{
+              display: 'flex',
+              alignItems: 'flex-start',
+              gap: 8,
+              padding: '8px 10px',
+              borderRadius: 7,
+              background: 'rgba(245, 158, 11, 0.14)',
+              border: '1px solid rgba(245, 158, 11, 0.45)',
+              color: 'var(--warn)',
+              fontSize: 12,
+              lineHeight: 1.45,
+            }}
+          >
+            <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+            <span>{sessionExpiredNotice}</span>
+          </div>
+        )}
+
         {accountsEnabled && (
           <div style={{ display: 'flex', gap: 6 }}>
             <button type="button" style={tabBtnStyle(tab === 'login')} onClick={() => { setTab('login'); setErr(''); }}>
@@ -263,15 +347,41 @@ export const LoginScreen: React.FC = () => {
               />
             </div>
             <div className="field">
-              <label>密码</label>
-              <input
-                type="password"
-                autoFocus={Boolean(initialRemember.username)}
-                autoComplete={tab === 'register' ? 'new-password' : 'current-password'}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder={tab === 'register' ? '至少 6 位密码' : '输入账号密码'}
-              />
+              <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                <span>密码</span>
+                {hasSavedCred && tab === 'login' && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost-border"
+                    style={{ height: 20, padding: '0 6px', fontSize: 10.5, gap: 3 }}
+                    onClick={() => void handleClearSavedCred()}
+                    title="清除本机保存的加密密码"
+                  >
+                    <Trash2 size={10} /> 清除已存密码
+                  </button>
+                )}
+              </label>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <input
+                  style={{ flex: 1 }}
+                  type={showPassword ? 'text' : 'password'}
+                  autoFocus={Boolean(initialRemember.username)}
+                  autoComplete={tab === 'register' ? 'new-password' : 'current-password'}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder={tab === 'register' ? '至少 6 位密码' : '输入账号密码'}
+                />
+                <button
+                  type="button"
+                  className="btn btn-icon btn-ghost-border"
+                  style={{ width: 34, height: 34, flexShrink: 0 }}
+                  onClick={() => setShowPassword((v) => !v)}
+                  aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                  title={showPassword ? '隐藏密码' : '显示密码'}
+                >
+                  {showPassword ? <EyeOff size={14} /> : <Eye size={14} />}
+                </button>
+              </div>
             </div>
             {tab === 'register' && (
               <>
@@ -301,30 +411,64 @@ export const LoginScreen: React.FC = () => {
           </>
         )}
 
-        <label
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 7,
-            fontSize: 12,
-            color: 'var(--text-secondary)',
-            cursor: 'pointer',
-            userSelect: 'none',
-          }}
-        >
-          <input
-            type="checkbox"
-            checked={rememberMe}
-            onChange={(e) => {
-              const checked = e.target.checked;
-              setRememberMe(checked);
-              if (!checked) saveRememberedAccount(false, '');
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <label
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 7,
+              fontSize: 12,
+              color: 'var(--text-secondary)',
+              cursor: 'pointer',
+              userSelect: 'none',
             }}
-          />
-          <span>
-            记住账号（<strong>30 天</strong>免重复登录，仅保存加密会话不存明文密码）
-          </span>
-        </label>
+          >
+            <input
+              type="checkbox"
+              checked={rememberMe}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                setRememberMe(checked);
+                if (!checked) saveRememberedAccount(false, '');
+              }}
+            />
+            <span>
+              保持登录（<strong>30 天</strong>免重复登录，重启服务端不掉线）
+            </span>
+          </label>
+          {tab !== 'secret' && (
+            <label
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 7,
+                fontSize: 12,
+                color: canEncryptPw ? 'var(--text-secondary)' : 'var(--text-muted)',
+                cursor: canEncryptPw ? 'pointer' : 'not-allowed',
+                userSelect: 'none',
+              }}
+              title={credentialStorageBackendLabel()}
+            >
+              <input
+                type="checkbox"
+                disabled={!canEncryptPw}
+                checked={canEncryptPw && rememberPassword}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setRememberPassword(checked);
+                  setRememberPasswordEnabled(checked);
+                  if (!checked) {
+                    setHasSavedCred(false);
+                    void clearSavedCredential(targetServerUrl);
+                  }
+                }}
+              />
+              <span>
+                记住密码（{credentialStorageBackendLabel()}）
+              </span>
+            </label>
+          )}
+        </div>
 
         {err && <div style={{ color: 'var(--danger)', fontSize: 12, lineHeight: 1.4 }}>{err}</div>}
 

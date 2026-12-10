@@ -415,6 +415,11 @@ export interface DesktopCloudStatus {
   localWorkspace?: string;
   scopeKey?: string;
   expiresAt?: string;
+  rememberMe?: boolean;
+  rememberPassword?: boolean;
+  savedUsername?: string;
+  hasSavedPassword?: boolean;
+  sessionExpired?: boolean;
   syncing: boolean;
   lastSyncAt?: string;
   lastError?: string;

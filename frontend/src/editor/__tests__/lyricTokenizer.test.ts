@@ -36,4 +36,27 @@ describe('lyricTokenizer (rule_0_3.txt & tymp2musicXML.c parity)', () => {
     expect(splitIncomingLyric('fly away')).toEqual(['fly', 'away']);
     expect(splitIncomingLyric('-')).toEqual(['-']);
   });
+
+  it('matches C99 next_lyric_token on adjacent hyphens (星-多, 星--多) while keeping intra-word hello-world intact', () => {
+    const t1 = tokenizeLyricLine('星-多远');
+    expect(t1.tokens.map((t) => [t.text, t.isHold])).toEqual([
+      ['星', false],
+      ['-', true],
+      ['多', false],
+      ['远', false],
+    ]);
+    const t2 = tokenizeLyricLine('星--多');
+    expect(t2.tokens.map((t) => [t.text, t.isHold])).toEqual([
+      ['星', false],
+      ['-', true],
+      ['-', true],
+      ['多', false],
+    ]);
+    const t3 = tokenizeLyricLine('hello-world - again');
+    expect(t3.tokens.map((t) => [t.text, t.isHold])).toEqual([
+      ['hello-world', false],
+      ['-', true],
+      ['again', false],
+    ]);
+  });
 });
