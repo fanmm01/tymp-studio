@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   Cloud,
+  FileText,
   KeyRound,
   Laptop,
   Lock,
@@ -20,6 +22,13 @@ import { desktopCloud, engineController, isWailsDesktop } from '../api/client';
 import type { PermissionMode } from '../api/types';
 import { selectionSummary } from '../editor/selectionModel';
 import { useStudioStore } from '../store/studioStore';
+import { MarkdownView } from './MarkdownView';
+
+function modelHasEffortSuffix(modelId: string): boolean {
+  const m = modelId.trim().toLowerCase();
+  if (!m) return false;
+  return ['-none', '-low', '-medium', '-high', '-xhigh', '-max'].some((s) => m.endsWith(s));
+}
 
 const QUICK_CHIPS = [
   { label: '配三度和声', prompt: '请为主唱声部设计一条自然贴合当前和弦进行的下方三度/六度和声声部，保持每小节总时值严格守恒。' },
@@ -85,6 +94,8 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
   const messages = useStudioStore((s) => s.messages);
   const proposals = useStudioStore((s) => s.proposals);
   const turns = useStudioStore((s) => s.turns);
+  const aiArtifacts = useStudioStore((s) => s.aiArtifacts);
+  const openAiArtifact = useStudioStore((s) => s.openAiArtifact);
   const activeDiffProposalId = useStudioStore((s) => s.activeDiffProposalId);
   const activeDiffTurnId = useStudioStore((s) => s.activeDiffTurnId);
   const sendAiPrompt = useStudioStore((s) => s.sendAiPrompt);
@@ -185,6 +196,7 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
   const lastDoneAiMsg = [...messages].reverse().find((m) => m.role === 'ai' && !m.pending);
   const confirmedModelId = activeRunMsg?.model || aiLastUsedModel || '';
   const selectedModelId = aiModel || '';
+  const effortControlledByModel = modelHasEffortSuffix(selectedModelId || aiDefaultModel);
   const effectiveModelId = confirmedModelId || selectedModelId || aiDefaultModel;
   const effectiveModelSource = activeRunMsg?.model
     ? '运行时已确认'
@@ -394,7 +406,18 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
           >
             <RefreshCw size={11} className={aiModelsLoading ? 'spin' : undefined} />
           </button>
-          <select className="sel-compact" value={aiEffort} onChange={(e) => setAiEffort(e.target.value)}>
+          <select
+            className="sel-compact"
+            value={aiEffort}
+            disabled={effortControlledByModel}
+            style={effortControlledByModel ? { opacity: 0.5, cursor: 'not-allowed' } : undefined}
+            title={
+              effortControlledByModel
+                ? `所选模型 (${selectedModelId || aiDefaultModel}) 已内置固定思考档位，将自动省略 --effort 以防参数冲突`
+                : '思考深度 (--effort)'
+            }
+            onChange={(e) => setAiEffort(e.target.value)}
+          >
             <option value="low">低思考</option>
             <option value="medium">中思考</option>
             <option value="high">高思考</option>
@@ -698,11 +721,88 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
                 ))}
               </div>
             )}
-            {m.text && <div>{m.text}</div>}
+            {m.toolErrors && m.toolErrors.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 3, marginBottom: 5 }}>
+                {m.toolErrors.map((te, i) => (
+                  <div
+                    key={i}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      gap: 5,
+                      padding: '4px 7px',
+                      borderRadius: 6,
+                      fontSize: 11,
+                      background: 'var(--danger-soft)',
+                      border: '1px solid var(--danger)',
+                      color: 'var(--danger)',
+                      lineHeight: 1.4,
+                    }}
+                  >
+                    <AlertTriangle size={12} style={{ flexShrink: 0, marginTop: 2 }} />
+                    <span>
+                      <strong>{te.toolName}</strong>: {te.error}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {m.text && (
+              m.role === 'ai' ? (
+                <MarkdownView
+                  text={m.text}
+                  compact
+                  artifacts={[...(m.artifacts ?? []), ...aiArtifacts]}
+                  onOpenArtifact={(art) => void openAiArtifact(art)}
+                />
+              ) : (
+                <div>{m.text}</div>
+              )
+            )}
+            {m.artifacts && m.artifacts.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 5, marginTop: 6 }}>
+                {m.artifacts.map((art) => (
+                  <button
+                    key={art.id}
+                    type="button"
+                    data-testid="ai-artifact-card"
+                    onClick={() => void openAiArtifact(art)}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      padding: '7px 9px',
+                      borderRadius: 8,
+                      border: '1px solid var(--accent)',
+                      background: 'var(--bg-panel-alt)',
+                      color: 'var(--text-primary)',
+                      cursor: 'pointer',
+                      textAlign: 'left',
+                    }}
+                  >
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                      <FileText size={14} color="var(--accent)" style={{ flexShrink: 0 }} />
+                      <span style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
+                        <span style={{ fontSize: 12, fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {art.title || art.name}
+                        </span>
+                        <span style={{ fontSize: 10, color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>
+                          {art.name} · {Math.max(1, Math.round(art.sizeBytes / 1024))} KB
+                        </span>
+                      </span>
+                    </span>
+                    <span className="badge badge-accent" style={{ flexShrink: 0 }}>
+                      查看方案
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
             {m.pending && !m.text && (
               <span style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>Antigravity 正在思考与编曲…</span>
             )}
-            {m.error && <div style={{ color: 'var(--danger)', fontSize: 11.5 }}>错误: {m.error}</div>}
+            {m.error && <div style={{ color: 'var(--danger)', fontSize: 11.5, marginTop: m.text ? 4 : 0 }}>错误: {m.error}</div>}
           </div>
         ))}
       </div>

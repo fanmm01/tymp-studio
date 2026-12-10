@@ -1,4 +1,5 @@
 import type {
+  AiArtifactContent,
   AiModelsResponse,
   AiStreamEvent,
   AstResponse,
@@ -136,6 +137,8 @@ export interface StudioBackend {
   aiAcceptProposal(id: string): Promise<PatchProposal>;
   aiRejectProposal(id: string): Promise<PatchProposal>;
   aiRollbackTurn(turnId: string): Promise<TurnRecord>;
+  aiGetArtifact(id: string): Promise<AiArtifactContent>;
+  aiOpenArtifactExternal(id: string): Promise<{ ok: boolean }>;
 
   subscribeEvents(handlers: EventHandlers): () => void;
 }
@@ -183,12 +186,12 @@ export function generateNewScoreText(rawSpec: Record<string, unknown>): string {
   });
 
   const pad = (h: string, m: string) => `${h.length < chaBef ? h + ' '.repeat(chaBef - h.length) : h}||${m}\n`;
-  const beatCols = Math.max(1, Math.floor((accu * 4) / beatType));
+  const mcols = Math.max(1, Math.floor((16 * beats) / beatType));
+  const beatCols = mcols % beats === 0 ? Math.max(1, mcols / beats) : Math.max(1, Math.floor((accu * 4) / beatType));
   let ruler = '';
   for (let m = 0; m < measures; m++) {
-    for (let b = 0; b < beats; b++) {
-      ruler += b === 0 ? '|' : '.';
-      if (beatCols > 1) ruler += ' '.repeat(beatCols - 1);
+    for (let c = 0; c < mcols; c++) {
+      ruler += c === 0 ? '|' : c % beatCols === 0 ? '.' : ' ';
     }
   }
 

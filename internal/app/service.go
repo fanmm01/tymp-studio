@@ -34,6 +34,7 @@ type Options struct {
 	AllowAIFullAccess bool
 	IsDesktop         bool
 	CloudConfigPath   string // optional override for desktop cloud_sync.json (used in tests)
+	BrainBaseDir      string // optional override for ~/.gemini/antigravity-cli/brain (used in tests)
 	AuthConfig        auth.Config
 }
 
@@ -174,6 +175,7 @@ func NewService(opts Options) (*Service, error) {
 		AgyPath:           opts.AgyPath,
 		DisableAI:         opts.DisableAI,
 		AllowAIFullAccess: opts.AllowAIFullAccess,
+		BrainBaseDir:      opts.BrainBaseDir,
 	}, store, eng, func(ev ai.StreamEvent) {
 		s.Broadcast(Event{Topic: "ai", Data: ev})
 		if ev.Type == "turn_applied" && ev.Turn != nil {
@@ -351,6 +353,7 @@ func (s *Service) ForSession(sess *auth.Session) (*Service, error) {
 		AllowAIFullAccess: false,
 		StagingBaseURL:    rootSvc.AI.StagingBaseURL(),
 		InternalToken:     rootSvc.AI.InternalToken(),
+		BrainBaseDir:      rootSvc.Opts.BrainBaseDir,
 	}, userStore, rootSvc.Engine, func(ev ai.StreamEvent) {
 		rootSvc.Broadcast(Event{Topic: "ai", Owner: uname, Data: ev})
 		if ev.Type == "turn_applied" && ev.Turn != nil {

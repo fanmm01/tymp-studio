@@ -266,6 +266,20 @@ func (m *Manager) AIRollbackTurn(ctx context.Context, turnID string) (*ai.TurnRe
 	return &out, nil
 }
 
+// AIArtifact proxies GET /api/v1/ai/artifacts/{id} to the connected remote tymp-server.
+func (m *Manager) AIArtifact(ctx context.Context, artifactID string) (*ai.ArtifactContent, error) {
+	baseURL, tok, _, err := m.activeCloudCreds()
+	if err != nil {
+		return nil, err
+	}
+	var out ai.ArtifactContent
+	path := "/api/v1/ai/artifacts/" + url.PathEscape(strings.TrimSpace(artifactID))
+	if err := m.doJSON(ctx, baseURL, tok, http.MethodGet, path, nil, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 func (m *Manager) dialRemoteAIWS(ctx context.Context, baseURL, tok string) (*websocket.Conn, error) {
 	dctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()

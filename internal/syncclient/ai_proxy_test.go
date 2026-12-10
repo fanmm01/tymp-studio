@@ -363,3 +363,176 @@ func TestDesktopLocalVsCloudAgyProxyAndProposalSync(t *testing.T) {
 		t.Fatalf("expected local desktop StartChat to succeed with zero auth, got tid=%q err=%v", tid, err)
 	}
 }
+
+func TestDesktopCloudArtifactProxyAndUserIsolation(t *testing.T) {
+	coreDir, err := filepath.Abs(filepath.Join("..", "..", "core"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	mockAgy := writeMockAgyWithModels(t, binDir)
+	brainBase := t.TempDir()
+	convDir := filepath.Join(brainBase, "cloud-conv-1")
+	if err := os.MkdirAll(convDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	planText := "# 云端编曲方案\n\n使用分解和弦伴奏。\n"
+	if err := os.WriteFile(filepath.Join(convDir, "implementation_plan.md"), []byte(planText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	remoteWs := t.TempDir()
+	hash, _ := auth.HashPassword("admin-secret-999")
+	const inviteToken = "INVITE-ART-2026"
+	remoteSvc, err := app.NewService(app.Options{
+		WorkspaceDir: remoteWs,
+		CoreDir:      coreDir,
+		IsDesktop:    false,
+		AgyPath:      mockAgy,
+		BrainBaseDir: brainBase,
+		AuthConfig: auth.Config{
+			Enabled:        true,
+			PasswordHash:   hash,
+			APITokenSHA256: ai.SHA256Hex(inviteToken),
+			AllowRegister:  true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remoteSvc.Close()
+	remoteHTTP := server.New(remoteSvc, nil)
+	defer remoteHTTP.Close()
+	remoteTS := httptest.NewServer(remoteHTTP.Handler())
+	defer remoteTS.Close()
+
+	desktopWs := t.TempDir()
+	desktopSvc, err := app.NewService(app.Options{
+		WorkspaceDir:    desktopWs,
+		CoreDir:         coreDir,
+		IsDesktop:       true,
+		CloudConfigPath: filepath.Join(t.TempDir(), "cloud_sync.json"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer desktopSvc.Close()
+	desktopHTTP := server.New(desktopSvc, nil)
+	defer desktopHTTP.Close()
+	desktopTS := httptest.NewServer(desktopHTTP.Handler())
+	defer desktopTS.Close()
+
+	// Register alice via desktop cloud proxy WITH invite code
+	regAlice, _ := json.Marshal(map[string]any{
+		"serverUrl":  remoteTS.URL,
+		"username":   "alice",
+		"password":   "alice-pass-123",
+		"inviteCode": inviteToken,
+	})
+	rReg, err := http.Post(desktopTS.URL+"/api/v1/cloud/register", "application/json", bytes.NewReader(regAlice))
+	if err != nil || rReg.StatusCode != 200 {
+		t.Fatalf("register alice failed: err=%v status=%v", err, rReg)
+	}
+	rReg.Body.Close()
+
+	// Capture bridged cloud artifact event
+	var (
+		artMu sync.Mutex
+		artID string
+		done  = make(chan struct{})
+		once  sync.Once
+	)
+	unsub := desktopSvc.Subscribe(func(ev app.Event) {
+		if ev.Topic != "ai" {
+			return
+		}
+		se, ok := ev.Data.(ai.StreamEvent)
+		if !ok {
+			return
+		}
+		if se.Type == "artifact" && se.Artifact != nil {
+			artMu.Lock()
+			artID = se.Artifact.ID
+			artMu.Unlock()
+		}
+		if se.Type == "done" || se.Type == "error" {
+			once.Do(func() { close(done) })
+		}
+	})
+	defer unsub()
+
+	chatReq, _ := json.Marshal(ai.ChatRequest{
+		FilePath:    "song.tymp",
+		CurrentText: "Demo by A\n{ |4/4 |=C |vb120 }||\nLV||1 2 3 4\n}||\n",
+		Prompt:      "出方案",
+		Permission:  ai.PermPlan,
+	})
+	rChat, err := http.Post(desktopTS.URL+"/api/v1/cloud/ai/chat", "application/json", bytes.NewReader(chatReq))
+	if err != nil || rChat.StatusCode != 200 {
+		t.Fatalf("cloud chat failed: err=%v status=%v", err, rChat)
+	}
+	rChat.Body.Close()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for cloud artifact turn")
+	}
+	artMu.Lock()
+	gotID := artID
+	artMu.Unlock()
+	if gotID == "" {
+		t.Fatalf("expected bridged artifact event from remote cloud server")
+	}
+
+	// Desktop fetches alice's cloud plan via GET /api/v1/cloud/ai/artifacts/{id}
+	rArt, err := http.Get(desktopTS.URL + "/api/v1/cloud/ai/artifacts/" + gotID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var artResp ai.ArtifactContent
+	_ = json.NewDecoder(rArt.Body).Decode(&artResp)
+	rArt.Body.Close()
+	if rArt.StatusCode != 200 || artResp.Content != planText || artResp.Name != "implementation_plan.md" {
+		t.Fatalf("unexpected cloud artifact response status=%d resp=%+v", rArt.StatusCode, artResp)
+	}
+
+	// Register separate user bob on remote server directly -> MUST NOT access alice's artifact (404)
+	regBob, _ := json.Marshal(map[string]any{
+		"username":   "bob",
+		"password":   "bob-pass-123",
+		"inviteCode": inviteToken,
+		"mode":       "token",
+	})
+	rBob, err := http.Post(remoteTS.URL+"/api/v1/auth/register", "application/json", bytes.NewReader(regBob))
+	if err != nil || rBob.StatusCode != 200 {
+		t.Fatalf("register bob failed: err=%v", err)
+	}
+	var bobAuth struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(rBob.Body).Decode(&bobAuth)
+	rBob.Body.Close()
+
+	reqCross, _ := http.NewRequest(http.MethodGet, remoteTS.URL+"/api/v1/ai/artifacts/"+gotID, nil)
+	reqCross.Header.Set("Authorization", "Bearer "+bobAuth.Token)
+	respCross, err := http.DefaultClient.Do(reqCross)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respCross.Body.Close()
+	if respCross.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 cross-user isolation for bob reading alice's artifact, got %d", respCross.StatusCode)
+	}
+
+	// Remote headless server MUST reject open-external with 404 (strictly desktop-only!)
+	reqExt, _ := http.NewRequest(http.MethodPost, remoteTS.URL+"/api/v1/ai/artifacts/"+gotID+"/open-external", nil)
+	reqExt.Header.Set("Authorization", "Bearer "+bobAuth.Token)
+	respExt, err := http.DefaultClient.Do(reqExt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respExt.Body.Close()
+	if respExt.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on remote server open-external, got %d", respExt.StatusCode)
+	}
+}

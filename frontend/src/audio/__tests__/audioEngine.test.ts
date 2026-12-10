@@ -1,6 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AstNote, AstResponse, AstVoice } from '../../api/types';
-import { buildTimeline, computeVoiceNoteSpans, extractNotes, getActiveTempoAt } from '../AudioEngine';
+import {
+  audioEngine,
+  buildTimeline,
+  computeVoiceNoteSpans,
+  extractNotes,
+  getActiveTempoAt,
+  KEEP_ALIVE_GAIN,
+} from '../AudioEngine';
 
 function makeNote(partial: Partial<AstNote> & { col: number; midi: number }): AstNote {
   return {
@@ -276,5 +283,201 @@ describe('AudioEngine fractional timing (#6 & COLS_PER_QUARTER)', () => {
     expect(notes[1].endSec - notes[1].startSec).toBeCloseTo(1.0, 6);
     expect(getActiveTempoAt(ast, 0, 20)).toBe(80);
     expect(getActiveTempoAt(ast, 0, 36)).toBe(60);
+  });
+});
+
+describe('AudioEngine keep-alive dither & stop(notify, keepPosition)', () => {
+  const origWindow = globalThis.window;
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCancelRaf = globalThis.cancelAnimationFrame;
+
+  afterEach(() => {
+    audioEngine.stop(false, false);
+    audioEngine.setOptions({ keepAliveDither: true });
+    vi.restoreAllMocks();
+    if (origWindow === undefined) {
+      delete (globalThis as Record<string, unknown>).window;
+    } else {
+      globalThis.window = origWindow;
+    }
+    globalThis.requestAnimationFrame = origRaf;
+    globalThis.cancelAnimationFrame = origCancelRaf;
+  });
+
+  function installFakeWebAudio() {
+    let fakeTime = 1.0;
+    const destination = { id: 'ctx.destination' };
+    const createdGains: Array<{
+      gain: {
+        value: number;
+        setValueAtTime: ReturnType<typeof vi.fn>;
+        linearRampToValueAtTime: ReturnType<typeof vi.fn>;
+        exponentialRampToValueAtTime: ReturnType<typeof vi.fn>;
+        cancelScheduledValues: ReturnType<typeof vi.fn>;
+        setTargetAtTime: ReturnType<typeof vi.fn>;
+      };
+      connect: ReturnType<typeof vi.fn>;
+      disconnect: ReturnType<typeof vi.fn>;
+      connectedTo: unknown[];
+    }> = [];
+    const createdBufferSources: Array<{
+      buffer: unknown;
+      loop: boolean;
+      connect: ReturnType<typeof vi.fn>;
+      disconnect: ReturnType<typeof vi.fn>;
+      start: ReturnType<typeof vi.fn>;
+      stop: ReturnType<typeof vi.fn>;
+      onended: (() => void) | null;
+    }> = [];
+
+    class FakeAudioContext {
+      sampleRate = 48000;
+      state: 'running' | 'suspended' = 'running';
+      destination = destination;
+      get currentTime() {
+        return fakeTime;
+      }
+      resume = vi.fn().mockResolvedValue(undefined);
+      createGain = vi.fn(() => {
+        const connectedTo: unknown[] = [];
+        const node = {
+          gain: {
+            value: 1,
+            setValueAtTime: vi.fn(),
+            linearRampToValueAtTime: vi.fn(),
+            exponentialRampToValueAtTime: vi.fn(),
+            cancelScheduledValues: vi.fn(),
+            setTargetAtTime: vi.fn(),
+          },
+          connectedTo,
+          connect: vi.fn((dest: unknown) => {
+            connectedTo.push(dest);
+            return dest;
+          }),
+          disconnect: vi.fn(),
+        };
+        createdGains.push(node);
+        return node;
+      });
+      createDynamicsCompressor = vi.fn(() => ({
+        threshold: { value: 0 },
+        ratio: { value: 1 },
+        connect: vi.fn(),
+      }));
+      createBuffer = vi.fn((_ch: number, len: number) => {
+        const arr = new Float32Array(len);
+        return { getChannelData: () => arr };
+      });
+      createBufferSource = vi.fn(() => {
+        const src = {
+          buffer: null as unknown,
+          loop: false,
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          start: vi.fn(),
+          stop: vi.fn(),
+          onended: null as (() => void) | null,
+        };
+        createdBufferSources.push(src);
+        return src;
+      });
+      createOscillator = vi.fn(() => ({
+        type: 'sine',
+        frequency: { setValueAtTime: vi.fn(), exponentialRampToValueAtTime: vi.fn() },
+        connect: vi.fn(),
+        start: vi.fn(),
+        stop: vi.fn(),
+        onended: null as (() => void) | null,
+      }));
+      createBiquadFilter = vi.fn(() => ({
+        type: 'lowpass',
+        frequency: { setValueAtTime: vi.fn(), exponentialRampToValueAtTime: vi.fn() },
+        connect: vi.fn(),
+      }));
+      createStereoPanner = vi.fn(() => ({
+        pan: { setValueAtTime: vi.fn() },
+        connect: vi.fn(),
+      }));
+    }
+
+    (audioEngine as unknown as { ctx: unknown; keepAliveBuf: unknown }).ctx = null;
+    (audioEngine as unknown as { keepAliveBuf: unknown }).keepAliveBuf = null;
+
+    globalThis.window = {
+      AudioContext: FakeAudioContext,
+      setInterval: globalThis.setInterval.bind(globalThis),
+      clearInterval: globalThis.clearInterval.bind(globalThis),
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    } as unknown as Window & typeof globalThis;
+    globalThis.requestAnimationFrame = vi.fn(() => 1) as unknown as typeof requestAnimationFrame;
+    globalThis.cancelAnimationFrame = vi.fn() as unknown as typeof cancelAnimationFrame;
+
+    return {
+      destination,
+      createdGains,
+      createdBufferSources,
+      advanceTime: (dt: number) => {
+        fakeTime += dt;
+      },
+    };
+  }
+
+  it('routes inaudible -87 dB looped keep-alive dither directly to ctx.destination during play and audition', () => {
+    const fake = installFakeWebAudio();
+    const ast = makeAst([makeNote({ col: 0, dur: 4, midi: 60 })], { maxCol: 64 });
+
+    audioEngine.setOptions({ keepAliveDither: true });
+    audioEngine.play(ast, 0, () => {}, 0);
+
+    expect(audioEngine.isKeepAliveActive()).toBe(true);
+    const loopedSrc = fake.createdBufferSources.find((s) => s.loop);
+    expect(loopedSrc).toBeDefined();
+    const keepAliveGain = fake.createdGains.find(
+      (g) =>
+        g.connectedTo.includes(fake.destination) &&
+        g.gain.linearRampToValueAtTime.mock.calls.some((args) => args[0] === KEEP_ALIVE_GAIN)
+    );
+    expect(keepAliveGain).toBeDefined();
+
+    audioEngine.stop(false, false);
+    expect(audioEngine.isKeepAliveActive()).toBe(false);
+
+    audioEngine.auditionNote(60, 0, 0.2);
+    expect(audioEngine.isKeepAliveActive()).toBe(true);
+
+    audioEngine.setOptions({ keepAliveDither: false });
+    expect(audioEngine.isKeepAliveActive()).toBe(false);
+    audioEngine.auditionNote(62, 0, 0.2);
+    expect(audioEngine.isKeepAliveActive()).toBe(false);
+  });
+
+  it('captures exact stopped column/sec when stop(true, true) and snaps back to start when stop(true, false)', () => {
+    const fake = installFakeWebAudio();
+    const ast = makeAst([makeNote({ col: 0, dur: 4, midi: 60 })], { maxCol: 64 });
+    const ticks: Array<{ col: number; sec: number; playing: boolean }> = [];
+
+    audioEngine.play(ast, 4, (col, sec, playing) => {
+      ticks.push({ col, sec, playing });
+    }, 0);
+    fake.advanceTime(2.035);
+    const stoppedKeep = audioEngine.stop(true, true);
+    expect(stoppedKeep.col).toBeCloseTo(20, 1);
+    expect(stoppedKeep.sec).toBeCloseTo(2.5, 1);
+    expect(ticks[ticks.length - 1]).toEqual({
+      col: stoppedKeep.col,
+      sec: stoppedKeep.sec,
+      playing: false,
+    });
+
+    ticks.length = 0;
+    audioEngine.play(ast, 4, (col, sec, playing) => {
+      ticks.push({ col, sec, playing });
+    }, 0);
+    fake.advanceTime(2.035);
+    const stoppedSnap = audioEngine.stop(true, false);
+    expect(stoppedSnap.col).toBeCloseTo(4, 2);
+    expect(ticks[ticks.length - 1].col).toBeCloseTo(4, 2);
+    expect(ticks[ticks.length - 1].playing).toBe(false);
   });
 });

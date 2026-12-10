@@ -9,6 +9,7 @@ import { exportNativeFile, isCapacitorNative } from '../platform/mobileBridge';
 import { wasmCore } from '../workers/tympCoreClient';
 import type { ApiError, EventHandlers, StudioBackend, SyncManifestEntry } from './backend';
 import type {
+  AiArtifactContent,
   AiStreamEvent,
   AstResponse,
   AuthSessionResult,
@@ -608,6 +609,14 @@ export class RemoteDirectBackend implements StudioBackend {
   }
   public aiRollbackTurn(turnId: string) {
     return this.reqJSON<TurnRecord>(`/api/v1/ai/turns/${encodeURIComponent(turnId)}/rollback`, { method: 'POST' });
+  }
+  public aiGetArtifact(id: string) {
+    return this.reqJSON<AiArtifactContent>(`/api/v1/ai/artifacts/${encodeURIComponent(id)}`);
+  }
+  public aiOpenArtifactExternal(id: string) {
+    return this.reqJSON<{ ok: boolean }>(`/api/v1/ai/artifacts/${encodeURIComponent(id)}/open-external`, {
+      method: 'POST',
+    });
   }
 
   public subscribeEvents(handlers: EventHandlers): () => void {

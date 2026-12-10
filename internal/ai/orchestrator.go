@@ -58,7 +58,12 @@ var (
 	ErrWorkspaceMismatch     = errors.New("proposal or turn belongs to a different workspace")
 	ErrProposalConflict      = errors.New("target file changed since AI proposal was generated")
 	ErrProposalNotPending    = errors.New("AI proposal is no longer pending")
+	ErrArtifactNotFound      = errors.New("AI artifact not found")
+	ErrArtifactAccessDenied  = errors.New("AI artifact path outside allowed conversation directory")
+	ErrArtifactTooLarge      = errors.New("AI artifact exceeds maximum readable size (512 KiB)")
 )
+
+const maxArtifactSizeBytes int64 = 512 * 1024
 
 func sameRootPath(a, b string) bool {
 	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
@@ -83,6 +88,7 @@ type Config struct {
 	SelfExePath       string
 	StagingBaseURL    string // e.g. http://127.0.0.1:27880
 	InternalToken     string // secret shared strictly with local --mcp child process
+	BrainBaseDir      string // optional override for ~/.gemini/antigravity-cli/brain (used in tests)
 }
 
 type ChatRequest struct {
@@ -100,8 +106,29 @@ type ChatRequest struct {
 	HasValidElevationToken bool           `json:"-"`
 }
 
+type ArtifactInfo struct {
+	ID             string `json:"id"`
+	TurnID         string `json:"turnId"`
+	ConversationID string `json:"conversationId"`
+	Name           string `json:"name"`
+	Title          string `json:"title"`
+	Kind           string `json:"kind"` // plan | walkthrough | markdown
+	SizeBytes      int64  `json:"sizeBytes"`
+	UpdatedAt      string `json:"updatedAt"`
+}
+
+type ArtifactContent struct {
+	ArtifactInfo
+	Content string `json:"content"`
+}
+
+type artifactEntry struct {
+	info    ArtifactInfo
+	absPath string
+}
+
 type StreamEvent struct {
-	Type           string          `json:"type"`             // started | thought | delta | tool_call | tool_result | proposal | turn_applied | done | error
+	Type           string          `json:"type"`             // started | thought | delta | tool_call | tool_result | artifact | proposal | turn_applied | done | error
 	Source         string          `json:"source,omitempty"` // local | cloud
 	TurnID         string          `json:"turnId"`
 	ConversationID string          `json:"conversationId,omitempty"`
@@ -109,6 +136,7 @@ type StreamEvent struct {
 	Text           string          `json:"text,omitempty"`
 	ToolName       string          `json:"toolName,omitempty"`
 	ToolArgs       any             `json:"toolArgs,omitempty"`
+	Artifact       *ArtifactInfo   `json:"artifact,omitempty"`
 	Proposal       *PatchProposal  `json:"proposal,omitempty"`
 	Turn           *TurnRecord     `json:"turn,omitempty"`
 	Error          string          `json:"error,omitempty"`
@@ -149,8 +177,9 @@ type TurnRecord struct {
 	BeforeAST      json.RawMessage `json:"beforeAst,omitempty"`
 	AfterAST       json.RawMessage `json:"afterAst,omitempty"`
 	Changed        bool            `json:"changed"`
-	RolledBack     bool            `json:"rolledBack"`
+	RolledBack      bool            `json:"rolledBack"`
 	ToolCalls       []string        `json:"toolCalls,omitempty"`
+	Artifacts       []*ArtifactInfo `json:"artifacts,omitempty"`
 	HasUnsavedDraft bool            `json:"hasUnsavedDraft,omitempty"`
 	DiskSHA256      string          `json:"-"`
 	DiskMissing     bool            `json:"-"`
@@ -199,13 +228,15 @@ type Orchestrator struct {
 	eng     *engine.Engine
 	emit    EmitFunc
 
-	mu            sync.RWMutex
-	active        map[string]*activeRun
-	proposals     map[string]*PatchProposal
-	turns         map[string]*TurnRecord
-	cachedModels  []ModelInfo
-	modelsAt      time.Time
-	lastUsedModel string
+	mu             sync.RWMutex
+	active         map[string]*activeRun
+	proposals      map[string]*PatchProposal
+	turns          map[string]*TurnRecord
+	artifacts      map[string]*artifactEntry
+	artifactByPath map[string]string
+	cachedModels   []ModelInfo
+	modelsAt       time.Time
+	lastUsedModel  string
 }
 
 func (o *Orchestrator) SetStore(st *workspace.Store) {
@@ -268,14 +299,16 @@ func NewOrchestrator(cfg Config, store *workspace.Store, eng *engine.Engine, emi
 		cfg.InternalToken = hex.EncodeToString(b[:])
 	}
 	return &Orchestrator{
-		cfg:       cfg,
-		agyHint:   hint,
-		store:     store,
-		eng:       eng,
-		emit:      emit,
-		active:    make(map[string]*activeRun),
-		proposals: make(map[string]*PatchProposal),
-		turns:     make(map[string]*TurnRecord),
+		cfg:            cfg,
+		agyHint:        hint,
+		store:          store,
+		eng:            eng,
+		emit:           emit,
+		active:         make(map[string]*activeRun),
+		proposals:      make(map[string]*PatchProposal),
+		turns:          make(map[string]*TurnRecord),
+		artifacts:      make(map[string]*artifactEntry),
+		artifactByPath: make(map[string]string),
 	}
 }
 
@@ -457,10 +490,26 @@ func (o *Orchestrator) ListModels(ctx context.Context, refresh bool) ([]ModelInf
 	return parsed, defModel, lastModel, nil
 }
 
+// ModelHasEffortSuffix returns true when an agy model ID already embeds a fixed
+// thinking effort tier suffix (e.g. `gemini-4-neon-xhigh`, `claude-sonnet-5-5-high`).
+// agy 1.5+ rejects passing `--effort` alongside such models.
+func ModelHasEffortSuffix(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" {
+		return false
+	}
+	for _, suf := range []string{"-none", "-low", "-medium", "-high", "-xhigh", "-max"} {
+		if strings.HasSuffix(m, suf) {
+			return true
+		}
+	}
+	return false
+}
+
 // BuildAgyArgs constructs strictly validated agy CLI arguments for each of the 4 permission tiers.
 // Uses `--input-format stream-json --output-format stream-json` without `-p` so agy 1.5+ reads
 // NDJSON prompts cleanly from stdin without `-p` consuming subsequent flags or hitting OS arg limits.
-func BuildAgyArgs(req ChatRequest, cfg Config, mcpSettingsJSON string) ([]string, error) {
+func BuildAgyArgs(req ChatRequest, cfg Config, settingsPath string) ([]string, error) {
 	model := strings.TrimSpace(req.Model)
 	effort := strings.TrimSpace(req.Effort)
 	if effort != "none" && effort != "low" && effort != "medium" && effort != "high" && effort != "max" && effort != "xhigh" {
@@ -473,9 +522,15 @@ func BuildAgyArgs(req ChatRequest, cfg Config, mcpSettingsJSON string) ([]string
 	if model != "" {
 		args = append(args, "--model", model)
 	}
-	args = append(args, "--effort", effort)
-	if mcpSettingsJSON != "" {
-		args = append(args, "--settings", mcpSettingsJSON)
+	effectiveModel := model
+	if effectiveModel == "" {
+		effectiveModel = ReadAgyDefaultModel()
+	}
+	if !ModelHasEffortSuffix(effectiveModel) {
+		args = append(args, "--effort", effort)
+	}
+	if strings.TrimSpace(settingsPath) != "" {
+		args = append(args, "--settings", strings.TrimSpace(settingsPath))
 	}
 	perm := req.Permission
 	if perm == "" {
@@ -516,18 +571,18 @@ func newID(prefix string) string {
 	return fmt.Sprintf("%s_%s", prefix, hex.EncodeToString(b[:]))
 }
 
-func (o *Orchestrator) writeWorkspaceMcpPlugin(wsRoot, turnID string, perm PermissionMode, sv2Auto bool) func() {
+func (o *Orchestrator) writeWorkspaceMcpPlugin(wsRoot, turnID string, perm PermissionMode, sv2Auto bool) (string, func()) {
 	o.mu.RLock()
 	baseURL := o.cfg.StagingBaseURL
 	selfExe := o.cfg.SelfExePath
 	tok := o.cfg.InternalToken
 	o.mu.RUnlock()
 	if strings.TrimSpace(wsRoot) == "" || strings.TrimSpace(selfExe) == "" {
-		return nil
+		return "", nil
 	}
 	lowExe := strings.ToLower(selfExe)
 	if strings.HasSuffix(lowExe, ".test") || strings.HasSuffix(lowExe, ".test.exe") {
-		return nil
+		return "", nil
 	}
 	mcpArgs := []string{"--mcp", "--workspace", wsRoot, "--permission", string(perm), "--turn-id", turnID}
 	if baseURL != "" {
@@ -550,19 +605,37 @@ func (o *Orchestrator) writeWorkspaceMcpPlugin(wsRoot, turnID string, perm Permi
 	}
 	cfgBytes, err := json.MarshalIndent(cfgObj, "", "  ")
 	if err != nil {
-		return nil
+		return "", nil
+	}
+	// Strictly allowlist ONLY Tymp Studio's own MCP server so headless agy 1.5+ does not
+	// auto-deny tymp_* tools without an interactive terminal. Never opens shell/host permissions.
+	settingsObj := map[string]any{
+		"permissions": map[string]any{
+			"allow": []string{
+				"mcp(tymp-studio-mcp_tymp/*)",
+				"mcp(tymp-studio-mcp_tymp)",
+			},
+		},
+	}
+	settingsBytes, err := json.MarshalIndent(settingsObj, "", "  ")
+	if err != nil {
+		return "", nil
 	}
 	agentsDir := filepath.Join(wsRoot, ".agents")
 	pluginsDir := filepath.Join(agentsDir, "plugins")
 	plugDir := filepath.Join(pluginsDir, "tymp-studio-mcp")
 	if err := os.MkdirAll(plugDir, 0o700); err != nil {
-		return nil
+		return "", nil
 	}
 	_ = os.WriteFile(filepath.Join(plugDir, "plugin.json"), []byte("{\n  \"name\": \"tymp-studio-mcp\"\n}\n"), 0o600)
 	if err := os.WriteFile(filepath.Join(plugDir, "mcp_config.json"), append(cfgBytes, '\n'), 0o600); err != nil {
-		return nil
+		return "", nil
 	}
-	return func() {
+	settingsPath := filepath.Join(plugDir, "session_settings.json")
+	if err := os.WriteFile(settingsPath, append(settingsBytes, '\n'), 0o600); err != nil {
+		settingsPath = ""
+	}
+	return settingsPath, func() {
 		o.mu.RLock()
 		stillActive := len(o.active) > 0
 		o.mu.RUnlock()
@@ -890,7 +963,16 @@ func (o *Orchestrator) StartChat(req ChatRequest) (string, error) {
 	o.turns[turnID] = tr
 	o.mu.Unlock()
 
-	cleanupPlugin := o.writeWorkspaceMcpPlugin(turnWsRoot, turnID, perm, req.Sv2AutoPush)
+	settingsPath, cleanupPlugin := o.writeWorkspaceMcpPlugin(turnWsRoot, turnID, perm, req.Sv2AutoPush)
+	if settingsPath != "" {
+		args, err = BuildAgyArgs(req, cfgCopy, settingsPath)
+		if err != nil {
+			if cleanupPlugin != nil {
+				cleanupPlugin()
+			}
+			return "", err
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(ctx, agyPath, args...)
 	cmd.Dir = turnWsRoot
@@ -1007,10 +1089,13 @@ func (o *Orchestrator) pumpTurn(ctx context.Context, turnID string, req ChatRequ
 		}
 	}()
 
+	turnStartedAt := time.Now()
 	streamedText := false
 	streamErr := ""
+	lastToolErr := ""
 	terminalErrEmitted := false
 	emittedToolSteps := make(map[int]bool)
+	emittedArtifacts := make(map[string]bool)
 
 	sc := bufio.NewScanner(stdout)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -1069,11 +1154,12 @@ func (o *Orchestrator) pumpTurn(ctx context.Context, turnID string, req ChatRequ
 						o.send(StreamEvent{Type: "thought", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Text: th})
 					}
 				case "tool":
-					toolName, _ := su["tool_name"].(string)
+					rawToolName, _ := su["tool_name"].(string)
 					var toolArgs any
-					if ti, ok := su["tool_info"].(map[string]any); ok {
-						if toolName == "" {
-							toolName, _ = ti["name"].(string)
+					ti, _ := su["tool_info"].(map[string]any)
+					if ti != nil {
+						if rawToolName == "" {
+							rawToolName, _ = ti["name"].(string)
 						}
 						if p, exists := ti["parameters"]; exists {
 							toolArgs = p
@@ -1083,20 +1169,46 @@ func (o *Orchestrator) pumpTurn(ctx context.Context, turnID string, req ChatRequ
 							toolArgs = p
 						}
 					}
+					displayToolName := resolveDisplayToolName(rawToolName, toolArgs)
 					if strings.EqualFold(state, "ACTIVE") || (stepIdx >= 0 && !emittedToolSteps[stepIdx]) {
 						if stepIdx < 0 || !emittedToolSteps[stepIdx] {
 							if stepIdx >= 0 {
 								emittedToolSteps[stepIdx] = true
 							}
-							if toolName != "" {
-								tr.ToolCalls = append(tr.ToolCalls, toolName)
+							if displayToolName != "" {
+								tr.ToolCalls = append(tr.ToolCalls, displayToolName)
 							}
-							o.send(StreamEvent{Type: "tool_call", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, ToolName: toolName, ToolArgs: toolArgs})
+							o.send(StreamEvent{Type: "tool_call", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, ToolName: displayToolName, ToolArgs: toolArgs})
 						}
 					}
 					if strings.EqualFold(state, "DONE") || strings.EqualFold(state, "ERROR") {
-						resTxt := firstNonEmptyString(su, "error", "output", "tool_result", "text_delta")
-						o.send(StreamEvent{Type: "tool_result", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, ToolName: toolName, Text: resTxt})
+						toolErr := extractToolError(su, ti, strings.EqualFold(state, "ERROR"))
+						resTxt := extractToolOutput(su, ti)
+						if toolErr != "" {
+							if displayToolName != "" && !strings.Contains(toolErr, displayToolName) {
+								lastToolErr = displayToolName + ": " + toolErr
+							} else {
+								lastToolErr = toolErr
+							}
+						}
+						o.send(StreamEvent{
+							Type:           "tool_result",
+							TurnID:         turnID,
+							ConversationID: tr.ConversationID,
+							Model:          tr.Model,
+							ToolName:       displayToolName,
+							Text:           resTxt,
+							Error:          toolErr,
+						})
+						if strings.EqualFold(state, "DONE") && tr.ConversationID != "" && isArtifactWriterTool(rawToolName) {
+							if targetPath := extractToolTargetPath(toolArgs); targetPath != "" {
+								if art, updated := o.registerArtifact(turnID, tr.ConversationID, targetPath); art != nil && (updated || !emittedArtifacts[art.ID]) {
+									emittedArtifacts[art.ID] = true
+									appendUniqueArtifact(tr, art)
+									o.send(StreamEvent{Type: "artifact", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Artifact: art})
+								}
+							}
+						}
 					}
 				default:
 					if td := firstNonEmptyString(su, "text_delta"); td != "" {
@@ -1150,6 +1262,7 @@ func (o *Orchestrator) pumpTurn(ctx context.Context, turnID string, req ChatRequ
 			if tn == "" {
 				tn, _ = obj["tool"].(string)
 			}
+			tn = resolveDisplayToolName(tn, obj["input"])
 			if tn != "" {
 				tr.ToolCalls = append(tr.ToolCalls, tn)
 			}
@@ -1198,6 +1311,15 @@ func (o *Orchestrator) pumpTurn(ctx context.Context, turnID string, req ChatRequ
 				o.send(StreamEvent{Type: "turn_applied", TurnID: turnID, ConversationID: tr.ConversationID, Turn: tr})
 			}
 		}
+	}
+
+	// Sweep conversation brain directory for any Markdown plans/artifacts written during this turn.
+	if tr.ConversationID != "" {
+		o.scanConversationArtifacts(turnID, tr.ConversationID, turnStartedAt, emittedArtifacts, tr)
+	}
+
+	if waitErr == nil && streamErr == "" && !streamedText && !tr.Changed && len(tr.Artifacts) == 0 && lastToolErr != "" {
+		streamErr = "AI 工具调用失败，未能生成回复：" + lastToolErr
 	}
 
 	if tr.Model != "" {
@@ -1315,4 +1437,397 @@ func extractAnyText(obj map[string]any) string {
 func SHA256Hex(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
+}
+
+func resolveDisplayToolName(rawName string, toolArgs any) string {
+	name := strings.TrimSpace(rawName)
+	if !strings.EqualFold(name, "call_mcp_tool") {
+		return name
+	}
+	if m, ok := toolArgs.(map[string]any); ok {
+		for _, k := range []string{"ToolName", "tool_name", "toolName", "name"} {
+			if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	return name
+}
+
+func extractNestedString(v any) string {
+	switch tv := v.(type) {
+	case string:
+		return strings.TrimSpace(tv)
+	case map[string]any:
+		for _, k := range []string{"message", "error", "detail", "reason", "text"} {
+			if s := extractNestedString(tv[k]); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func extractToolError(su, ti map[string]any, isErrState bool) string {
+	for _, k := range []string{"error", "error_message", "status_message"} {
+		if s := extractNestedString(su[k]); s != "" {
+			return s
+		}
+	}
+	if ti != nil {
+		for _, k := range []string{"error", "error_message", "status_message"} {
+			if s := extractNestedString(ti[k]); s != "" {
+				return s
+			}
+		}
+	}
+	if isErrState {
+		if s := extractNestedString(su["message"]); s != "" {
+			return s
+		}
+		if ti != nil {
+			if s := extractNestedString(ti["message"]); s != "" {
+				return s
+			}
+		}
+		return "工具执行失败"
+	}
+	return ""
+}
+
+func extractToolOutput(su, ti map[string]any) string {
+	if s := firstNonEmptyString(su, "output", "tool_result", "text_delta"); s != "" {
+		return s
+	}
+	if ti != nil {
+		for _, k := range []string{"output", "result", "response"} {
+			if s, ok := ti[k].(string); ok && s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func isArtifactWriterTool(rawName string) bool {
+	switch strings.ToLower(strings.TrimSpace(rawName)) {
+	case "write_file", "replace_file_content", "multi_replace_file_content", "edit_file":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractToolTargetPath(toolArgs any) string {
+	m, ok := toolArgs.(map[string]any)
+	if !ok {
+		return ""
+	}
+	for _, k := range []string{"Path", "TargetFile", "path", "file_path", "filePath"} {
+		if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	return ""
+}
+
+func appendUniqueArtifact(tr *TurnRecord, art *ArtifactInfo) {
+	if tr == nil || art == nil {
+		return
+	}
+	cp := *art
+	for i, existing := range tr.Artifacts {
+		if existing != nil && existing.ID == cp.ID {
+			tr.Artifacts[i] = &cp
+			return
+		}
+	}
+	tr.Artifacts = append(tr.Artifacts, &cp)
+}
+
+func isValidConversationID(convID string) bool {
+	if convID == "" || convID == "." || convID == ".." || len(convID) > 128 {
+		return false
+	}
+	for _, r := range convID {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isAllowedArtifactExt(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".md", ".markdown", ".txt":
+		return true
+	default:
+		return false
+	}
+}
+
+// SetBrainBaseDir overrides the base directory scanned for agy conversation artifacts (used in tests).
+func (o *Orchestrator) SetBrainBaseDir(dir string) {
+	o.mu.Lock()
+	o.cfg.BrainBaseDir = strings.TrimSpace(dir)
+	o.mu.Unlock()
+}
+
+func (o *Orchestrator) brainConvDir(convID string) (string, error) {
+	convID = strings.TrimSpace(convID)
+	if !isValidConversationID(convID) {
+		return "", ErrArtifactAccessDenied
+	}
+	o.mu.RLock()
+	base := strings.TrimSpace(o.cfg.BrainBaseDir)
+	o.mu.RUnlock()
+	if base == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || strings.TrimSpace(home) == "" {
+			return "", ErrArtifactAccessDenied
+		}
+		base = filepath.Join(home, ".gemini", "antigravity-cli", "brain")
+	}
+	return filepath.Join(base, convID), nil
+}
+
+func (o *Orchestrator) validateArtifactPath(convID, rawPath string) (string, os.FileInfo, error) {
+	rawPath = strings.TrimSpace(rawPath)
+	if rawPath == "" || !isAllowedArtifactExt(rawPath) {
+		return "", nil, ErrArtifactAccessDenied
+	}
+	cleanTarget := filepath.Clean(rawPath)
+	if !filepath.IsAbs(cleanTarget) {
+		return "", nil, ErrArtifactAccessDenied
+	}
+	convDir, err := o.brainConvDir(convID)
+	if err != nil {
+		return "", nil, err
+	}
+	realConvDir, err := filepath.EvalSymlinks(convDir)
+	if err != nil {
+		return "", nil, ErrArtifactNotFound
+	}
+	realTarget, err := filepath.EvalSymlinks(cleanTarget)
+	if err != nil {
+		return "", nil, ErrArtifactNotFound
+	}
+	if !isAllowedArtifactExt(realTarget) {
+		return "", nil, ErrArtifactAccessDenied
+	}
+	rel, err := filepath.Rel(realConvDir, realTarget)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return "", nil, ErrArtifactAccessDenied
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		if seg == "" || strings.HasPrefix(seg, ".") {
+			return "", nil, ErrArtifactAccessDenied
+		}
+	}
+	st, err := os.Stat(realTarget)
+	if err != nil {
+		return "", nil, ErrArtifactNotFound
+	}
+	if st.IsDir() || !st.Mode().IsRegular() {
+		return "", nil, ErrArtifactAccessDenied
+	}
+	if st.Size() > maxArtifactSizeBytes {
+		return "", nil, ErrArtifactTooLarge
+	}
+	return realTarget, st, nil
+}
+
+func extractMarkdownTitle(data []byte, fallback string) string {
+	for _, ln := range strings.Split(string(data), "\n") {
+		t := strings.TrimSpace(strings.TrimSuffix(ln, "\r"))
+		if strings.HasPrefix(t, "# ") {
+			h := strings.TrimSpace(strings.TrimPrefix(t, "# "))
+			if h != "" {
+				return h
+			}
+		}
+	}
+	return fallback
+}
+
+func classifyArtifactKind(name string) string {
+	low := strings.ToLower(name)
+	switch {
+	case strings.Contains(low, "plan"):
+		return "plan"
+	case strings.Contains(low, "walkthrough"):
+		return "walkthrough"
+	default:
+		return "markdown"
+	}
+}
+
+func canonicalArtifactKey(convID, realPath string) string {
+	p := filepath.Clean(realPath)
+	if runtime.GOOS == "windows" {
+		p = strings.ToLower(p)
+	}
+	return convID + "::" + p
+}
+
+func (o *Orchestrator) registerArtifact(turnID, convID, rawPath string) (*ArtifactInfo, bool) {
+	realTarget, st, err := o.validateArtifactPath(convID, rawPath)
+	if err != nil {
+		return nil, false
+	}
+	f, err := os.Open(realTarget)
+	if err != nil {
+		return nil, false
+	}
+	head, _ := io.ReadAll(io.LimitReader(f, 8192))
+	_ = f.Close()
+
+	name := filepath.Base(realTarget)
+	title := extractMarkdownTitle(head, name)
+	kind := classifyArtifactKind(name)
+	updatedAt := st.ModTime().UTC().Format(time.RFC3339)
+	key := canonicalArtifactKey(convID, realTarget)
+
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if existingID, ok := o.artifactByPath[key]; ok {
+		if entry, exists := o.artifacts[existingID]; exists {
+			changed := entry.info.SizeBytes != st.Size() || entry.info.UpdatedAt != updatedAt || entry.info.Title != title
+			entry.info.TurnID = turnID
+			entry.info.Title = title
+			entry.info.SizeBytes = st.Size()
+			entry.info.UpdatedAt = updatedAt
+			cp := entry.info
+			return &cp, changed
+		}
+	}
+	id := newID("art")
+	info := ArtifactInfo{
+		ID:             id,
+		TurnID:         turnID,
+		ConversationID: convID,
+		Name:           name,
+		Title:          title,
+		Kind:           kind,
+		SizeBytes:      st.Size(),
+		UpdatedAt:      updatedAt,
+	}
+	o.artifacts[id] = &artifactEntry{info: info, absPath: realTarget}
+	o.artifactByPath[key] = id
+	cp := info
+	return &cp, true
+}
+
+func (o *Orchestrator) scanConversationArtifacts(turnID, convID string, turnStartedAt time.Time, emitted map[string]bool, tr *TurnRecord) {
+	convDir, err := o.brainConvDir(convID)
+	if err != nil {
+		return
+	}
+	entries, err := os.ReadDir(convDir)
+	if err != nil {
+		return
+	}
+	cutoff := turnStartedAt.Add(-2 * time.Second)
+	for _, de := range entries {
+		if de.IsDir() || strings.HasPrefix(de.Name(), ".") {
+			continue
+		}
+		if !isAllowedArtifactExt(de.Name()) {
+			continue
+		}
+		fullPath := filepath.Join(convDir, de.Name())
+		st, serr := de.Info()
+		if serr != nil {
+			continue
+		}
+		art, changed := o.registerArtifact(turnID, convID, fullPath)
+		if art == nil {
+			continue
+		}
+		modifiedInTurn := !st.ModTime().Before(cutoff)
+		if (modifiedInTurn || changed) && !emitted[art.ID] {
+			emitted[art.ID] = true
+			appendUniqueArtifact(tr, art)
+			o.send(StreamEvent{
+				Type:           "artifact",
+				TurnID:         turnID,
+				ConversationID: convID,
+				Model:          tr.Model,
+				Artifact:       art,
+			})
+		}
+	}
+}
+
+// GetArtifact safely loads an allowlisted AI artifact by opaque ID after re-validating symlink/boundary/size checks.
+func (o *Orchestrator) GetArtifact(id string) (*ArtifactContent, error) {
+	id = strings.TrimSpace(id)
+	o.mu.RLock()
+	entry, ok := o.artifacts[id]
+	var info ArtifactInfo
+	var absPath string
+	if ok && entry != nil {
+		info = entry.info
+		absPath = entry.absPath
+	}
+	o.mu.RUnlock()
+	if !ok {
+		return nil, ErrArtifactNotFound
+	}
+	realTarget, st, err := o.validateArtifactPath(info.ConversationID, absPath)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(realTarget)
+	if err != nil {
+		return nil, ErrArtifactNotFound
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxArtifactSizeBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxArtifactSizeBytes {
+		return nil, ErrArtifactTooLarge
+	}
+	info.SizeBytes = st.Size()
+	info.UpdatedAt = st.ModTime().UTC().Format(time.RFC3339)
+	info.Title = extractMarkdownTitle(data, info.Name)
+	return &ArtifactContent{
+		ArtifactInfo: info,
+		Content:      string(data),
+	}, nil
+}
+
+// OpenArtifactExternal opens a previously allowlisted AI artifact using the desktop OS default viewer.
+func (o *Orchestrator) OpenArtifactExternal(id string) error {
+	id = strings.TrimSpace(id)
+	o.mu.RLock()
+	entry, ok := o.artifacts[id]
+	var info ArtifactInfo
+	var absPath string
+	if ok && entry != nil {
+		info = entry.info
+		absPath = entry.absPath
+	}
+	o.mu.RUnlock()
+	if !ok {
+		return ErrArtifactNotFound
+	}
+	realTarget, _, err := o.validateArtifactPath(info.ConversationID, absPath)
+	if err != nil {
+		return err
+	}
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		// explorer.exe takes exact literal file path without cmd.exe shell parsing.
+		cmd = exec.Command("explorer.exe", realTarget)
+	case "darwin":
+		cmd = exec.Command("open", realTarget)
+	default:
+		cmd = exec.Command("xdg-open", realTarget)
+	}
+	return cmd.Start()
 }

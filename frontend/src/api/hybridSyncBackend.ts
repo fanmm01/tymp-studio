@@ -1067,6 +1067,8 @@ export class HybridSyncBackend implements StudioBackend {
   public aiAcceptProposal(id: string) { return this.remote.aiAcceptProposal(id); }
   public aiRejectProposal(id: string) { return this.remote.aiRejectProposal(id); }
   public aiRollbackTurn(turnId: string) { return this.remote.aiRollbackTurn(turnId); }
+  public aiGetArtifact(id: string) { return this.remote.aiGetArtifact(id); }
+  public aiOpenArtifactExternal(id: string) { return this.remote.aiOpenArtifactExternal(id); }
 
   public subscribeEvents(handlers: EventHandlers): () => void {
     let disposed = false;

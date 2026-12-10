@@ -2,13 +2,17 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  Copy,
   Download,
+  ExternalLink,
   Eye,
   EyeOff,
+  FileText,
   Lock,
   Mic2,
   Moon,
   Palette,
+  Play,
   RefreshCw,
   Search,
   Settings,
@@ -30,6 +34,7 @@ import {
 import { loadRememberedAccount, saveRememberedAccount } from '../api/serverProfiles';
 import type { Sv2Instance, Sv2PushPlan } from '../api/types';
 import { DesktopCloudSyncModal } from './DesktopCloudSyncModal';
+import { MarkdownView } from './MarkdownView';
 import { ServerPairModal } from './ServerPairModal';
 import { ThemeModal } from './ThemeSwitcher';
 import { useStudioStore } from '../store/studioStore';
@@ -1526,6 +1531,7 @@ const CommandPalette: React.FC<{ onClose: () => void }> = ({ onClose }) => {
       { label: '新建 .tymp 乐谱向导', kbd: '', run: () => st.setModal('new-score') },
       { label: '新增声部 / 段落 (tympTools)', kbd: '', run: () => st.setModal('add-track') },
       { label: '重排拍号与标尺 (tympTools remeter)', kbd: '', run: () => st.setModal('remeter') },
+      { label: '补全 / 对齐节拍指示 (#timestamp:)', kbd: '', run: () => void st.syncTimestampRulersNow() },
       { label: '打开混音台 Mixer', kbd: '', run: () => st.setBottomTab('mixer') },
       { label: '打开简谱矢量预览', kbd: '', run: () => st.setBottomTab('jianpu') },
       { label: '打开诊断面板 Problems', kbd: '', run: () => st.setBottomTab('problems') },
@@ -1754,6 +1760,12 @@ const EditorSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose }) => 
   const setCascadeDelete = useStudioStore((s) => s.setCascadeDeleteNoteAttachments);
   const typingAudition = useStudioStore((s) => s.typingAudition);
   const toggleTypingAudition = useStudioStore((s) => s.toggleTypingAudition);
+  const audioKeepAliveDither = useStudioStore((s) => s.audioKeepAliveDither);
+  const setAudioKeepAliveDither = useStudioStore((s) => s.setAudioKeepAliveDither);
+  const moveCursorOnStop = useStudioStore((s) => s.moveCursorOnStop);
+  const setMoveCursorOnStop = useStudioStore((s) => s.setMoveCursorOnStop);
+  const autoSyncTimestamp = useStudioStore((s) => s.autoSyncTimestamp);
+  const setAutoSyncTimestamp = useStudioStore((s) => s.setAutoSyncTimestamp);
   const shiftTabPreset = useStudioStore((s) => s.shiftTabPreset);
   const setShiftTabPreset = useStudioStore((s) => s.setShiftTabPreset);
   const lyricGapStrategy = useStudioStore((s) => s.lyricGapStrategy);
@@ -1830,6 +1842,33 @@ const EditorSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose }) => 
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12.5 }}>
           <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={moveCursorOnStop}
+              onChange={(e) => setMoveCursorOnStop(e.target.checked)}
+              data-testid="setting-move-cursor-on-stop"
+            />
+            <span>停止播放时将播放光标与编辑光标移至停止位置（再次点停止归零）</span>
+          </label>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={audioKeepAliveDither}
+              onChange={(e) => setAudioKeepAliveDither(e.target.checked)}
+              data-testid="setting-audio-keep-alive"
+            />
+            <span>纯静默区间注入极微弱保活抖动（-87 dB，防止声卡/蓝牙休眠丢音）</span>
+          </label>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={autoSyncTimestamp}
+              onChange={(e) => setAutoSyncTimestamp(e.target.checked)}
+              data-testid="setting-auto-sync-timestamp"
+            />
+            <span>自动补全并按中途换拍同步节拍指示（<code>#timestamp:</code>，仅原地更新不偏移行号）</span>
+          </label>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
             <input type="checkbox" checked={typingAudition} onChange={toggleTypingAudition} />
             <span>键入与修饰音符时即时发声试听</span>
           </label>
@@ -1860,11 +1899,157 @@ const EditorSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose }) => 
   );
 };
 
+const PlanArtifactModal: React.FC = () => {
+  const activeArtifact = useStudioStore((s) => s.activeArtifact);
+  const aiArtifacts = useStudioStore((s) => s.aiArtifacts);
+  const activeTurnId = useStudioStore((s) => s.activeTurnId);
+  const openAiArtifact = useStudioStore((s) => s.openAiArtifact);
+  const closeAiArtifact = useStudioStore((s) => s.closeAiArtifact);
+  const openAiArtifactExternal = useStudioStore((s) => s.openAiArtifactExternal);
+  const executeAiPlan = useStudioStore((s) => s.executeAiPlan);
+  const showToast = useStudioStore((s) => s.showToast);
+
+  if (!activeArtifact) return null;
+  const { info, content, loading, error, source } = activeArtifact;
+  const isDesktop = isWailsDesktop();
+  const canOpenExternal = isDesktop && source !== 'cloud';
+
+  const handleCopy = async () => {
+    if (!content) return;
+    try {
+      await navigator.clipboard.writeText(content);
+      showToast('已复制方案全文到剪贴板', 'success');
+    } catch {
+      showToast('复制失败，请手动选中复制', 'warn');
+    }
+  };
+
+  return (
+    <ModalShell
+      title={
+        <>
+          <FileText size={15} color="var(--accent)" />
+          <span>{info.title || info.name}</span>
+          <span className="badge badge-accent">{info.kind === 'plan' ? 'PLAN' : 'DOC'}</span>
+          {isDesktop && (
+            <span className={`badge ${source === 'cloud' ? 'badge-accent' : 'badge-info'}`}>
+              {source === 'cloud' ? '云端' : '本机'}
+            </span>
+          )}
+        </>
+      }
+      width={780}
+      zIndex={1050}
+      onClose={closeAiArtifact}
+      footer={
+        <>
+          <button
+            type="button"
+            className="btn btn-ghost-border"
+            disabled={loading || !content}
+            onClick={() => void handleCopy()}
+          >
+            <Copy size={13} /> 复制方案
+          </button>
+          {canOpenExternal && (
+            <button
+              type="button"
+              className="btn btn-ghost-border"
+              data-testid="plan-open-external"
+              disabled={loading}
+              onClick={() => void openAiArtifactExternal(info.id)}
+            >
+              <ExternalLink size={13} /> 外部打开
+            </button>
+          )}
+          <div style={{ flex: 1 }} />
+          <button type="button" className="btn" onClick={closeAiArtifact}>
+            关闭
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary"
+            data-testid="plan-execute-btn"
+            disabled={loading || Boolean(error) || Boolean(activeTurnId)}
+            onClick={() => void executeAiPlan(info)}
+          >
+            <Play size={12} /> 按此方案执行（审批确认）
+          </button>
+        </>
+      }
+    >
+      <div
+        data-testid="plan-artifact-modal"
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 10,
+          maxHeight: '66vh',
+          overflowY: 'auto',
+          paddingRight: 4,
+        }}
+      >
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            fontSize: 11,
+            color: 'var(--text-muted)',
+            fontFamily: 'var(--font-mono)',
+            paddingBottom: 6,
+            borderBottom: '1px solid var(--border-subtle)',
+          }}
+        >
+          <span>{info.name}</span>
+          <span>
+            {Math.max(1, Math.round((info.sizeBytes || content.length) / 1024))} KB
+            {info.updatedAt ? ` · ${info.updatedAt.replace('T', ' ').slice(0, 19)}` : ''}
+          </span>
+        </div>
+
+        {loading ? (
+          <div style={{ padding: '24px 0', textAlign: 'center', color: 'var(--text-muted)', fontSize: 12.5 }}>
+            正在安全读取方案文档…
+          </div>
+        ) : error ? (
+          <div
+            style={{
+              padding: 12,
+              borderRadius: 8,
+              background: 'var(--danger-soft)',
+              border: '1px solid var(--danger)',
+              color: 'var(--danger)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              fontSize: 12.5,
+            }}
+          >
+            <span>读取失败：{error}</span>
+            <button type="button" className="btn btn-sm btn-ghost-border" onClick={() => void openAiArtifact(info)}>
+              <RefreshCw size={11} /> 重试
+            </button>
+          </div>
+        ) : (
+          <MarkdownView
+            text={content}
+            artifacts={aiArtifacts}
+            onOpenArtifact={(art) => void openAiArtifact(art)}
+          />
+        )}
+      </div>
+    </ModalShell>
+  );
+};
+
 export const StudioModals: React.FC = () => {
   const modal = useStudioStore((s) => s.modal);
   const setModal = useStudioStore((s) => s.setModal);
   const unsavedPrompt = useStudioStore((s) => s.unsavedPrompt);
   const saveConflict = useStudioStore((s) => s.saveConflict);
+  const activeArtifact = useStudioStore((s) => s.activeArtifact);
   const close = () => setModal(null);
 
   return (
@@ -1881,6 +2066,7 @@ export const StudioModals: React.FC = () => {
       {modal === 'server-pair' && <ServerPairModal onClose={close} />}
       {modal === 'desktop-cloud' && <DesktopCloudSyncModal onClose={close} />}
       {modal === 'theme' && <ThemeModal onClose={close} />}
+      {activeArtifact && <PlanArtifactModal />}
       {unsavedPrompt && <UnsavedGuardModal />}
       {saveConflict && <SaveConflictModal />}
     </>

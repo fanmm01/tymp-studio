@@ -25,6 +25,7 @@ import {
   type ServerProfile,
 } from './serverProfiles';
 import type {
+  AiArtifactContent,
   AiModelsResponse,
   DesktopCloudAiStatus,
   DesktopCloudManifest,
@@ -454,6 +455,8 @@ export const api = {
   aiAcceptProposal: (id: string) => activeBackend().aiAcceptProposal(id),
   aiRejectProposal: (id: string) => activeBackend().aiRejectProposal(id),
   aiRollbackTurn: (turnId: string) => activeBackend().aiRollbackTurn(turnId),
+  aiGetArtifact: (id: string) => activeBackend().aiGetArtifact(id),
+  aiOpenArtifactExternal: (id: string) => activeBackend().aiOpenArtifactExternal(id),
 };
 
 export function subscribeEvents(handlers: EventHandlers): () => void {
@@ -692,6 +695,9 @@ export const desktopCloud = {
     return cloudJSON<TurnRecord>(`/api/v1/cloud/ai/turns/${encodeURIComponent(turnId)}/rollback`, {
       method: 'POST',
     });
+  },
+  aiGetArtifact(id: string): Promise<AiArtifactContent> {
+    return cloudJSON<AiArtifactContent>(`/api/v1/cloud/ai/artifacts/${encodeURIComponent(id)}`);
   },
 };
 

@@ -496,19 +496,25 @@ func GenerateNewScore(spec NewScoreSpec) string {
 		return h + "||" + m + "\n"
 	}
 
-	beatCols := spec.Accu * 4 / spec.BeatType
-	if beatCols < 1 {
-		beatCols = 1
+	mcols := (16 * spec.Beats) / spec.BeatType
+	if mcols < 1 {
+		mcols = 16
+	}
+	beatCols := mcols / spec.Beats
+	if mcols%spec.Beats != 0 || beatCols < 1 {
+		beatCols = spec.Accu * 4 / spec.BeatType
+		if beatCols < 1 {
+			beatCols = 1
+		}
 	}
 	var ruler strings.Builder
 	for m := 0; m < spec.Measures; m++ {
-		for b := 0; b < spec.Beats; b++ {
-			if b == 0 {
+		for c := 0; c < mcols; c++ {
+			if c == 0 {
 				ruler.WriteByte('|')
-			} else {
+			} else if c%beatCols == 0 {
 				ruler.WriteByte('.')
-			}
-			for k := 1; k < beatCols; k++ {
+			} else {
 				ruler.WriteByte(' ')
 			}
 		}

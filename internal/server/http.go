@@ -1446,6 +1446,67 @@ func (s *HTTPServer) routes() {
 		w.WriteHeader(http.StatusNotFound)
 	}))
 
+	s.mux.HandleFunc("/api/v1/ai/artifacts/", s.requireAIAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		usvc, ok := s.scopedService(w, sess)
+		if !ok {
+			return
+		}
+		tail := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/ai/artifacts/"), "/")
+		if tail == "" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		parts := strings.Split(tail, "/")
+		if len(parts) == 1 {
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			art, err := usvc.AI.GetArtifact(parts[0])
+			if err != nil {
+				code := http.StatusInternalServerError
+				switch {
+				case errors.Is(err, ai.ErrArtifactNotFound):
+					code = http.StatusNotFound
+				case errors.Is(err, ai.ErrArtifactAccessDenied):
+					code = http.StatusForbidden
+				case errors.Is(err, ai.ErrArtifactTooLarge):
+					code = http.StatusRequestEntityTooLarge
+				}
+				writeErr(w, code, err)
+				return
+			}
+			writeJSON(w, 200, art)
+			return
+		}
+		if len(parts) == 2 && parts[1] == "open-external" {
+			if !s.svc.Opts.IsDesktop {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			if err := usvc.AI.OpenArtifactExternal(parts[0]); err != nil {
+				code := http.StatusInternalServerError
+				switch {
+				case errors.Is(err, ai.ErrArtifactNotFound):
+					code = http.StatusNotFound
+				case errors.Is(err, ai.ErrArtifactAccessDenied):
+					code = http.StatusForbidden
+				case errors.Is(err, ai.ErrArtifactTooLarge):
+					code = http.StatusRequestEntityTooLarge
+				}
+				writeErr(w, code, err)
+				return
+			}
+			writeJSON(w, 200, map[string]bool{"ok": true})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+
 	// Desktop-only window close-guard endpoints (strictly unavailable / 404 on remote servers)
 	if s.svc.Opts.IsDesktop {
 		s.mux.HandleFunc("/api/v1/desktop/dirty", func(w http.ResponseWriter, r *http.Request) {
@@ -1994,6 +2055,24 @@ func (s *HTTPServer) routes() {
 				return
 			}
 			w.WriteHeader(http.StatusNotFound)
+		})
+
+		s.mux.HandleFunc("/api/v1/cloud/ai/artifacts/", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			id := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/cloud/ai/artifacts/"), "/")
+			if id == "" || strings.Contains(id, "/") {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			art, err := s.svc.Cloud.AIArtifact(r.Context(), id)
+			if err != nil {
+				writeCloudAIErr(w, err)
+				return
+			}
+			writeJSON(w, 200, art)
 		})
 	}
 

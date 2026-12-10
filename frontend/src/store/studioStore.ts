@@ -3,6 +3,7 @@ import { api, desktopCloud, engineController, isWailsDesktop, type ApiError } fr
 import { getNetworkStatus } from '../platform/mobileBridge';
 import { localWorkspace } from '../storage/opfsStore';
 import type {
+  AiArtifactInfo,
   AiModelInfo,
   AiSource,
   AiStreamEvent,
@@ -33,6 +34,7 @@ import {
   type Caret,
   type Transaction,
 } from '../editor/documentModel';
+import { syncTimestampRulers } from '../editor/timestampRuler';
 import { audioEngine } from '../audio/AudioEngine';
 import {
   applyThemeToDocument,
@@ -49,6 +51,11 @@ import {
   type ThemePresetId,
 } from '../themes/themeCatalog';
 
+export interface ChatToolError {
+  toolName: string;
+  error: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'ai';
@@ -59,9 +66,19 @@ export interface ChatMessage {
   text: string;
   thoughts: string[];
   tools: string[];
+  toolErrors?: ChatToolError[];
+  artifacts?: AiArtifactInfo[];
   error?: string;
   pending?: boolean;
   timestamp: string;
+}
+
+export interface ActiveArtifactViewer {
+  loading: boolean;
+  info: AiArtifactInfo;
+  content: string;
+  error: string;
+  source: AiSource;
 }
 
 export type LeftTab = 'files' | 'outline' | 'marks' | 'chords';
@@ -138,6 +155,9 @@ interface StudioState {
   showGhostNotes: boolean;
   showRawSplit: boolean;
   typingAudition: boolean;
+  audioKeepAliveDither: boolean;
+  moveCursorOnStop: boolean;
+  autoSyncTimestamp: boolean;
   cascadeDeleteNoteAttachments: boolean;
   colWidth: number;
   theme: ResolvedTheme;
@@ -184,6 +204,8 @@ interface StudioState {
   messages: ChatMessage[];
   proposals: PatchProposal[];
   turns: TurnRecord[];
+  aiArtifacts: AiArtifactInfo[];
+  activeArtifact: ActiveArtifactViewer | null;
   activeDiffProposalId: string | null;
   activeDiffTurnId: string | null;
 
@@ -238,6 +260,13 @@ interface StudioState {
   toggleGhostNotes: () => void;
   toggleRawSplit: () => void;
   toggleTypingAudition: () => void;
+  setAudioKeepAliveDither: (v: boolean) => void;
+  toggleAudioKeepAliveDither: () => void;
+  setMoveCursorOnStop: (v: boolean) => void;
+  toggleMoveCursorOnStop: () => void;
+  setAutoSyncTimestamp: (v: boolean) => void;
+  toggleAutoSyncTimestamp: () => void;
+  syncTimestampRulersNow: () => Promise<void>;
   setCascadeDeleteNoteAttachments: (v: boolean) => void;
   toggleCascadeDeleteNoteAttachments: () => void;
   setColWidth: (w: number) => void;
@@ -281,6 +310,10 @@ interface StudioState {
   acceptProposal: (id: string) => Promise<void>;
   rejectProposal: (id: string) => Promise<void>;
   rollbackTurn: (turnId: string) => Promise<void>;
+  openAiArtifact: (artifact: AiArtifactInfo) => Promise<void>;
+  closeAiArtifact: () => void;
+  openAiArtifactExternal: (id: string) => Promise<void>;
+  executeAiPlan: (artifact: AiArtifactInfo) => Promise<void>;
   setActiveDiffProposal: (id: string | null) => void;
   setActiveDiffTurn: (turnId: string | null) => void;
   applyExternalReload: (path: string, source: string) => Promise<void>;
@@ -384,22 +417,40 @@ export function __resetStoreInternalTimersForTest() {
 
 const LEGACY_FAKE_AI_MODELS = new Set(['flash', 'flash_lite', 'pro']);
 const CASCADE_DELETE_STORAGE_KEY = 'tymp-cascade-delete-attachments';
-function loadCascadeDeletePref(): boolean {
-  if (typeof localStorage === 'undefined') return true;
+const AUDIO_KEEP_ALIVE_STORAGE_KEY = 'tymp_audio_keep_alive_dither';
+const MOVE_CURSOR_ON_STOP_STORAGE_KEY = 'tymp_move_cursor_on_stop';
+const AUTO_SYNC_TIMESTAMP_STORAGE_KEY = 'tymp_auto_sync_timestamp';
+
+function loadBoolPref(key: string, defaultVal: boolean): boolean {
+  if (typeof localStorage === 'undefined') return defaultVal;
   try {
-    const raw = localStorage.getItem(CASCADE_DELETE_STORAGE_KEY);
+    const raw = localStorage.getItem(key);
     if (raw === '0' || raw === 'false') return false;
-    return true;
+    if (raw === '1' || raw === 'true') return true;
+    return defaultVal;
   } catch {
-    return true;
+    return defaultVal;
   }
 }
-function saveCascadeDeletePref(v: boolean) {
+
+function saveBoolPref(key: string, v: boolean) {
   if (typeof localStorage === 'undefined') return;
   try {
-    localStorage.setItem(CASCADE_DELETE_STORAGE_KEY, v ? '1' : '0');
+    localStorage.setItem(key, v ? '1' : '0');
   } catch { /* ignore storage errors */ }
 }
+
+function loadCascadeDeletePref(): boolean {
+  return loadBoolPref(CASCADE_DELETE_STORAGE_KEY, true);
+}
+function saveCascadeDeletePref(v: boolean) {
+  saveBoolPref(CASCADE_DELETE_STORAGE_KEY, v);
+}
+
+const initialAudioKeepAliveDither = loadBoolPref(AUDIO_KEEP_ALIVE_STORAGE_KEY, true);
+const initialMoveCursorOnStop = loadBoolPref(MOVE_CURSOR_ON_STOP_STORAGE_KEY, true);
+const initialAutoSyncTimestamp = loadBoolPref(AUTO_SYNC_TIMESTAMP_STORAGE_KEY, true);
+audioEngine.setOptions?.({ keepAliveDither: initialAudioKeepAliveDither });
 const AI_SOURCE_STORAGE_KEY = 'tymp-desktop-ai-source';
 
 function loadSavedDesktopAiSource(): { source: AiSource; explicit: boolean } {
@@ -575,6 +626,9 @@ export const useStudioStore = create<StudioState>((set, get) => {
     showGhostNotes: true,
     showRawSplit: false,
     typingAudition: true,
+    audioKeepAliveDither: initialAudioKeepAliveDither,
+    moveCursorOnStop: initialMoveCursorOnStop,
+    autoSyncTimestamp: initialAutoSyncTimestamp,
     cascadeDeleteNoteAttachments: loadCascadeDeletePref(),
     colWidth: 18,
     theme: initialResolvedTheme.resolved,
@@ -618,6 +672,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
     messages: [],
     proposals: [],
     turns: [],
+    aiArtifacts: [],
+    activeArtifact: null,
     activeDiffProposalId: null,
     activeDiffTurnId: null,
 
@@ -1100,11 +1156,20 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
     saveCurrentFile: async (reason = 'manual', opts) => {
       const st = get();
-      const { filePath, content, dirty, savedSha } = st;
+      const { filePath, dirty, savedSha } = st;
       if (!filePath) return false;
       const reqGen = docGeneration;
       const reqPath = filePath;
-      const reqContent = content;
+      let reqContent = st.content;
+      let autoSyncedLines = 0;
+      if (st.autoSyncTimestamp && st.ast && reqContent) {
+        const synced = syncTimestampRulers(reqContent, st.ast, { insertMissing: false });
+        if (synced.changed) {
+          reqContent = synced.text;
+          autoSyncedLines = synced.updatedLines;
+          set({ content: reqContent });
+        }
+      }
       const reqWs = st.system?.workspaceRoot ?? '';
       const mySeq = ++saveSeq;
       try {
@@ -1133,6 +1198,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
         }
         if (stillDirty) {
           get().showToast(`已保存较早版本 ${reqPath}，当前仍有未保存改动`, 'info');
+        } else if (autoSyncedLines > 0) {
+          get().showToast(`已保存 ${reqPath}（自动补全 ${autoSyncedLines} 行节拍指示）`, 'success');
         } else {
           get().showToast(dirty ? `已保存 ${reqPath}` : `${reqPath} 无改动`, 'success');
         }
@@ -1184,10 +1251,15 @@ export const useStudioStore = create<StudioState>((set, get) => {
     applyToolResult: (next, ast, label, nextCaret, expandGroupIdx) => {
       const st = get();
       editVersion++;
+      let finalNext = next;
+      if (st.autoSyncTimestamp && ast) {
+        const synced = syncTimestampRulers(next, ast, { insertMissing: false });
+        if (synced.changed) finalNext = synced.text;
+      }
       const entry: AppliedUndo = {
         label,
         beforeText: st.content,
-        afterText: next,
+        afterText: finalNext,
         prevCaret: st.caret,
         nextCaret: nextCaret ?? st.caret,
       };
@@ -1196,8 +1268,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
           ? st.collapsedGroups.filter((g) => g !== expandGroupIdx)
           : st.collapsedGroups;
       set({
-        content: next,
-        dirty: next !== st.savedContent,
+        content: finalNext,
+        dirty: finalNext !== st.savedContent,
         ast,
         parseError: '',
         undoStack: [...st.undoStack.slice(-199), entry],
@@ -1303,6 +1375,26 @@ export const useStudioStore = create<StudioState>((set, get) => {
         const ast = await api.parseAST(next, false);
         const cur = get();
         if (seq === parseSeq && docGeneration === gen && cur.filePath === targetPath && cur.content === next) {
+          if (cur.autoSyncTimestamp) {
+            const synced = syncTimestampRulers(next, ast, { insertMissing: false });
+            if (synced.changed) {
+              const undoStack = cur.undoStack.length
+                ? [
+                    ...cur.undoStack.slice(0, -1),
+                    { ...cur.undoStack[cur.undoStack.length - 1], afterText: synced.text },
+                  ]
+                : cur.undoStack;
+              set({
+                content: synced.text,
+                dirty: synced.text !== cur.savedContent,
+                undoStack,
+                ast,
+                parseError: '',
+                parseLoading: false,
+              });
+              return ast;
+            }
+          }
           set({ ast, parseError: '', parseLoading: false });
         }
         return ast;
@@ -1407,6 +1499,73 @@ export const useStudioStore = create<StudioState>((set, get) => {
     toggleGhostNotes: () => set((s) => ({ showGhostNotes: !s.showGhostNotes })),
     toggleRawSplit: () => set((s) => ({ showRawSplit: !s.showRawSplit })),
     toggleTypingAudition: () => set((s) => ({ typingAudition: !s.typingAudition })),
+    setAudioKeepAliveDither: (v) => {
+      saveBoolPref(AUDIO_KEEP_ALIVE_STORAGE_KEY, v);
+      audioEngine.setOptions?.({ keepAliveDither: v });
+      set({ audioKeepAliveDither: v });
+    },
+    toggleAudioKeepAliveDither: () => {
+      const next = !get().audioKeepAliveDither;
+      get().setAudioKeepAliveDither(next);
+    },
+    setMoveCursorOnStop: (v) => {
+      saveBoolPref(MOVE_CURSOR_ON_STOP_STORAGE_KEY, v);
+      set({ moveCursorOnStop: v });
+    },
+    toggleMoveCursorOnStop: () => {
+      const next = !get().moveCursorOnStop;
+      get().setMoveCursorOnStop(next);
+    },
+    setAutoSyncTimestamp: (v) => {
+      saveBoolPref(AUTO_SYNC_TIMESTAMP_STORAGE_KEY, v);
+      set({ autoSyncTimestamp: v });
+    },
+    toggleAutoSyncTimestamp: () => {
+      const next = !get().autoSyncTimestamp;
+      get().setAutoSyncTimestamp(next);
+    },
+    syncTimestampRulersNow: async () => {
+      const st = get();
+      if (!st.content || !st.ast) {
+        st.showToast('当前未打开有效乐谱，无法对齐节拍指示', 'warn');
+        return;
+      }
+      const synced = syncTimestampRulers(st.content, st.ast, { insertMissing: true });
+      if (!synced.changed) {
+        st.showToast('所有节拍指示 (#timestamp:) 已对齐最新小节与拍号', 'info');
+        return;
+      }
+      // Shift sparse lyricDrafts voiceLine if manual command inserted missing #timestamp: rows above groups.
+      let nextMeta = st.meta;
+      let nextCaret = st.caret;
+      if (synced.insertedAt1Based.length > 0) {
+        let caretDelta = 0;
+        for (const insLn of synced.insertedAt1Based) {
+          if (st.caret.line >= insLn) caretDelta++;
+        }
+        if (caretDelta > 0) {
+          nextCaret = { ...st.caret, line: st.caret.line + caretDelta };
+        }
+        if (st.meta.lyricDrafts?.length) {
+          const shiftedDrafts = st.meta.lyricDrafts.map((d) => {
+            let delta = 0;
+            for (const insLn of synced.insertedAt1Based) {
+              if (d.voiceLine >= insLn) delta++;
+            }
+            return delta > 0 ? { ...d, voiceLine: d.voiceLine + delta } : d;
+          });
+          nextMeta = { ...st.meta, lyricDrafts: shiftedDrafts };
+          set({ meta: nextMeta });
+          persistMetaDebounced(st.filePath, nextMeta);
+        }
+      }
+      st.setContentRaw(synced.text, '补全/对齐节拍指示 (#timestamp:)', nextCaret);
+      const parts: string[] = [];
+      if (synced.updatedLines > 0) parts.push(`更新 ${synced.updatedLines} 行`);
+      if (synced.insertedLines > 0) parts.push(`补充 ${synced.insertedLines} 行`);
+      if (synced.maxMeasures > 0) parts.push(`覆盖 ${synced.maxMeasures} 小节`);
+      get().showToast(`已对齐节拍指示（${parts.join('，')}，支持 Ctrl+Z 撤销）`, 'success');
+    },
     setCascadeDeleteNoteAttachments: (v) => {
       saveCascadeDeletePref(v);
       set({ cascadeDeleteNoteAttachments: v });
@@ -1507,8 +1666,22 @@ export const useStudioStore = create<StudioState>((set, get) => {
     togglePlay: (fromCol) => {
       const st = get();
       if (st.playing) {
-        audioEngine.stop(true);
-        set({ playing: false });
+        const keepPos = st.moveCursorOnStop;
+        const stopped = audioEngine.stop(true, keepPos);
+        if (keepPos) {
+          const col = Math.max(0, Math.floor(stopped.col));
+          set((s) => ({
+            playing: false,
+            playCol: col,
+            playSec: stopped.sec,
+            caret: { ...s.caret, col },
+            selection: null,
+            selections: [],
+            selectionAnchor: null,
+          }));
+        } else {
+          set({ playing: false });
+        }
         return;
       }
       if (!st.ast) return;
@@ -1518,6 +1691,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         loopEnabled: st.loopEnabled,
         loopRange: st.loopRange,
         metronome: st.metronome,
+        keepAliveDither: st.audioKeepAliveDither,
       });
       const start = fromCol !== undefined ? fromCol : st.playCol > 0 ? st.playCol : st.caret.col;
       const caretVoice = st.ast.voices.find((v) => v.line === st.caret.line);
@@ -1534,7 +1708,22 @@ export const useStudioStore = create<StudioState>((set, get) => {
       );
     },
     stopPlay: () => {
-      audioEngine.stop(false);
+      const st = get();
+      if (st.playing && st.moveCursorOnStop) {
+        const stopped = audioEngine.stop(true, true);
+        const col = Math.max(0, Math.floor(stopped.col));
+        set((s) => ({
+          playing: false,
+          playCol: col,
+          playSec: stopped.sec,
+          caret: { ...s.caret, col },
+          selection: null,
+          selections: [],
+          selectionAnchor: null,
+        }));
+        return;
+      }
+      audioEngine.stop(false, false);
       set({ playing: false, playCol: 0, playSec: 0 });
     },
     seekPlay: (col) => {
@@ -2003,13 +2192,47 @@ export const useStudioStore = create<StudioState>((set, get) => {
           if (ev.type === 'thought' && ev.text) m.thoughts = [...m.thoughts, ev.text];
           else if (ev.type === 'delta' && ev.text) m.text += ev.text;
           else if (ev.type === 'tool_call' && ev.toolName) m.tools = [...m.tools, ev.toolName];
-          else if (ev.type === 'error') {
+          else if (ev.type === 'tool_result' && ev.error) {
+            const prevErrs = m.toolErrors ?? [];
+            m.toolErrors = [...prevErrs, { toolName: ev.toolName || 'tool', error: ev.error }];
+          } else if (ev.type === 'artifact' && ev.artifact) {
+            const taggedArt: AiArtifactInfo = desktop
+              ? { ...ev.artifact, source: ev.artifact.source ?? evSource }
+              : ev.artifact;
+            const prevArts = m.artifacts ?? [];
+            m.artifacts = [...prevArts.filter((a) => a.id !== taggedArt.id), taggedArt];
+          } else if (ev.type === 'error') {
             m.error = ev.error || ev.text || 'AI 错误';
             m.pending = false;
           } else if (ev.type === 'done') {
+            if (ev.turn?.artifacts?.length) {
+              let merged = [...(m.artifacts ?? [])];
+              for (const rawArt of ev.turn.artifacts) {
+                const taggedArt: AiArtifactInfo = desktop
+                  ? { ...rawArt, source: rawArt.source ?? evSource }
+                  : rawArt;
+                merged = [...merged.filter((a) => a.id !== taggedArt.id), taggedArt];
+              }
+              m.artifacts = merged;
+            }
             m.pending = false;
           }
           messages[idx] = m;
+        }
+
+        let aiArtifacts = s.aiArtifacts;
+        const mergeGlobalArtifact = (rawArt: AiArtifactInfo) => {
+          const taggedArt: AiArtifactInfo = desktop
+            ? { ...rawArt, source: rawArt.source ?? evSource }
+            : rawArt;
+          aiArtifacts = [taggedArt, ...aiArtifacts.filter((a) => a.id !== taggedArt.id)];
+        };
+        if (ev.type === 'artifact' && ev.artifact) {
+          mergeGlobalArtifact(ev.artifact);
+        } else if (ev.type === 'done' && ev.turn?.artifacts?.length) {
+          for (const rawArt of ev.turn.artifacts) {
+            mergeGlobalArtifact(rawArt);
+          }
         }
 
         let proposals = s.proposals;
@@ -2062,6 +2285,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
           messages,
           proposals,
           turns,
+          aiArtifacts,
           activeDiffProposalId,
           activeDiffTurnId,
           activeTurnId,
@@ -2187,6 +2411,82 @@ export const useStudioStore = create<StudioState>((set, get) => {
       } catch (e) {
         get().showToast(`回滚失败: ${e instanceof Error ? e.message : String(e)}`, 'danger');
       }
+    },
+
+    openAiArtifact: async (artifact) => {
+      const st = get();
+      const desktop = isWailsDesktop();
+      const source: AiSource = desktop ? (artifact.source ?? st.aiSource) : 'local';
+      set({
+        activeArtifact: {
+          loading: true,
+          info: artifact,
+          content: '',
+          error: '',
+          source,
+        },
+      });
+      try {
+        const res =
+          desktop && source === 'cloud'
+            ? await desktopCloud.aiGetArtifact(artifact.id)
+            : await api.aiGetArtifact(artifact.id);
+        const cur = get().activeArtifact;
+        if (cur && cur.info.id === artifact.id) {
+          set({
+            activeArtifact: {
+              loading: false,
+              info: { ...res, source },
+              content: res.content,
+              error: '',
+              source,
+            },
+          });
+        }
+      } catch (e) {
+        const cur = get().activeArtifact;
+        if (cur && cur.info.id === artifact.id) {
+          set({
+            activeArtifact: {
+              ...cur,
+              loading: false,
+              error: e instanceof Error ? e.message : String(e),
+            },
+          });
+        }
+      }
+    },
+
+    closeAiArtifact: () => {
+      set((s) => ({
+        activeArtifact: null,
+        gridFocusNonce: s.gridFocusNonce + 1,
+      }));
+    },
+
+    openAiArtifactExternal: async (id) => {
+      try {
+        await api.aiOpenArtifactExternal(id);
+        get().showToast('已调用系统默认程序打开方案文档', 'info');
+      } catch (e) {
+        get().showToast(`外部打开失败: ${e instanceof Error ? e.message : String(e)}`, 'danger');
+      }
+    },
+
+    executeAiPlan: async (artifact) => {
+      const st = get();
+      if (st.activeTurnId) {
+        st.showToast('当前有正在执行的 AI 回合，请先等待完成', 'warn');
+        return;
+      }
+      set({
+        permissionMode: 'patch-review',
+        activeArtifact: null,
+        rightTab: 'ai',
+      });
+      await get().sendAiPrompt(
+        `我已审阅并认可方案「${artifact.title || artifact.name}」（${artifact.name}）。请严格按此方案实施修改，并使用 tymp_patch_lines 或 tymp_propose_patch 提交补丁供我 Diff 与试听审批。`
+      );
     },
 
     setActiveDiffProposal: (activeDiffProposalId) => set({ activeDiffProposalId, activeDiffTurnId: null }),

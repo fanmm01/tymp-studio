@@ -132,6 +132,16 @@ function midiToFreq(midi: number): number {
 const COLS_PER_QUARTER = 4; // 1 grid column is always a 1/16 note
 const TICK60_PER_COL = 15;  // 60 tick60 per quarter note = 15 tick60 per 1/16 column
 
+/**
+ * Inaudible (~-87 dB) TPDF keep-alive dither parameters.
+ * Prevents Windows WASAPI, USB DACs, and Bluetooth A2DP stacks from suspending
+ * the output stream during pure-zero silence and clipping the next note onset.
+ */
+export const KEEP_ALIVE_GAIN = 0.000045; // ≈ -86.9 dB (~1.5 LSB of 16-bit PCM, zero DC offset)
+const KEEP_ALIVE_FADE_SEC = 0.01;
+const KEEP_ALIVE_AUDITION_HOLD_MS = 6000;
+const FRESH_WAKE_PREROLL_SEC = 0.035;
+
 export interface NoteTickSpan {
   note: AstNote;
   startTick60: number;
@@ -476,6 +486,14 @@ class TympAudioEngine {
   private noiseBuf: AudioBuffer | null = null;
   private lastProgramByCh = new Map<number, number>();
 
+  // Inaudible keep-alive dither node (routed straight to destination, bypassing masterGain/compressor)
+  private keepAliveEnabled = true;
+  private keepAliveBuf: AudioBuffer | null = null;
+  private keepAliveSrc: AudioBufferSourceNode | null = null;
+  private keepAliveGain: GainNode | null = null;
+  private keepAliveIdleTimer: number | null = null;
+  private keepAliveActive = false;
+
   public getStatus(): { backend: SynthBackend; tier: SoundFontTier; progress: number; error: string } {
     return { backend: this.backend, tier: this.sfTier, progress: this.sfProgress, error: this.sfError };
   }
@@ -692,6 +710,7 @@ class TympAudioEngine {
     loopEnabled?: boolean;
     loopRange?: [number, number];
     metronome?: boolean;
+    keepAliveDither?: boolean;
   }) {
     if (opts.tempoScale !== undefined && opts.tempoScale !== this.tempoScale) {
       if (this.playing && this.ctx) {
@@ -707,6 +726,114 @@ class TympAudioEngine {
       this.loopEndCol = Math.max(opts.loopRange[0] + 4, opts.loopRange[1]);
     }
     if (opts.metronome !== undefined) this.metronome = opts.metronome;
+    if (opts.keepAliveDither !== undefined) {
+      this.keepAliveEnabled = opts.keepAliveDither;
+      if (!opts.keepAliveDither) {
+        this.stopKeepAlive();
+      } else if (this.playing && this.ctx) {
+        this.startKeepAlive(this.ctx);
+      }
+    }
+  }
+
+  public isKeepAliveActive(): boolean {
+    return this.keepAliveActive;
+  }
+
+  private getKeepAliveBuffer(ctx: AudioContext): AudioBuffer {
+    if (this.keepAliveBuf) return this.keepAliveBuf;
+    const sr = Math.max(8000, ctx.sampleRate || 44100);
+    const len = Math.max(4096, Math.floor(sr * 2));
+    const buf = ctx.createBuffer(1, len, sr);
+    const data = buf.getChannelData(0);
+    // Zero-mean TPDF (triangular dither) noise in [-0.5, 0.5]
+    for (let i = 0; i < len; i++) {
+      data[i] = (Math.random() - Math.random()) * 0.5;
+    }
+    this.keepAliveBuf = buf;
+    return buf;
+  }
+
+  /**
+   * Starts or refreshes the inaudible keep-alive stream directly into `ctx.destination`.
+   * Returns `true` when waking from a cold/idle state so callers can add a tiny onset pre-roll.
+   */
+  private startKeepAlive(ctx: AudioContext, holdMs?: number): boolean {
+    if (this.keepAliveIdleTimer !== null) {
+      clearTimeout(this.keepAliveIdleTimer);
+      this.keepAliveIdleTimer = null;
+    }
+    if (!this.keepAliveEnabled) {
+      this.stopKeepAlive();
+      return false;
+    }
+    if (this.keepAliveActive && this.keepAliveSrc && this.keepAliveGain) {
+      if (holdMs && !this.playing) {
+        this.keepAliveIdleTimer = window.setTimeout(() => {
+          this.keepAliveIdleTimer = null;
+          if (!this.playing) this.stopKeepAlive();
+        }, holdMs);
+      }
+      return false;
+    }
+    try {
+      const src = ctx.createBufferSource();
+      src.buffer = this.getKeepAliveBuffer(ctx);
+      src.loop = true;
+      const g = ctx.createGain();
+      const now = ctx.currentTime;
+      g.gain.setValueAtTime(0, now);
+      g.gain.linearRampToValueAtTime(KEEP_ALIVE_GAIN, now + KEEP_ALIVE_FADE_SEC);
+      // Route directly to ctx.destination so it bypasses masterGain and DynamicsCompressor.
+      src.connect(g);
+      g.connect(ctx.destination);
+      src.start(now);
+      this.keepAliveSrc = src;
+      this.keepAliveGain = g;
+      this.keepAliveActive = true;
+      if (holdMs && !this.playing) {
+        this.keepAliveIdleTimer = window.setTimeout(() => {
+          this.keepAliveIdleTimer = null;
+          if (!this.playing) this.stopKeepAlive();
+        }, holdMs);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private stopKeepAlive(immediate = false): void {
+    if (this.keepAliveIdleTimer !== null) {
+      clearTimeout(this.keepAliveIdleTimer);
+      this.keepAliveIdleTimer = null;
+    }
+    const src = this.keepAliveSrc;
+    const g = this.keepAliveGain;
+    this.keepAliveSrc = null;
+    this.keepAliveGain = null;
+    this.keepAliveActive = false;
+    if (!src && !g) return;
+    const ctx = this.ctx;
+    if (ctx && g && src && !immediate) {
+      try {
+        const now = ctx.currentTime;
+        g.gain.cancelScheduledValues(now);
+        g.gain.setValueAtTime(Math.min(KEEP_ALIVE_GAIN, Math.max(0, g.gain.value || KEEP_ALIVE_GAIN)), now);
+        g.gain.linearRampToValueAtTime(0, now + KEEP_ALIVE_FADE_SEC);
+        src.onended = () => {
+          try { src.disconnect(); } catch { /* ignore */ }
+          try { g.disconnect(); } catch { /* ignore */ }
+        };
+        src.stop(now + KEEP_ALIVE_FADE_SEC + 0.005);
+        return;
+      } catch {
+        // fall through to hard stop
+      }
+    }
+    try { src?.stop(); } catch { /* ignore */ }
+    try { src?.disconnect(); } catch { /* ignore */ }
+    try { g?.disconnect(); } catch { /* ignore */ }
   }
 
   private getVoiceMix(voiceIdx: number): { gain: number; pan: number; audible: boolean } {
@@ -724,6 +851,7 @@ class TympAudioEngine {
   public auditionNote(midi: number, program = 0, durationSec = 0.34, vel = 86, isPerc = false) {
     const ctx = this.ensureContext();
     if (!ctx) return;
+    const wasCold = this.startKeepAlive(ctx, KEEP_ALIVE_AUDITION_HOLD_MS);
     if (this.sfSynth) {
       const ch = isPerc ? 9 : 14;
       if (!isPerc && this.lastProgramByCh.get(ch) !== program) {
@@ -738,7 +866,7 @@ class TympAudioEngine {
       this.pendingOffTimers.push(t);
       return;
     }
-    this.triggerWebNote(ctx, ctx.currentTime, durationSec, midi, vel / 127, program, 0, isPerc);
+    this.triggerWebNote(ctx, ctx.currentTime + (wasCold ? 0.015 : 0), durationSec, midi, vel / 127, program, 0, isPerc);
   }
 
   /** Instant chord audition (used in autocomplete Alt+P & chord browser). */
@@ -917,9 +1045,10 @@ class TympAudioEngine {
     onTick: (col: number, sec: number, playing: boolean) => void,
     workIdx = 0
   ) {
-    this.stop(false);
+    this.stop(false, false, true);
     const ctx = this.ensureContext();
     if (!ctx) return;
+    const wasCold = this.startKeepAlive(ctx);
 
     this.activeAst = ast;
     this.activeWorkIdx = workIdx;
@@ -929,7 +1058,7 @@ class TympAudioEngine {
 
     const clampedCol = Math.max(0, Math.min(startCol, this.timeline.totalCols));
     this.scoreStartSec = this.timeline.colToSec(clampedCol);
-    this.ctxStartTime = ctx.currentTime + 0.025;
+    this.ctxStartTime = ctx.currentTime + (wasCold ? FRESH_WAKE_PREROLL_SEC : 0.025);
     this.lastMetroCol = -1;
 
     // Binary search first note >= scoreStartSec
@@ -1071,7 +1200,19 @@ class TympAudioEngine {
     try { this.sfSynth?.stopAll(true); } catch { /* ignore */ }
   }
 
-  public stop(notify = true) {
+  public stop(
+    notify = true,
+    keepPosition = false,
+    preserveKeepAlive = false
+  ): { col: number; sec: number } {
+    const wasPlaying = this.playing;
+    const rawSec = wasPlaying ? this.getCurrentScoreSec() : this.scoreStartSec;
+    const maxSec = this.timeline ? this.timeline.totalSec : rawSec;
+    const stoppedSec = Math.max(0, Math.min(rawSec, maxSec));
+    const stoppedCol = this.timeline
+      ? Math.max(0, Math.min(this.timeline.secToCol(stoppedSec), this.timeline.totalCols))
+      : 0;
+
     this.playing = false;
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
@@ -1082,11 +1223,24 @@ class TympAudioEngine {
       this.schedTimer = null;
     }
     this.silenceAllVoices();
-    this.updateMediaSession(notify ? 'paused' : 'none');
-    if (notify && this.onTickCb && this.timeline) {
-      const col = this.timeline.secToCol(this.scoreStartSec);
-      this.onTickCb(col, this.scoreStartSec, false);
+    if (!preserveKeepAlive) {
+      this.stopKeepAlive();
     }
+    this.updateMediaSession(notify ? 'paused' : 'none');
+
+    if (keepPosition) {
+      this.scoreStartSec = stoppedSec;
+      if (notify && this.onTickCb) {
+        this.onTickCb(stoppedCol, stoppedSec, false);
+      }
+      return { col: stoppedCol, sec: stoppedSec };
+    }
+
+    const startCol = this.timeline ? this.timeline.secToCol(this.scoreStartSec) : 0;
+    if (notify && this.onTickCb && this.timeline) {
+      this.onTickCb(startCol, this.scoreStartSec, false);
+    }
+    return { col: startCol, sec: this.scoreStartSec };
   }
 
   public isPlaying(): boolean {

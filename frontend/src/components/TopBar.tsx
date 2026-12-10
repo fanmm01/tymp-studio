@@ -92,6 +92,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   const playing = useStudioStore((s) => s.playing);
   const playCol = useStudioStore((s) => s.playCol);
   const playSec = useStudioStore((s) => s.playSec);
+  const moveCursorOnStop = useStudioStore((s) => s.moveCursorOnStop);
   const tempoScale = useStudioStore((s) => s.tempoScale);
   const loopEnabled = useStudioStore((s) => s.loopEnabled);
   const metronome = useStudioStore((s) => s.metronome);
@@ -545,7 +546,18 @@ export const TopBar: React.FC<TopBarProps> = ({
         >
           {playing ? <Pause size={14} /> : <Play size={14} />}
         </button>
-        <button className="btn btn-icon btn-sm" onClick={stopPlay} disabled={!playing && playCol === 0} title="停止">
+        <button
+          className="btn btn-icon btn-sm"
+          onClick={stopPlay}
+          disabled={!playing && playCol === 0}
+          title={
+            moveCursorOnStop
+              ? playing
+                ? '停止播放并将播放/编辑光标移至停止位置（再次点击归零）'
+                : '回到第 1 小节起点'
+              : '停止并回到起点'
+          }
+        >
           <Square size={12} />
         </button>
         {!isNarrow && (

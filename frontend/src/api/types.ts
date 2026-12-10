@@ -317,6 +317,22 @@ export interface PatchProposal {
   createdAt: string;
 }
 
+export interface AiArtifactInfo {
+  id: string;
+  turnId: string;
+  conversationId: string;
+  source?: AiSource;
+  name: string;
+  title: string;
+  kind: 'plan' | 'walkthrough' | 'markdown' | string;
+  sizeBytes: number;
+  updatedAt: string;
+}
+
+export interface AiArtifactContent extends AiArtifactInfo {
+  content: string;
+}
+
 export interface TurnRecord {
   turnId: string;
   source?: AiSource;
@@ -335,10 +351,11 @@ export interface TurnRecord {
   changed: boolean;
   rolledBack: boolean;
   toolCalls?: string[];
+  artifacts?: AiArtifactInfo[];
 }
 
 export interface AiStreamEvent {
-  type: 'started' | 'thought' | 'delta' | 'tool_call' | 'tool_result' | 'proposal' | 'turn_applied' | 'done' | 'error';
+  type: 'started' | 'thought' | 'delta' | 'tool_call' | 'tool_result' | 'artifact' | 'proposal' | 'turn_applied' | 'done' | 'error';
   source?: AiSource;
   turnId: string;
   conversationId?: string;
@@ -346,6 +363,7 @@ export interface AiStreamEvent {
   text?: string;
   toolName?: string;
   toolArgs?: unknown;
+  artifact?: AiArtifactInfo;
   proposal?: PatchProposal;
   turn?: TurnRecord;
   error?: string;

@@ -571,6 +571,12 @@ export class LocalWasmBackend implements StudioBackend {
   public async aiRollbackTurn(): Promise<never> {
     throw makeOfflineErr('AI 回滚');
   }
+  public async aiGetArtifact(): Promise<never> {
+    throw makeOfflineErr('AI 方案预览');
+  }
+  public async aiOpenArtifactExternal(): Promise<never> {
+    throw makeOfflineErr('外部打开 AI 方案');
+  }
   public subscribeEvents() {
     return () => {};
   }
