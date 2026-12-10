@@ -6,7 +6,7 @@ export type GridAction =
   | { kind: 'space' }
   | { kind: 'tab'; shift?: boolean }
   | { kind: 'arrow'; dir: 'left' | 'right' | 'up' | 'down'; shift?: boolean }
-  | { kind: 'backspace' }
+  | { kind: 'backspace'; shift?: boolean }
   | { kind: 'delete' }
   | { kind: 'select_all' }
   | { kind: 'clear_selection' }

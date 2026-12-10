@@ -19,6 +19,7 @@ import {
   Redo2,
   Repeat,
   Save,
+  Settings,
   SkipBack,
   Sliders,
   Smartphone,
@@ -387,6 +388,13 @@ export const TopBar: React.FC<TopBarProps> = ({
                 </button>
                 <button
                   className="mobile-menu-tile"
+                  onClick={() => { setOverflowOpen(false); setModal('settings'); }}
+                  data-testid="mobile-settings-tile"
+                >
+                  <Settings size={18} /> 编辑器设置
+                </button>
+                <button
+                  className="mobile-menu-tile"
                   onClick={() => { setOverflowOpen(false); setModal('palette'); }}
                 >
                   <Command size={18} /> 命令面板
@@ -691,6 +699,14 @@ export const TopBar: React.FC<TopBarProps> = ({
             >
               <Palette size={14} />
             </button>
+            <button
+              className="btn btn-icon"
+              onClick={() => setModal('settings')}
+              title="编辑器设置（删音联动、跳拍预设等）"
+              data-testid="topbar-settings-btn"
+            >
+              <Settings size={14} />
+            </button>
             <button className="btn btn-icon" onClick={() => setModal('keymap')} title="快捷键指南">
               <HelpCircle size={14} />
             </button>
@@ -803,6 +819,14 @@ export const TopBar: React.FC<TopBarProps> = ({
                 >
                   <Palette size={13} /> <span>外观主题</span>
                   <span className="desktop-overflow-hint">{getPresetMeta(themePreset).name}</span>
+                </button>
+                <button
+                  type="button"
+                  className="desktop-overflow-item"
+                  onClick={() => { setDesktopOverflowOpen(false); setModal('settings'); }}
+                  data-testid="desktop-overflow-settings"
+                >
+                  <Settings size={13} /> <span>编辑器设置</span>
                 </button>
                 <button
                   type="button"

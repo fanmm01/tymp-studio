@@ -153,7 +153,13 @@ export function getCompletions(params: {
   const { musicText, col, role, scopeId, ast, instruments } = params;
   const before = musicText.slice(0, col);
   const tokMatch = before.match(/([^\s]+)$/);
-  const tok = tokMatch ? tokMatch[1] : '';
+  const rawTok = tokMatch ? tokMatch[1] : '';
+  const lastPipeIdx = rawTok.lastIndexOf('|');
+  const isContiguousPipe =
+    lastPipeIdx >= 0 &&
+    !(lastPipeIdx > 0 && rawTok[lastPipeIdx - 1] === '@') &&
+    !(rawTok.startsWith('*l') && lastPipeIdx <= 3);
+  const tok = isContiguousPipe ? rawTok.slice(lastPipeIdx) : rawTok;
   const items: CompletionItem[] = [];
 
   // 1) @lN line copy & ^±M parallel harmony

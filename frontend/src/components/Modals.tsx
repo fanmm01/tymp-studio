@@ -9,6 +9,7 @@ import {
   Palette,
   RefreshCw,
   Search,
+  Settings,
   ShieldAlert,
   Sun,
   X,
@@ -43,20 +44,33 @@ const ModalShell: React.FC<{
   zIndex?: number;
   footer?: React.ReactNode;
   children: React.ReactNode;
-}> = ({ title, onClose, width = 620, zIndex, footer, children }) => (
-  <div className="modal-backdrop" style={zIndex ? { zIndex } : undefined} onMouseDown={onClose}>
-    <div className="modal-card" style={{ width: `min(${width}px, 96vw)` }} onMouseDown={(e) => e.stopPropagation()}>
-      <div className="modal-header">
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>{title}</span>
-        <button className="btn btn-icon btn-sm" onClick={onClose}>
-          <X size={15} />
-        </button>
+}> = ({ title, onClose, width = 620, zIndex, footer, children }) => {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [onClose]);
+
+  return (
+    <div className="modal-backdrop" style={zIndex ? { zIndex } : undefined} onMouseDown={onClose}>
+      <div className="modal-card" style={{ width: `min(${width}px, 96vw)` }} onMouseDown={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>{title}</span>
+          <button className="btn btn-icon btn-sm" onClick={onClose}>
+            <X size={15} />
+          </button>
+        </div>
+        <div className="modal-body">{children}</div>
+        {footer && <div className="modal-footer">{footer}</div>}
       </div>
-      <div className="modal-body">{children}</div>
-      {footer && <div className="modal-footer">{footer}</div>}
     </div>
-  </div>
-);
+  );
+};
 
 /* ── 1. Login / Register Screen (Multi-user Account + Legacy Admin Secret) ─ */
 export const LoginScreen: React.FC = () => {
@@ -1366,6 +1380,15 @@ const CommandPalette: React.FC<{ onClose: () => void }> = ({ onClose }) => {
       { label: '切换日间 / 夜间模式', kbd: '', run: () => st.toggleTheme() },
       { label: '外观主题：选择配色与日间模式（6 套主题）', kbd: '', run: () => st.setModal('theme') },
       { label: '外观主题：跟随系统深浅色', kbd: '', run: () => st.setThemeMode('system') },
+      { label: '编辑器设置（删音联动清除附加行与歌词 / 跳拍 / 歌词策略）', kbd: '', run: () => st.setModal('settings') },
+      {
+        label: `删音联动清除从属附加行与歌词：${st.cascadeDeleteNoteAttachments ? '当前开 → 关' : '当前关 → 开'}`,
+        kbd: '',
+        run: () => {
+          st.toggleCascadeDeleteNoteAttachments();
+          st.showToast(`删音联动清除从属附加行与歌词已${!st.cascadeDeleteNoteAttachments ? '开启' : '关闭'}`, 'info');
+        },
+      },
       { label: '快捷键指南', kbd: '?', run: () => st.setModal('keymap') },
     ],
     [st]
@@ -1426,7 +1449,8 @@ const KeymapHelpModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
     ['|7/8（组头/和弦/组尾/无=机动行）', '中途改拍号（自动更新小节线、标尺徽章、MusicXML 与 .svp）'],
     ['单击歌词条', '从单击位置起直接逐字内联编辑歌词（支持 IME、*l|"..." 行外记号保护）'],
     ['Alt + ← / →', '逐拍左/右移动；Ctrl + ← / → 逐小节移动（配 Shift 扩选）'],
-    ['Backspace / Delete', '有选区时批量清为空格；无选区退格在全空白拍内智能退回上一拍'],
+    ['Backspace / Delete', '有选区时批量清为空格；无选区退格在全空白拍内智能退回上一拍（默认联动清除从属附加符与歌词）'],
+    ['Shift + Backspace', '退格前移：删除光标左侧 1 列（或选中区）并使后续前移，同步前移裸附加行并保护 |vb 等指令段'],
     ['Insert', '切换 EDIT 记谱模式 ↔ AUX-INS 机动行/歌词插入模式'],
     [". ' * + - ~ (AUX-INS)", '向最近空机动行写入符号（有选区时一键批量施加），满行自动插行并重编号 @lN'],
     ['Backspace / Del (AUX-INS)', '弹出最上方机动符号（支持多选区批量弹出；自动空行自动折叠）'],
@@ -1571,6 +1595,118 @@ const SaveConflictModal: React.FC = () => {
   );
 };
 
+/* ── 8b. Editor Preferences / Settings Modal ────────────────────────────── */
+const EditorSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
+  const cascadeDelete = useStudioStore((s) => s.cascadeDeleteNoteAttachments);
+  const setCascadeDelete = useStudioStore((s) => s.setCascadeDeleteNoteAttachments);
+  const typingAudition = useStudioStore((s) => s.typingAudition);
+  const toggleTypingAudition = useStudioStore((s) => s.toggleTypingAudition);
+  const shiftTabPreset = useStudioStore((s) => s.shiftTabPreset);
+  const setShiftTabPreset = useStudioStore((s) => s.setShiftTabPreset);
+  const lyricGapStrategy = useStudioStore((s) => s.lyricGapStrategy);
+  const setLyricGapStrategy = useStudioStore((s) => s.setLyricGapStrategy);
+  const globalOctaveLock = useStudioStore((s) => s.globalOctaveLock);
+  const toggleGlobalOctaveLock = useStudioStore((s) => s.toggleGlobalOctaveLock);
+  const showGhostNotes = useStudioStore((s) => s.showGhostNotes);
+  const toggleGhostNotes = useStudioStore((s) => s.toggleGhostNotes);
+
+  return (
+    <ModalShell
+      title={<><Settings size={15} color="var(--accent)" /> 编辑器设置</>}
+      width={500}
+      onClose={onClose}
+      footer={
+        <button className="btn btn-primary" onClick={onClose}>
+          完成
+        </button>
+      }
+    >
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }} data-testid="editor-settings-modal">
+        <label
+          style={{
+            display: 'flex',
+            alignItems: 'flex-start',
+            gap: 10,
+            padding: '10px 12px',
+            borderRadius: 8,
+            background: 'var(--bg-panel-alt)',
+            border: '1px solid var(--border-subtle)',
+            cursor: 'pointer',
+          }}
+        >
+          <input
+            type="checkbox"
+            checked={cascadeDelete}
+            onChange={(e) => setCascadeDelete(e.target.checked)}
+            data-testid="setting-cascade-delete"
+            style={{ marginTop: 3 }}
+          />
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <span style={{ fontWeight: 600, fontSize: 13 }}>
+              删除音符时联动删除从属的附加行符号与歌词
+            </span>
+            <span style={{ fontSize: 11.5, color: 'var(--text-muted)', lineHeight: 1.5 }}>
+              默认开启。按 Backspace / Delete / Shift+Backspace 删除直写音符时，同步移除该音符正上/正下方的裸八度/变音符（<code>. &apos; * + - ~</code>）以及对应的歌词音节；<strong>自动保留</strong>速度（<code>|vb</code>）、力度（<code>|sN</code>/<code>|mf</code>）、换拍（<code>|7/8</code>）、固定变音（<code>|@[...]</code>）等非单音从属记号。
+            </span>
+          </div>
+        </label>
+
+        <div className="grid-2">
+          <div className="field">
+            <label>Shift+Tab 跳拍预设</label>
+            <select
+              value={shiftTabPreset}
+              onChange={(e) => setShiftTabPreset(e.target.value as typeof shiftTabPreset)}
+            >
+              <option value="beat-group">跳拍组（2/3 拍）</option>
+              <option value="half-beat">跳半拍</option>
+              <option value="back-tab">退一整拍</option>
+            </select>
+          </div>
+          <div className="field">
+            <label>前置空音填词策略</label>
+            <select
+              value={lyricGapStrategy}
+              onChange={(e) => setLyricGapStrategy(e.target.value as typeof lyricGapStrategy)}
+            >
+              <option value="draft-sidecar">暂存稀疏草稿层（不污染源码）</option>
+              <option value="extend-dash">自动补前置 &apos;-&apos; 延音占位</option>
+            </select>
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12.5 }}>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+            <input type="checkbox" checked={typingAudition} onChange={toggleTypingAudition} />
+            <span>键入与修饰音符时即时发声试听</span>
+          </label>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+            <input type="checkbox" checked={globalOctaveLock} onChange={toggleGlobalOctaveLock} />
+            <span>全局统一八度标尺（所有声部共享相同纵轴刻度）</span>
+          </label>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+            <input type="checkbox" checked={showGhostNotes} onChange={toggleGhostNotes} />
+            <span>显示标记与 <code>@lN</code> 展开的半透明虚影音符</span>
+          </label>
+        </div>
+
+        <div
+          style={{
+            fontSize: 11.5,
+            color: 'var(--text-muted)',
+            padding: '8px 10px',
+            borderRadius: 6,
+            border: '1px dashed var(--border-subtle)',
+            lineHeight: 1.55,
+          }}
+        >
+          提示：EDIT 模式下输入八度/变音后缀会始终优先写入附加行（满时按需新增下附加行或追加上附加行，不再溢写至音符右侧）；单个音符最长延音上限为 2 个完整小节。
+        </div>
+      </div>
+    </ModalShell>
+  );
+};
+
 export const StudioModals: React.FC = () => {
   const modal = useStudioStore((s) => s.modal);
   const setModal = useStudioStore((s) => s.setModal);
@@ -1588,6 +1724,7 @@ export const StudioModals: React.FC = () => {
       {modal === 'elevate' && <ElevateModal onClose={close} />}
       {modal === 'palette' && <CommandPalette onClose={close} />}
       {modal === 'keymap' && <KeymapHelpModal onClose={close} />}
+      {modal === 'settings' && <EditorSettingsModal onClose={close} />}
       {modal === 'server-pair' && <ServerPairModal onClose={close} />}
       {modal === 'desktop-cloud' && <DesktopCloudSyncModal onClose={close} />}
       {modal === 'theme' && <ThemeModal onClose={close} />}

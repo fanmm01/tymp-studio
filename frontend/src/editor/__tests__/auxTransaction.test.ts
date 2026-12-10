@@ -187,12 +187,21 @@ describe('EDIT-mode default aux-suffix routing & movable-do accidentals', () => 
     const lines2 = splitDocLines(applyTransactionText(lines1.join('\n'), tx2!.ops)).lines;
     expect(lines2[0]).toBe("        || -'     ");
 
-    // Case 3: col 1 already occupied by '-' and no 2nd aux row -> returns null (caller falls back to inline write)
+    // Case 3 (v1.1 #5): col 1 already occupied by '-' and no bare below-aux safe/present ->
+    // stacks a new above-aux row instead of returning null / falling back to inline right-of-note!
     const txFull = buildPreferAuxSuffixTx(lines2.join('\n'), 2, 2, 1, "'", ast);
-    expect(txFull).toBeNull();
+    expect(txFull).not.toBeNull();
+    expect(txFull!.insertedRowSide).toBe('above');
+    expect(txFull!.nextVoiceLine).toBe(3);
+    expect(txFull!.nextCaret).toEqual({ line: 3, col: 2 });
+    const lines3 = splitDocLines(applyTransactionText(lines2.join('\n'), txFull!.ops)).lines;
+    expect(lines3.length).toBe(3);
+    expect(lines3[0]).toBe("        || '");
+    expect(lines3[1]).toBe("        || -'     ");
+    expect(lines3[2]).toBe('LV      ||%654    ');
   });
 
-  it('uses second existing free aux row when nearest aux row is occupied or inside pipeSpans, and falls back when none exist', () => {
+  it('uses second existing free aux row when nearest aux row is occupied or inside pipeSpans, and creates new aux row when none exist', () => {
     const doc = [
       '        ||        ',
       '        |||@[3-6-]',
@@ -216,11 +225,18 @@ describe('EDIT-mode default aux-suffix routing & movable-do accidentals', () => 
     expect(out.length).toBe(3);
     expect(out[0]).toBe('        ||-       ');
 
-    // No aux rows at all -> null (inline fallback)
+    // No aux rows at all (v1.1 #5) -> creates a new above-aux row rather than placing inline!
     const noAuxAst = makeAst({
       voices: [{ ...ast.voices[0], auxAboveLines: [] }],
     });
-    expect(buildPreferAuxSuffixTx(doc, 3, 1, 0, '-', noAuxAst)).toBeNull();
+    const txNoAux = buildPreferAuxSuffixTx(doc, 3, 1, 0, '-', noAuxAst);
+    expect(txNoAux).not.toBeNull();
+    expect(txNoAux!.insertedRowSide).toBe('above');
+    expect(txNoAux!.nextVoiceLine).toBe(4);
+    const outNoAux = splitDocLines(applyTransactionText(doc, txNoAux!.ops)).lines;
+    expect(outNoAux.length).toBe(4);
+    expect(outNoAux[2]).toBe('        ||-');
+    expect(outNoAux[3]).toBe('LV      ||6   5   ');
   });
 
   it('protects inline syntactic contexts ({...}, [...], (...), "...", @lN^±M, |dir, standalone stop -)', () => {
@@ -316,8 +332,18 @@ describe('Dual-aux semantic split (octave↑ / accidental↓), spillover & exten
     expect(l2[0]).toBe("        ||'       ");
     expect(l2[2]).toBe('        ||-       ');
 
-    // 3) Both sides full at col 0 -> EDIT returns null (inline fallback)
-    expect(buildPreferAuxSuffixTx(doc2, 2, 1, 0, '-', ast)).toBeNull();
+    // 3) Both sides full at col 0 (v1.1 #5) -> EDIT auto-stacks a new above-aux row instead of writing inline!
+    const txThird = buildPreferAuxSuffixTx(doc2, 2, 1, 0, "'", ast);
+    expect(txThird).not.toBeNull();
+    expect(txThird!.insertedRowSide).toBe('above');
+    expect(txThird!.nextVoiceLine).toBe(3);
+    expect(txThird!.nextCaret).toEqual({ line: 3, col: 1 });
+    const l3 = splitDocLines(applyTransactionText(doc2, txThird!.ops)).lines;
+    expect(l3.length).toBe(5);
+    expect(l3[0]).toBe("        ||'");
+    expect(l3[1]).toBe("        ||'       ");
+    expect(l3[2]).toBe('LV      ||6   5   ');
+    expect(l3[3]).toBe('        ||-       ');
 
     // 4) Mutual spillover: col 4 gets "'" (above) then second "'" spills to below!
     const txOctA = buildPreferAuxSuffixTx(doc2, 2, 5, 4, "'", ast);
@@ -494,5 +520,71 @@ describe('Dual-aux semantic split (octave↑ / accidental↓), spillover & exten
     expect(tplLines2[lvIdx2 - 2].trim()).toBe('||');
     expect(tplLines2[lvIdx2 + 1].trim()).toBe('||');
     expect(tplLines2[lvIdx2 + 2]).toContain('/*lyrics*/');
+  });
+
+  it('v1.1 #1 & #5: legacy 3-row vocal file auto-inserts below-aux when above-aux is full, then stacks above-aux on 3rd suffix, shifting @lN', () => {
+    const legacyDoc = [
+      "        ||'       ",
+      'LV      ||6   5   ',
+      '/*lyr*/ ||啊  哦  ',
+      'HAR     ||@l2^-3  ',
+    ].join('\n');
+    const legacyAst = makeAst({
+      rows: [
+        { line: 1, role: 'aux', headLen: 8, groupIdx: 0, voiceIdx: -1, ownerVoiceIdx: 0, pipeSpans: [] },
+        { line: 2, role: 'numeric', headLen: 8, groupIdx: 0, voiceIdx: 0, ownerVoiceIdx: 0, pipeSpans: [] },
+        { line: 3, role: 'lyric', headLen: 8, groupIdx: 0, voiceIdx: -1, ownerVoiceIdx: 0, pipeSpans: [] },
+        { line: 4, role: 'numeric', headLen: 8, groupIdx: 0, voiceIdx: 1, ownerVoiceIdx: 1, pipeSpans: [] },
+      ],
+      voices: [
+        {
+          index: 0, id: 'LV', protoId: '', nameEn: 'Voice', nameZh: '主唱',
+          line: 2, groupIdx: 0, workIdx: 0, isMelody: true, isHarmony: false, isAccomp: false,
+          program: 1, kind: 0, unpitched: 0, clef: 'G', transpose: 0, octaveBase: 4,
+          auxAboveLines: [1], auxBelowLines: [], lyricLines: [3], notes: [],
+        },
+      ],
+    });
+
+    // Step 1: above-aux L1 col 0 already holds "'" -> typing "-" in EDIT mode inserts bare below-aux at L3!
+    const txBelow = buildPreferAuxSuffixTx(legacyDoc, 2, 1, 0, '-', legacyAst);
+    expect(txBelow).not.toBeNull();
+    expect(txBelow!.auxSide).toBe('below');
+    expect(txBelow!.insertedRowSide).toBe('below');
+    expect(txBelow!.insertedAt).toBe(3);
+    expect(txBelow!.nextVoiceLine).toBe(2);
+    expect(txBelow!.nextCaret).toEqual({ line: 2, col: 1 });
+    const docAfterBelow = applyTransactionText(legacyDoc, txBelow!.ops);
+    const linesAfterBelow = splitDocLines(docAfterBelow).lines;
+    expect(linesAfterBelow.length).toBe(5);
+    expect(linesAfterBelow[0]).toBe("        ||'       ");
+    expect(linesAfterBelow[1]).toBe('LV      ||6   5   ');
+    expect(linesAfterBelow[2]).toBe('        ||-');
+    expect(linesAfterBelow[3]).toBe('/*lyr*/ ||啊  哦  ');
+    expect(linesAfterBelow[4]).toBe('HAR     ||@l2^-3  ');
+
+    // Step 2: now both L1 (above) and L3 (below) are occupied at col 0 -> 3rd suffix "'" stacks a new above-aux at L1 & shifts @l2 -> @l3!
+    const astAfterBelow = makeAst({
+      rows: [
+        { line: 1, role: 'aux', headLen: 8, groupIdx: 0, voiceIdx: -1, ownerVoiceIdx: 0, pipeSpans: [] },
+        { line: 2, role: 'numeric', headLen: 8, groupIdx: 0, voiceIdx: 0, ownerVoiceIdx: 0, pipeSpans: [] },
+        { line: 3, role: 'aux', headLen: 8, groupIdx: 0, voiceIdx: -1, ownerVoiceIdx: 0, pipeSpans: [] },
+        { line: 4, role: 'lyric', headLen: 8, groupIdx: 0, voiceIdx: -1, ownerVoiceIdx: 0, pipeSpans: [] },
+        { line: 5, role: 'numeric', headLen: 8, groupIdx: 0, voiceIdx: 1, ownerVoiceIdx: 1, pipeSpans: [] },
+      ],
+      voices: [{ ...legacyAst.voices[0], auxBelowLines: [3], lyricLines: [4] }],
+    });
+    const txAbove2 = buildPreferAuxSuffixTx(docAfterBelow, 2, 1, 0, "'", astAfterBelow);
+    expect(txAbove2).not.toBeNull();
+    expect(txAbove2!.insertedRowSide).toBe('above');
+    expect(txAbove2!.nextVoiceLine).toBe(3);
+    expect(txAbove2!.nextCaret).toEqual({ line: 3, col: 1 });
+    const linesAfterAbove2 = splitDocLines(applyTransactionText(docAfterBelow, txAbove2!.ops)).lines;
+    expect(linesAfterAbove2.length).toBe(6);
+    expect(linesAfterAbove2[0]).toBe("        ||'");
+    expect(linesAfterAbove2[1]).toBe("        ||'       ");
+    expect(linesAfterAbove2[2]).toBe('LV      ||6   5   ');
+    expect(linesAfterAbove2[3]).toBe('        ||-');
+    expect(linesAfterAbove2[5]).toBe('HAR     ||@l3^-3  ');
   });
 });

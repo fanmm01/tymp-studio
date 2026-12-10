@@ -431,3 +431,282 @@ func TestBelowAuxRowDecouplingCopyAndExtraAboveAux(t *testing.T) {
 		t.Fatalf("add-group -above 2 expected >=6 empty slots across 2 groups, got %d", len(vg))
 	}
 }
+
+func TestV11TwoMeasureMaxNoteSustain(t *testing.T) {
+	eng := engine.New("../../core")
+	defer eng.Close()
+	ctx := context.Background()
+
+	// 1) 4/4 (mcols=16): note at C0 followed by next note at C64 (4 measures gap) -> capped at 32 cols!
+	//    Also verify rest '0' spanning 4 measures (64 cols) & looping mark 'X' spanning 4 measures are NOT truncated!
+	//    And single-shot mark 'R' spanning 4 measures IS capped at 32 cols; %123 tuplet extn is also capped!
+	pad63 := strings.Repeat(" ", 63)
+	score44 := strings.Join([]string{
+		"Two Measure Cap by QA",
+		"{ |4/4 |=C |vb120 }|| X&r\"1_3_5_3_\" R&r\"{135}\"",
+		"chords:            ||C",
+		"/*LV*/ >4          ||1" + pad63 + "2",
+		"/*H1*/ >4          ||0" + pad63 + "3",
+		"/*H2*/ >4          ||%123" + strings.Repeat(" ", 60) + "4",
+		"*PNO1<Piano$1 >4   ||X" + pad63 + "5",
+		"*PAD1<Pad$89 >4    ||R" + pad63 + "6",
+		"}||",
+		"",
+	}, "\n")
+
+	raw, err := eng.ParseAST(ctx, score44, false)
+	if err != nil {
+		t.Fatalf("ParseAST 4/4 failed: %v", err)
+	}
+	var ast struct {
+		Voices []struct {
+			ID    string `json:"id"`
+			Notes []struct {
+				Col     int  `json:"col"`
+				Dur     int  `json:"dur"`
+				IsRest  bool `json:"isRest"`
+				IsChord bool `json:"isChord"`
+				TieStop bool `json:"tieStop"`
+			} `json:"notes"`
+		} `json:"voices"`
+	}
+	if err := json.Unmarshal(raw, &ast); err != nil {
+		t.Fatalf("invalid AST JSON: %v", err)
+	}
+	if len(ast.Voices) != 5 {
+		t.Fatalf("expected 5 voices, got %d", len(ast.Voices))
+	}
+	// Voice 0 (LV): note at C0 capped at 32 (2 full 4/4 measures), not 64
+	if ast.Voices[0].Notes[0].Dur != 32 {
+		t.Fatalf("4/4 single note dur = %d, want 32 (2 full measures)", ast.Voices[0].Notes[0].Dur)
+	}
+	// Voice 1 (H1): rest '0' at C0 must remain 64 (rests are NOT capped!)
+	if !ast.Voices[1].Notes[0].IsRest || ast.Voices[1].Notes[0].Dur != 64 {
+		t.Fatalf("4/4 rest must NOT be capped, got %+v", ast.Voices[1].Notes[0])
+	}
+	// Voice 2 (H2): %123 tuplet last note extension piece must be capped (<= 31 cols so total <= 32)
+	var extDur int
+	for _, n := range ast.Voices[2].Notes {
+		if n.Col == 4 && n.TieStop {
+			extDur = n.Dur
+		}
+	}
+	if extDur <= 0 || extDur > 31 {
+		t.Fatalf("%%123 tuplet extn dur = %d, want in [1..31] (capped at 2 full measures)", extDur)
+	}
+	// Voice 3 (PNO1): looping mark X across 64 cols emits 8 notes (every 8 cols across all 4 measures)
+	if len(ast.Voices[3].Notes) < 10 {
+		t.Fatalf("looping mark X must keep full 4-measure span, got only %d notes", len(ast.Voices[3].Notes))
+	}
+	// Voice 4 (PAD1): single-shot chord mark R at C0 capped at 32 cols
+	if ast.Voices[4].Notes[0].Dur != 32 {
+		t.Fatalf("single-shot mark R dur = %d, want 32", ast.Voices[4].Notes[0].Dur)
+	}
+
+	// Verify MusicXML export automatically inserts <rest> for the capped gap and has valid measure durations
+	tmp := t.TempDir()
+	srcPath := filepath.Join(tmp, "cap44.tymp")
+	xmlPath := filepath.Join(tmp, "cap44.musicxml")
+	if err := os.WriteFile(srcPath, []byte(score44), 0o644); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	if _, err := eng.ExportMusicXML(ctx, srcPath, xmlPath, false, false, false); err != nil {
+		t.Fatalf("ExportMusicXML failed: %v", err)
+	}
+	xmlData, err := os.ReadFile(xmlPath)
+	if err != nil {
+		t.Fatalf("read xml failed: %v", err)
+	}
+	if !strings.Contains(string(xmlData), "<rest") {
+		t.Fatalf("expected MusicXML to emit automatic <rest> for gap after 2-measure sustain cap")
+	}
+
+	// 2) 3/4 (mcols=12): max sustain = 24 cols; mid-score 4/4 (M1=16) -> |3/4 at C16 (M2=12, M3=12):
+	//    note at C0 -> 16 + 12 = 28 cols; note at C8 (off=8 in 4/4) -> 8 + 12 + 6 = 26 cols!
+	score34 := strings.Join([]string{
+		"Meter Cap by QA",
+		"{ |3/4 |=C |vb120 }||",
+		"/*LV*/ >4          ||1" + strings.Repeat(" ", 47) + "2",
+		"}||",
+		"",
+	}, "\n")
+	raw34, err := eng.ParseAST(ctx, score34, false)
+	if err != nil {
+		t.Fatalf("ParseAST 3/4 failed: %v", err)
+	}
+	var ast34 struct {
+		Voices []struct {
+			Notes []struct {
+				Dur int `json:"dur"`
+			} `json:"notes"`
+		} `json:"voices"`
+	}
+	if err := json.Unmarshal(raw34, &ast34); err != nil {
+		t.Fatalf("unmarshal 3/4 failed: %v", err)
+	}
+	if ast34.Voices[0].Notes[0].Dur != 24 {
+		t.Fatalf("3/4 single note dur = %d, want 24 (2 full 3/4 measures)", ast34.Voices[0].Notes[0].Dur)
+	}
+
+	scoreMix := strings.Join([]string{
+		"Mix Meter Cap by QA",
+		"{ |4/4 |=C |vb120 }||" + strings.Repeat(" ", 16) + "|3/4",
+		"/*LV*/ >4          ||1" + strings.Repeat(" ", 51) + "2",
+		"/*H1*/ >4          ||" + strings.Repeat(" ", 8) + "3" + strings.Repeat(" ", 43) + "4",
+		"}||",
+		"",
+	}, "\n")
+	rawMix, err := eng.ParseAST(ctx, scoreMix, false)
+	if err != nil {
+		t.Fatalf("ParseAST mix meter failed: %v", err)
+	}
+	var astMix struct {
+		Voices []struct {
+			Notes []struct {
+				Dur int `json:"dur"`
+			} `json:"notes"`
+		} `json:"voices"`
+	}
+	if err := json.Unmarshal(rawMix, &astMix); err != nil {
+		t.Fatalf("unmarshal mix meter failed: %v", err)
+	}
+	if astMix.Voices[0].Notes[0].Dur != 28 {
+		t.Fatalf("4/4->3/4 note at C0 dur = %d, want 28 (16+12)", astMix.Voices[0].Notes[0].Dur)
+	}
+	if astMix.Voices[1].Notes[0].Dur != 26 {
+		t.Fatalf("4/4->3/4 note at C8 dur = %d, want 26 (8+12+6)", astMix.Voices[1].Notes[0].Dur)
+	}
+}
+
+func TestV11ContiguousPipeDirectivesWithoutSpaces(t *testing.T) {
+	eng := engine.New("../../core")
+	defer eng.Close()
+	ctx := context.Background()
+
+	// Contiguous | directives with NO spaces in:
+	// - group head { |4/4|=G|vb132|s7 }
+	// - group head music: |7/8|vb144|s8 (starting at col 16)
+	// - chord row: Am|3/4|vb96|s5 (starting at col 30 -> |3/4 at col 32, |vb96 at col 36, |s5 at col 41)
+	// - aux row: |mp|vb128|@[3-6-]|>5|s7 (letters flanking '|' must NOT drop |vb128!)
+	// - lyric row: *l|"一二三"|mf|rit.
+	// - group tail: }|s3|vr
+	score := strings.Join([]string{
+		"Contiguous Pipe by QA",
+		"{ |4/4|=G|vb132|s7 }||" + strings.Repeat(" ", 16) + "|7/8|vb144|s8",
+		"chords:             ||C               " + strings.Repeat(" ", 14) + "Am|3/4|vb96|s5",
+		"                    |||mp|vb128|@[3-6-]|>5|s7",
+		"/*LV*/ >4           ||1   2   3   4   5   6   7   1   2   3",
+		"/*lyrics*/          ||*l|\"一二三四五六七八九十\"|mf|rit.",
+		"}|s3|vr             ||",
+		"",
+	}, "\n")
+
+	raw, err := eng.ParseAST(ctx, score, false)
+	if err != nil {
+		t.Fatalf("ParseAST contiguous pipe failed: %v", err)
+	}
+	var ast struct {
+		TimeSegs []struct {
+			StartCol int     `json:"startCol"`
+			Beats    int     `json:"beats"`
+			BeatType int     `json:"beatType"`
+			Fifths   int     `json:"fifths"`
+			Tempo    float64 `json:"tempo"`
+		} `json:"timeSegs"`
+		Directions []struct {
+			Col   int     `json:"col"`
+			Kind  string  `json:"kind"`
+			Text  string  `json:"text"`
+			Tempo float64 `json:"tempo"`
+			Level int     `json:"level"`
+		} `json:"directions"`
+		Voices []struct {
+			Notes []struct {
+				Col    int    `json:"col"`
+				Step   string `json:"step"`
+				Alter  int    `json:"alter"`
+				Octave int    `json:"octave"`
+				Degree int    `json:"degree"`
+			} `json:"notes"`
+		} `json:"voices"`
+	}
+	if err := json.Unmarshal(raw, &ast); err != nil {
+		t.Fatalf("unmarshal AST failed: %v", err)
+	}
+
+	// Verify group head { |4/4|=G|vb132|s7 } parsed all 4 contiguous tokens!
+	if len(ast.TimeSegs) < 3 {
+		t.Fatalf("expected >= 3 timeSegs (4/4, 7/8, 3/4), got %d: %+v", len(ast.TimeSegs), ast.TimeSegs)
+	}
+	s0 := ast.TimeSegs[0]
+	if s0.Beats != 4 || s0.BeatType != 4 || s0.Fifths != 1 || s0.Tempo != 132 {
+		t.Fatalf("group head contiguous |4/4|=G|vb132 mismatch: got %+v", s0)
+	}
+	// Verify mid-score |7/8 at col 16 and |3/4 at col 32
+	if ast.TimeSegs[1].StartCol != 16 || ast.TimeSegs[1].Beats != 7 || ast.TimeSegs[1].BeatType != 8 {
+		t.Fatalf("expected |7/8 at col 16, got %+v", ast.TimeSegs[1])
+	}
+	if ast.TimeSegs[2].StartCol != 32 || ast.TimeSegs[2].Beats != 3 || ast.TimeSegs[2].BeatType != 4 {
+		t.Fatalf("expected |3/4 at col 32, got %+v", ast.TimeSegs[2])
+	}
+
+	// Verify directions include contiguous |vb144@20, |vb96@36, |vb128@3 (from |mp|vb128!), |mf, |rit., |s3, |vr
+	hasTempo := func(col int, bpm float64) bool {
+		for _, d := range ast.Directions {
+			if d.Kind == "tempo" && d.Col == col && d.Tempo == bpm {
+				return true
+			}
+		}
+		return false
+	}
+	hasDyn := func(col int, lvl int) bool {
+		for _, d := range ast.Directions {
+			if d.Kind == "dynamic" && d.Col == col && d.Level == lvl {
+				return true
+			}
+		}
+		return false
+	}
+	hasWord := func(txt string) bool {
+		for _, d := range ast.Directions {
+			if d.Kind == "words" && d.Text == txt {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasTempo(20, 144) {
+		t.Fatalf("missing contiguous |vb144@20 from |7/8|vb144|s8; dirs=%+v", ast.Directions)
+	}
+	if !hasTempo(36, 96) {
+		t.Fatalf("missing contiguous |vb96@36 from Am|3/4|vb96|s5; dirs=%+v", ast.Directions)
+	}
+	if !hasTempo(3, 128) {
+		t.Fatalf("missing contiguous |vb128@3 from |mp|vb128|... (flanked_by_letters regression!); dirs=%+v", ast.Directions)
+	}
+	if !hasDyn(0, 7) || !hasDyn(26, 8) || !hasDyn(0, 5) || !hasDyn(0, 3) {
+		t.Fatalf("missing contiguous dynamic levels (s7@0, s8@26, mp@0, s3@0); dirs=%+v", ast.Directions)
+	}
+	if !hasWord("rit.") || !hasWord("A tempo") {
+		t.Fatalf("missing contiguous |rit. or |vr ('A tempo'); dirs=%+v", ast.Directions)
+	}
+
+	// Verify aux row |@[3-6-] and |>5| inside |mp|vb128|@[3-6-]|>5|s7 affected notes at col >= 16:
+	// In G major: degree 3 = B (with 3- -> Bb, alter=-1), degree 6 = E (with 6- -> Eb, alter=-1), |>5| sets octave 5!
+	if len(ast.Voices) != 1 || len(ast.Voices[0].Notes) < 7 {
+		t.Fatalf("unexpected voices/notes: %+v", ast.Voices)
+	}
+	nAt20 := ast.Voices[0].Notes[5] // degree 6 at col 20 (after |@[3-6-] at col 9 and |>5| at col 17)
+	if nAt20.Degree != 6 || nAt20.Step != "E" || nAt20.Alter != -1 || nAt20.Octave != 5 {
+		t.Fatalf("expected contiguous |@[3-6-]|>5| to make degree 6 at C20 Eb5, got %+v", nAt20)
+	}
+
+	// Verify tympTools remeter cleanly replaces |4/4 inside contiguous { |4/4|=G|vb132|s7 }||
+	remetered, _, err := eng.RunToolOnText(ctx, score, "remeter", "1", "3/4")
+	if err != nil {
+		t.Fatalf("tympTools remeter on contiguous pipe head failed: %v", err)
+	}
+	if !strings.Contains(remetered, "|3/4|=G|vb132|s7") {
+		t.Fatalf("expected remeter to preserve contiguous |=G|vb132|s7, got:\n%s", remetered)
+	}
+}

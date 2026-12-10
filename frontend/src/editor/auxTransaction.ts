@@ -233,12 +233,23 @@ export function resolveEditSuffixTargetCol(
   return -1;
 }
 
+export interface PreferAuxSuffixResult extends Transaction {
+  auxSide: 'above' | 'below';
+  insertedRowSide?: 'above' | 'below';
+  insertedAt?: number;
+  nextVoiceLine: number;
+}
+
 /**
- * EDIT-mode default suffix routing with semantic split & mutual spillover:
- * - Octave symbols (`'`, `*`, `.`): searches existing `auxAboveLines` first, then bare-capable `auxBelowLines`.
- * - Accidental symbols (`+`, `-`, `~`): searches bare-capable `auxBelowLines` first, then `auxAboveLines`.
- * Writes `sym` into the first free existing cell (outside `pipeSpans`) without creating a new line,
- * shifting `@lN`, or advancing `caretCol`. Returns `null` when all existing candidate rows are occupied.
+ * EDIT-mode default suffix routing (v1.1: never falls back to inline right-of-note write):
+ * 1. Semantic split & mutual spillover across existing free candidate aux rows:
+ *    - Octave symbols (`'`, `*`, `.`): `auxAboveLines` first, then bare-capable `auxBelowLines`.
+ *    - Accidental symbols (`+`, `-`, `~`): bare-capable `auxBelowLines` first, then `auxAboveLines`.
+ * 2. When all existing candidate aux rows are occupied/inside `pipeSpans` (or none exist yet):
+ *    - If `canVoiceHaveBareBelowAux(ast, voice)` and no bare below-aux row exists yet (e.g. legacy
+ *      3-row vocal score), atomically inserts a bare below-aux row at `voiceLine + 1` and shifts `@lN`.
+ *    - Otherwise atomically stacks a new blank `||`-aligned above-aux row (reusing the v1.0 extensible
+ *      above-aux row mechanism), shifts `@lN`, and shifts `nextCaret.line` / `nextVoiceLine` by `+1`.
  */
 export function buildPreferAuxSuffixTx(
   text: string,
@@ -247,12 +258,11 @@ export function buildPreferAuxSuffixTx(
   targetCol: number,
   sym: AuxSym,
   ast: AstResponse
-): (Transaction & { auxSide: 'above' | 'below' }) | null {
+): PreferAuxSuffixResult | null {
   if (targetCol < 0) return null;
   const voice = ast.voices.find((v) => v.line === voiceLine);
   if (!voice) return null;
   const candidates = orderedCandidateAuxLines(ast, voice, sym);
-  if (candidates.length === 0) return null;
 
   const { lines } = splitDocLines(text);
   const headWidth = ast.headWidth > 0 ? ast.headWidth : detectHeadWidth(lines);
@@ -266,14 +276,48 @@ export function buildPreferAuxSuffixTx(
       break;
     }
   }
-  if (!chosen) return null;
+  if (chosen) {
+    return {
+      label: `Suffix '${sym}' -> ${chosen.side} aux L${chosen.line}:${targetCol}`,
+      ops: [{ kind: 'set_music_char', line: chosen.line, col: targetCol, char: sym, headWidth }],
+      prevCaret: { line: voiceLine, col: caretCol },
+      nextCaret: { line: voiceLine, col: caretCol },
+      auxSide: chosen.side,
+      nextVoiceLine: voiceLine,
+    };
+  }
+
+  // All existing candidate aux rows occupied (or missing): insert a new aux row instead of writing inline!
+  const aboveLines = voice.auxAboveLines ?? [];
+  const bareBelow = (voice.auxBelowLines ?? []).filter((ln) => isBareBelowAuxLine(ast, voice, ln));
+  const canInsertBelow = canVoiceHaveBareBelowAux(ast, voice) && bareBelow.length === 0;
+  const hasBars = lines.some((l) => l.includes('||'));
+  const blankRow = hasBars ? ' '.repeat(headWidth) + '||' : '';
+
+  const insertedSide: 'above' | 'below' = canInsertBelow ? 'below' : 'above';
+  const insertedAt = canInsertBelow
+    ? voiceLine + 1
+    : aboveLines.length > 0
+      ? Math.min(...aboveLines)
+      : voiceLine;
+  const nextVoiceLine = canInsertBelow ? voiceLine : voiceLine + 1;
+
+  const ops: DocOp[] = [
+    ...buildLineRefShiftOps(lines, insertedAt, +1),
+    { kind: 'insert_line', line: insertedAt, text: blankRow },
+    { kind: 'set_music_char', line: insertedAt, col: targetCol, char: sym, headWidth },
+  ];
 
   return {
-    label: `Suffix '${sym}' -> ${chosen.side} aux L${chosen.line}:${targetCol}`,
-    ops: [{ kind: 'set_music_char', line: chosen.line, col: targetCol, char: sym, headWidth }],
+    label: `Suffix '${sym}' -> new ${insertedSide} aux L${insertedAt}:${targetCol}`,
+    ops,
     prevCaret: { line: voiceLine, col: caretCol },
-    nextCaret: { line: voiceLine, col: caretCol },
-    auxSide: chosen.side,
+    nextCaret: { line: nextVoiceLine, col: caretCol },
+    autoCreatedAuxLine: insertedAt,
+    auxSide: insertedSide,
+    insertedRowSide: insertedSide,
+    insertedAt,
+    nextVoiceLine,
   };
 }
 

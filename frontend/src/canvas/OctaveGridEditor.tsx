@@ -42,6 +42,7 @@ import {
   resolveGridPastePayload,
   TYMP_BUNDLE_MIME,
 } from '../editor/clipboardPaste';
+import { buildGridDeleteTx } from '../editor/deleteTransaction';
 import {
   detectHeadWidth,
   musicOfLine,
@@ -1288,7 +1289,6 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
 
       // Group chord stem connectors by exact onset tick (prevents bogus stems across sequential tuplet notes!)
       const onsetYs = new Map<number, { gx: number; ys: number[] }>();
-      const defaultAccu = ast.timeSegs?.[0]?.accu > 0 ? ast.timeSegs[0].accu : 4;
 
       const isFractionalGrouped = (n: AstNote): boolean => n.grpId > 0 && (n.tmActual > 0 || n.durDen > 1);
       const noteGeo = (n: AstNote): { nx: number; nw: number; startCol: number; endCol: number } => {
@@ -1301,7 +1301,9 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           return { nx, nw, startCol, endCol };
         }
         const nx = GUTTER_W + n.col * colWidth - scrollX;
-        const colsDur = Math.max(0.45, (n.dur / 60) * defaultAccu);
+        const colsDur = sp
+          ? Math.max(0.45, (sp.endTick60 - sp.startTick60) / 15)
+          : Math.max(0.45, n.dur > 0 ? n.dur : 1);
         const nw = Math.max(colWidth - 2, colsDur * colWidth - 3);
         return { nx, nw, startCol: n.col, endCol: n.col + colsDur };
       };
@@ -1322,12 +1324,12 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         const bv = diffPair.base.voices.find((x) => x.index === v.index);
         if (bv) {
           for (const bn of bv.notes) {
-            if (bn.isRest || bn.col < visStartCol - 4 || bn.col > visEndCol + 2) continue;
+            if (bn.isRest || bn.col + Math.max(1, bn.dur) < visStartCol - 2 || bn.col > visEndCol + 2) continue;
             const k = `${v.index}:${bn.col}:${bn.grpOrd}`;
             if (!nextNoteMap.has(k)) {
               const nx = GUTTER_W + bn.col * colWidth - scrollX;
               const ny = pTop + (noteToY(s, bn, pitchMode) - (s.pitchTopY ?? 0));
-              const nw = Math.max(colWidth - 2, (bn.dur / 60) * defaultAccu * colWidth - 3);
+              const nw = Math.max(colWidth - 2, Math.max(1, bn.dur) * colWidth - 3);
               ctx.save();
               ctx.globalAlpha = 0.55;
               ctx.strokeStyle = danger;
@@ -1342,7 +1344,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
 
       // Collect Ys for chord stem connectors (same rhythmic onset only)
       for (const n of v.notes) {
-        if (n.isRest || n.col < visStartCol - 8 || n.col > visEndCol + 2) continue;
+        if (n.isRest || n.col + Math.max(1, n.dur) < visStartCol - 2 || n.col > visEndCol + 2) continue;
         if (!showGhostNotes && n.originKind >= 1 && n.originKind <= 3) continue;
         const ny = resolveAnimY(n);
         const sp = spanByNote.get(n);
@@ -1372,7 +1374,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
       >();
       for (const n of v.notes) {
         if (n.grpId <= 0 || n.tmActual <= 0) continue;
-        if (n.col < visStartCol - 12 || n.col > visEndCol + 2) continue;
+        if (n.col + Math.max(1, n.dur) < visStartCol - 12 || n.col > visEndCol + 2) continue;
         const isGhost = n.originKind >= 1 && n.originKind <= 3;
         if (isGhost && !showGhostNotes) continue;
         const geo = noteGeo(n);
@@ -1414,7 +1416,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
       const noteHeadBySlot = new Map<number, { x: number; y: number }>();
 
       for (const n of v.notes) {
-        if (n.col < visStartCol - 12 || n.col > visEndCol + 2) continue;
+        if (n.col + Math.max(1, n.dur) < visStartCol - 2 || n.col > visEndCol + 2) continue;
         const isGhost = n.originKind >= 1 && n.originKind <= 3;
         if (isGhost && !showGhostNotes) continue;
 
@@ -1464,15 +1466,23 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         ctx.save();
         if (isGhost) ctx.globalAlpha = 0.42;
 
-        // Duration tail bar
-        drawRoundedRect(ctx, nx + 1, ny - pillH * 0.5, nw, pillH, 4.5);
-        ctx.fillStyle = fillCol;
-        ctx.globalAlpha = isGhost ? 0.22 : isSelected ? 0.44 : 0.28;
-        ctx.fill();
-
-        // Crisp note head capsule (slightly wider when carrying ♯/♭/𝄪/𝄫 so e.g. ♭6 stays crisp even at narrow zoom)
+        // Crisp note head capsule width (slightly wider when carrying ♯/♭/𝄪/𝄫 so e.g. ♭6 stays crisp even at narrow zoom)
         const minAccW = acc ? 17 : 12;
         const headW = Math.min(Math.max(nw, minAccW), Math.max(colWidth - 2, acc ? 20 : 16));
+
+        // Light-colored sustain duration range bar (shows true column duration, capped at 2 full measures)
+        drawRoundedRect(ctx, nx + 1, ny - pillH * 0.5, nw, pillH, 4.5);
+        ctx.fillStyle = fillCol;
+        ctx.globalAlpha = isGhost ? 0.16 : isSelected ? 0.36 : nw > headW + 2 ? 0.22 : 0.28;
+        ctx.fill();
+        if (nw > headW + 2) {
+          ctx.strokeStyle = fillCol;
+          ctx.lineWidth = 0.9;
+          ctx.globalAlpha = isGhost ? 0.24 : isSelected ? 0.55 : 0.36;
+          ctx.stroke();
+        }
+
+        // Crisp note head capsule
         drawRoundedRect(ctx, nx + 1, ny - pillH * 0.5, headW, pillH, 4.5);
         ctx.globalAlpha = isGhost ? 0.52 : 0.94;
         ctx.fillStyle = fillCol;
@@ -3016,8 +3026,8 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           continue;
         }
 
-        // EDIT-mode default aux-row suffix routing: when an existing above-aux row has a free cell
-        // at the target note column, place the suffix there without advancing caret or consuming a numeric beat slot.
+        // EDIT-mode default aux-row suffix routing (v1.1: never overflows to right of note;
+        // auto-inserts a bare below-aux row on legacy files or stacks a new above-aux row when full).
         if (activeV && isAuxSym(ch)) {
           const voiceMusic = musicOfLine(curLines, curCaret.line);
           const lastCol = lastTypedNoteRef.current?.line === curCaret.line ? lastTypedNoteRef.current.col : null;
@@ -3026,12 +3036,23 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
             const auxTx = buildPreferAuxSuffixTx(st.content, activeV.line, curCaret.col, targetCol, ch, curAst);
             if (auxTx) {
               const beforeNote = activeV.notes.find((n) => !n.isRest && noteSourceCol(n) === targetCol);
+              // Keep consecutive suffixes locked on the same note even if inserting an above-aux row shifts voiceLine +1
+              if (lastTypedNoteRef.current?.line === activeV.line && lastTypedNoteRef.current.col === targetCol) {
+                lastTypedNoteRef.current = { line: auxTx.nextVoiceLine, col: targetCol };
+              }
               const nextAst = await commitTransaction(auxTx);
               setAcState(null);
               if (nextAst) {
-                const afterVoice = nextAst.voices.find((v) => v.line === activeV.line || v.index === activeV.index);
+                const afterVoice = nextAst.voices.find((v) => v.line === auxTx.nextVoiceLine || v.index === activeV.index);
                 const afterNote = afterVoice?.notes.find((n) => !n.isRest && noteSourceCol(n) === targetCol);
-                const sideLabel = auxTx.auxSide === 'below' ? '下附加行' : '上附加行';
+                const sideLabel =
+                  auxTx.insertedRowSide === 'below'
+                    ? '新增下附加行'
+                    : auxTx.insertedRowSide === 'above'
+                      ? '追加上附加行'
+                      : auxTx.auxSide === 'below'
+                        ? '下附加行'
+                        : '上附加行';
                 if (beforeNote && afterNote) {
                   if (beforeNote.midi !== afterNote.midi) {
                     const diff = afterNote.midi - beforeNote.midi;
@@ -3506,30 +3527,81 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
       return;
     }
 
-    // 5) EDIT mode Backspace / Delete (clears all multi-selections atomically when present!)
+    // 5) EDIT mode Backspace / Shift+Backspace (ripple) / Delete (with optional cascade delete of note-owned aux & lyrics)
     if (e.key === 'Backspace') {
       e.preventDefault();
       lastTypedNoteRef.current = null;
+      const curDrafts = st.meta.lyricDrafts ?? [];
+      if (e.shiftKey) {
+        // Shift+Backspace: true ripple backspace (excises column(s) & pulls subsequent content + owned bare aux rows left)
+        if (curSels.length > 0) {
+          const first = curSels[0];
+          const totalCols = selectionStats(curSels).cols;
+          const delRes = buildGridDeleteTx(curContent, curAst, {
+            kind: 'ripple-backspace',
+            ranges: curSels,
+            prevCaret: curCaret,
+            nextCaret: { line: first.line, col: first.colStart },
+            cascadeDelete: st.cascadeDeleteNoteAttachments,
+            currentDrafts: curDrafts,
+            label: `退格前移选区 (${totalCols} 列)`,
+          });
+          clearSelections();
+          ensureCaretVisible(first.line, first.colStart);
+          await commitTransaction(delRes.tx);
+          if (delRes.nextDrafts !== curDrafts && JSON.stringify(delRes.nextDrafts) !== JSON.stringify(curDrafts)) {
+            updateLyricDrafts(delRes.nextDrafts);
+          }
+          if (delRes.preservedPipeCollision) {
+            showToast('部分附加符号前移受 | 指令段阻挡，已保护指令段完整', 'info');
+          }
+          return;
+        }
+        if (curCaret.col <= 0) return;
+        const target = curCaret.col - 1;
+        const delRes = buildGridDeleteTx(curContent, curAst, {
+          kind: 'ripple-backspace',
+          ranges: [{ line: curCaret.line, colStart: target, colEnd: curCaret.col }],
+          prevCaret: curCaret,
+          nextCaret: { line: curCaret.line, col: target },
+          cascadeDelete: st.cascadeDeleteNoteAttachments,
+          currentDrafts: curDrafts,
+          label: '退格前移',
+        });
+        ensureCaretVisible(curCaret.line, target);
+        if (delRes.tx.ops.length > 0) {
+          await commitTransaction(delRes.tx);
+          if (delRes.nextDrafts !== curDrafts && JSON.stringify(delRes.nextDrafts) !== JSON.stringify(curDrafts)) {
+            updateLyricDrafts(delRes.nextDrafts);
+          }
+          if (delRes.preservedPipeCollision) {
+            showToast('部分附加符号前移受 | 指令段阻挡，已保护指令段完整', 'info');
+          }
+        } else {
+          setCaret({ line: curCaret.line, col: target });
+        }
+        return;
+      }
+
       if (curSels.length > 0) {
-        const ops: DocOp[] = curSels.map((r) => ({
-          kind: 'splice_music',
-          line: r.line,
-          start: r.colStart,
-          deleteCount: r.colEnd - r.colStart,
-          insert: ' '.repeat(r.colEnd - r.colStart),
-          headWidth,
-        }));
         const first = curSels[0];
         const totalCols = selectionStats(curSels).cols;
+        const delRes = buildGridDeleteTx(curContent, curAst, {
+          kind: 'backspace',
+          ranges: curSels,
+          prevCaret: curCaret,
+          nextCaret: { line: first.line, col: first.colStart },
+          cascadeDelete: st.cascadeDeleteNoteAttachments,
+          currentDrafts: curDrafts,
+          label: `清空选区 (${totalCols} 列)`,
+        });
         // Clear selection synchronously BEFORE awaiting async parseAST so rapid consecutive Backspace never re-hits it.
         clearSelections();
         ensureCaretVisible(first.line, first.colStart);
-        await commitTransaction({
-          label: `清空选区 (${totalCols} 列)`,
-          ops,
-          prevCaret: curCaret,
-          nextCaret: { line: first.line, col: first.colStart },
-        });
+        await commitTransaction(delRes.tx);
+        if (delRes.nextDrafts !== curDrafts && JSON.stringify(delRes.nextDrafts) !== JSON.stringify(curDrafts)) {
+          updateLyricDrafts(delRes.nextDrafts);
+        }
         return;
       }
       if (curCaret.col <= 0) return;
@@ -3538,14 +3610,20 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
       const span = target < music.length ? music.slice(target, curCaret.col) : '';
       const hasNonSpace = /[^ \t]/.test(span);
       if (hasNonSpace) {
-        const delLen = curCaret.col - target;
-        ensureCaretVisible(curCaret.line, target);
-        await commitTransaction({
-          label: '退格删除',
-          ops: [{ kind: 'splice_music', line: curCaret.line, start: target, deleteCount: delLen, insert: ' '.repeat(delLen), headWidth }],
+        const delRes = buildGridDeleteTx(curContent, curAst, {
+          kind: 'backspace',
+          ranges: [{ line: curCaret.line, colStart: target, colEnd: curCaret.col }],
           prevCaret: curCaret,
           nextCaret: { line: curCaret.line, col: target },
+          cascadeDelete: st.cascadeDeleteNoteAttachments,
+          currentDrafts: curDrafts,
+          label: '退格删除',
         });
+        ensureCaretVisible(curCaret.line, target);
+        await commitTransaction(delRes.tx);
+        if (delRes.nextDrafts !== curDrafts && JSON.stringify(delRes.nextDrafts) !== JSON.stringify(curDrafts)) {
+          updateLyricDrafts(delRes.nextDrafts);
+        }
       } else {
         // Pure whitespace span inside or past music.length: move caret cleanly without pushing a no-op transaction.
         setCaret({ line: curCaret.line, col: target });
@@ -3557,32 +3635,39 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     if (e.key === 'Delete') {
       e.preventDefault();
       lastTypedNoteRef.current = null;
+      const curDrafts = st.meta.lyricDrafts ?? [];
       if (curSels.length > 0) {
-        const ops: DocOp[] = curSels.map((r) => ({
-          kind: 'splice_music',
-          line: r.line,
-          start: r.colStart,
-          deleteCount: r.colEnd - r.colStart,
-          insert: ' '.repeat(r.colEnd - r.colStart),
-          headWidth,
-        }));
         const first = curSels[0];
         const totalCols = selectionStats(curSels).cols;
-        clearSelections();
-        await commitTransaction({
-          label: `清空选区 (${totalCols} 列)`,
-          ops,
+        const delRes = buildGridDeleteTx(curContent, curAst, {
+          kind: 'delete',
+          ranges: curSels,
           prevCaret: curCaret,
           nextCaret: { line: first.line, col: first.colStart },
+          cascadeDelete: st.cascadeDeleteNoteAttachments,
+          currentDrafts: curDrafts,
+          label: `清空选区 (${totalCols} 列)`,
         });
+        clearSelections();
+        await commitTransaction(delRes.tx);
+        if (delRes.nextDrafts !== curDrafts && JSON.stringify(delRes.nextDrafts) !== JSON.stringify(curDrafts)) {
+          updateLyricDrafts(delRes.nextDrafts);
+        }
         return;
       }
-      await commitTransaction({
-        label: '清空列',
-        ops: [{ kind: 'splice_music', line: curCaret.line, start: curCaret.col, deleteCount: 1, insert: ' ', headWidth }],
+      const delRes = buildGridDeleteTx(curContent, curAst, {
+        kind: 'delete',
+        ranges: [{ line: curCaret.line, colStart: curCaret.col, colEnd: curCaret.col + 1 }],
         prevCaret: curCaret,
         nextCaret: { line: curCaret.line, col: curCaret.col },
+        cascadeDelete: st.cascadeDeleteNoteAttachments,
+        currentDrafts: curDrafts,
+        label: '清空列',
       });
+      await commitTransaction(delRes.tx);
+      if (delRes.nextDrafts !== curDrafts && JSON.stringify(delRes.nextDrafts) !== JSON.stringify(curDrafts)) {
+        updateLyricDrafts(delRes.nextDrafts);
+      }
       return;
     }
 
@@ -3856,7 +3941,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           break;
         }
         case 'backspace':
-          await synthKey('Backspace');
+          await synthKey('Backspace', { shift: action.shift });
           break;
         case 'delete':
           await synthKey('Delete');

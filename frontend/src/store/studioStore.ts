@@ -73,7 +73,8 @@ export type ModalKind =
   | 'elevate'
   | 'server-pair'
   | 'desktop-cloud'
-  | 'theme';
+  | 'theme'
+  | 'settings';
 
 export interface UnsavedPromptState {
   actionLabel: string;
@@ -130,6 +131,7 @@ interface StudioState {
   showGhostNotes: boolean;
   showRawSplit: boolean;
   typingAudition: boolean;
+  cascadeDeleteNoteAttachments: boolean;
   colWidth: number;
   theme: ResolvedTheme;
   themeMode: ThemeMode;
@@ -220,6 +222,8 @@ interface StudioState {
   toggleGhostNotes: () => void;
   toggleRawSplit: () => void;
   toggleTypingAudition: () => void;
+  setCascadeDeleteNoteAttachments: (v: boolean) => void;
+  toggleCascadeDeleteNoteAttachments: () => void;
   setColWidth: (w: number) => void;
   toggleTheme: () => void;
   setThemeMode: (mode: ThemeMode) => void;
@@ -358,6 +362,23 @@ export function __resetStoreInternalTimersForTest() {
 }
 
 const LEGACY_FAKE_AI_MODELS = new Set(['flash', 'flash_lite', 'pro']);
+const CASCADE_DELETE_STORAGE_KEY = 'tymp-cascade-delete-attachments';
+function loadCascadeDeletePref(): boolean {
+  if (typeof localStorage === 'undefined') return true;
+  try {
+    const raw = localStorage.getItem(CASCADE_DELETE_STORAGE_KEY);
+    if (raw === '0' || raw === 'false') return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
+function saveCascadeDeletePref(v: boolean) {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(CASCADE_DELETE_STORAGE_KEY, v ? '1' : '0');
+  } catch { /* ignore storage errors */ }
+}
 function loadSavedAiModel(): string {
   if (typeof localStorage === 'undefined') return '';
   try {
@@ -506,6 +527,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
     showGhostNotes: true,
     showRawSplit: false,
     typingAudition: true,
+    cascadeDeleteNoteAttachments: loadCascadeDeletePref(),
     colWidth: 18,
     theme: initialResolvedTheme.resolved,
     themeMode: initialThemeSettings.mode,
@@ -1012,9 +1034,47 @@ export const useStudioStore = create<StudioState>((set, get) => {
       const autoLines = tx.autoCreatedAuxLine
         ? [...new Set([...st.autoCreatedAuxLines, tx.autoCreatedAuxLine])]
         : st.autoCreatedAuxLines;
+      // Keep sparse lyricDrafts voiceLine numbers aligned when a transaction inserts/deletes lines
+      let nextMeta = st.meta;
+      if (st.meta.lyricDrafts?.length && tx.ops.some((op) => op.kind === 'insert_line' || op.kind === 'delete_line')) {
+        let shiftedDrafts = st.meta.lyricDrafts.map((d) => ({ ...d }));
+        let draftsChanged = false;
+        for (const op of tx.ops) {
+          if (op.kind === 'insert_line') {
+            shiftedDrafts = shiftedDrafts.map((d) => {
+              if (d.voiceLine >= op.line) {
+                draftsChanged = true;
+                return { ...d, voiceLine: d.voiceLine + 1 };
+              }
+              return d;
+            });
+          } else if (op.kind === 'delete_line') {
+            shiftedDrafts = shiftedDrafts
+              .filter((d) => {
+                if (d.voiceLine === op.line) {
+                  draftsChanged = true;
+                  return false;
+                }
+                return true;
+              })
+              .map((d) => {
+                if (d.voiceLine > op.line) {
+                  draftsChanged = true;
+                  return { ...d, voiceLine: d.voiceLine - 1 };
+                }
+                return d;
+              });
+          }
+        }
+        if (draftsChanged) {
+          nextMeta = { ...st.meta, lyricDrafts: shiftedDrafts };
+          persistMetaDebounced(st.filePath, nextMeta);
+        }
+      }
       set({
         content: next,
         dirty: next !== st.savedContent,
+        meta: nextMeta,
         undoStack: [...st.undoStack.slice(-199), entry],
         redoStack: [],
         caret: tx.nextCaret ?? st.caret,
@@ -1137,6 +1197,15 @@ export const useStudioStore = create<StudioState>((set, get) => {
     toggleGhostNotes: () => set((s) => ({ showGhostNotes: !s.showGhostNotes })),
     toggleRawSplit: () => set((s) => ({ showRawSplit: !s.showRawSplit })),
     toggleTypingAudition: () => set((s) => ({ typingAudition: !s.typingAudition })),
+    setCascadeDeleteNoteAttachments: (v) => {
+      saveCascadeDeletePref(v);
+      set({ cascadeDeleteNoteAttachments: v });
+    },
+    toggleCascadeDeleteNoteAttachments: () => {
+      const next = !get().cascadeDeleteNoteAttachments;
+      saveCascadeDeletePref(next);
+      set({ cascadeDeleteNoteAttachments: next });
+    },
     setColWidth: (w) => set({ colWidth: Math.max(12, Math.min(34, w)) }),
     toggleTheme: () => {
       const st = get();

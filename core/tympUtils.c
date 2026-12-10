@@ -490,7 +490,7 @@ static int parse_timesig_syntax(const char *tok, int *out_n, int *out_d) {
         if (d > 32) return 0;
         p++;
     }
-    if (*p != '\0' && *p != ' ' && *p != '\t' && *p != '}') return 0;
+    if (*p != '\0' && *p != ' ' && *p != '\t' && *p != '}' && *p != '|' && *p != '\\') return 0;
     if (d != 1 && d != 2 && d != 4 && d != 8 && d != 16 && d != 32) return 0;
     if (out_n) *out_n = n;
     if (out_d) *out_d = d;
@@ -536,7 +536,7 @@ void parse_keyspec(const char *tok, GroupState *g) {
     if (*tok == '-') { /* 旧式 |-7-3-6 */
         for (int i = 0; i < 8; i++) g->fixed_alter[i] = 0;
         const char *p = tok;
-        while (*p) {
+        while (*p && *p != ' ' && *p != '\t' && *p != '|' && *p != '\\' && *p != '}') {
             if (*p == '-') { int d = atoi(p + 1); if (d >= 1 && d <= 7) g->fixed_alter[d] = -1; }
             p++;
         }
@@ -578,7 +578,7 @@ int parse_dynamic_level(const char *tok) {
     while (*tok == '|' || *tok == '\\') tok++;
     char w[16]; int wn = 0;
     while (tok[wn] && tok[wn] != ' ' && tok[wn] != '\t' && tok[wn] != '\r' &&
-           tok[wn] != '\n' && tok[wn] != '|' && tok[wn] != '\\' && wn < 15) {
+           tok[wn] != '\n' && tok[wn] != '|' && tok[wn] != '\\' && tok[wn] != '}' && wn < 15) {
         w[wn] = tok[wn]; wn++;
     }
     w[wn] = '\0';
@@ -610,7 +610,7 @@ void parse_fixed_acc(const char *tok, GroupState *g) {
     if (*tok == '0') { for (int i = 0; i < 8; i++) g->fixed_alter[i] = 0; return; }
     /* 增量增减语义(rule_0_3.txt:193):保留未提及音级的既有固定变音,~ 清除指定音级 */
     int cur = 0;
-    while (*tok && *tok != ']') {
+    while (*tok && *tok != ']' && *tok != '|' && *tok != '\\' && *tok != '}') {
         if (isdigit((unsigned char)*tok)) { cur = *tok - '0'; }
         else if (*tok == '+') { if (cur >= 1 && cur <= 7) g->fixed_alter[cur] = 1; }
         else if (*tok == '-') { if (cur >= 1 && cur <= 7) g->fixed_alter[cur] = -1; }
