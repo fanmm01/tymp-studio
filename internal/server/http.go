@@ -34,20 +34,29 @@ import (
 const APIVersion = 1
 
 type HTTPServer struct {
-	svc          *app.Service
-	staticFS     fs.FS
-	mux          *http.ServeMux
-	upgrader     websocket.Upgrader
-	wsMu         sync.Mutex
-	wsClients    map[*wsConn]struct{}
-	unsubEvent   func()
-	desktopToken string
+	svc            *app.Service
+	staticFS       fs.FS
+	mux            *http.ServeMux
+	upgrader       websocket.Upgrader
+	wsMu           sync.Mutex
+	wsClients      map[*wsConn]struct{}
+	unsubEvent     func()
+	desktopToken   string
+	onDesktopDirty func(dirty bool, filePath string)
+	onDesktopClose func()
 }
 
 // SetDesktopToken enables strict Origin CORS + per-session token verification
 // for the desktop mode internal 127.0.0.1 loopback server.
 func (s *HTTPServer) SetDesktopToken(tok string) {
 	s.desktopToken = tok
+}
+
+// SetDesktopCloseHooks wires the Wails desktop unsaved-exit confirmation endpoints
+// (`/api/v1/desktop/dirty` and `/api/v1/desktop/confirm-close`).
+func (s *HTTPServer) SetDesktopCloseHooks(onDirty func(dirty bool, filePath string), onClose func()) {
+	s.onDesktopDirty = onDirty
+	s.onDesktopClose = onClose
 }
 
 type wsConn struct {
@@ -545,6 +554,9 @@ func (s *HTTPServer) routes() {
 		usvc, ok := s.scopedService(w, sess)
 		if !ok {
 			return
+		}
+		if r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true") {
+			s.svc.RecheckAgy()
 		}
 		writeJSON(w, 200, usvc.GetSystemInfo())
 	}))
@@ -1261,6 +1273,9 @@ func (s *HTTPServer) routes() {
 		if !ok {
 			return
 		}
+		if r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true") {
+			s.svc.RecheckAgy()
+		}
 		elev, until := s.svc.Auth.IsElevated(sess.ID)
 		untilStr := ""
 		if elev {
@@ -1430,6 +1445,39 @@ func (s *HTTPServer) routes() {
 		}
 		w.WriteHeader(http.StatusNotFound)
 	}))
+
+	// Desktop-only window close-guard endpoints (strictly unavailable / 404 on remote servers)
+	if s.svc.Opts.IsDesktop {
+		s.mux.HandleFunc("/api/v1/desktop/dirty", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost && r.Method != http.MethodPut {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			var body struct {
+				Dirty    bool   `json:"dirty"`
+				FilePath string `json:"filePath"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&body); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			if s.onDesktopDirty != nil {
+				s.onDesktopDirty(body.Dirty, body.FilePath)
+			}
+			writeJSON(w, 200, map[string]bool{"ok": true})
+		})
+
+		s.mux.HandleFunc("/api/v1/desktop/confirm-close", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			writeJSON(w, 200, map[string]bool{"ok": true})
+			if s.onDesktopClose != nil {
+				s.onDesktopClose()
+			}
+		})
+	}
 
 	// Desktop-only optional cloud sync endpoints (strictly unavailable / 404 on remote servers)
 	if s.svc.Opts.IsDesktop && s.svc.Cloud != nil {
@@ -1716,6 +1764,236 @@ func (s *HTTPServer) routes() {
 				return
 			}
 			writeJSON(w, 200, st)
+		})
+
+		// Desktop-only Cloud AI proxy endpoints (keep cloud Bearer tokens strictly inside Go!)
+		writeCloudAIErr := func(w http.ResponseWriter, err error) {
+			if errors.Is(err, syncclient.ErrSessionExpired) {
+				writeJSON(w, http.StatusUnauthorized, map[string]any{
+					"error":  err.Error(),
+					"code":   "session_expired",
+					"status": s.svc.Cloud.Status(s.svc.Store.Root()),
+				})
+				return
+			}
+			if errors.Is(err, syncclient.ErrNotConnected) {
+				writeJSON(w, http.StatusUnauthorized, map[string]any{
+					"error": err.Error(),
+					"code":  "not_connected",
+				})
+				return
+			}
+			if stCode, errCode, ok := syncclient.APIErrorDetails(err); ok {
+				payload := map[string]any{"error": err.Error()}
+				if errCode != "" {
+					payload["code"] = errCode
+				}
+				writeJSON(w, stCode, payload)
+				return
+			}
+			writeErr(w, http.StatusBadGateway, err)
+		}
+
+		s.mux.HandleFunc("/api/v1/cloud/ai/status", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			refresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
+			writeJSON(w, 200, s.svc.Cloud.AIStatus(r.Context(), refresh))
+		})
+
+		s.mux.HandleFunc("/api/v1/cloud/ai/models", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			refresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
+			res, err := s.svc.Cloud.AIModels(r.Context(), refresh)
+			if err != nil {
+				writeCloudAIErr(w, err)
+				return
+			}
+			writeJSON(w, 200, res)
+		})
+
+		s.mux.HandleFunc("/api/v1/cloud/ai/stream", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			var body struct {
+				Active bool `json:"active"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&body); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			if !body.Active {
+				s.svc.Cloud.StopAIStream()
+				writeJSON(w, 200, map[string]any{"ok": true, "active": false})
+				return
+			}
+			if err := s.svc.Cloud.EnsureAIStream(r.Context()); err != nil {
+				writeCloudAIErr(w, err)
+				return
+			}
+			writeJSON(w, 200, map[string]any{"ok": true, "active": true})
+		})
+
+		s.mux.HandleFunc("/api/v1/cloud/ai/chat", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			var req ai.ChatRequest
+			if err := json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&req); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			turnID, err := s.svc.Cloud.AIChat(r.Context(), req)
+			if err != nil {
+				writeCloudAIErr(w, err)
+				return
+			}
+			writeJSON(w, 200, map[string]string{"turnId": turnID})
+		})
+
+		s.mux.HandleFunc("/api/v1/cloud/ai/kill", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			var body struct {
+				TurnID string `json:"turnId"`
+			}
+			_ = json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&body)
+			killed, err := s.svc.Cloud.AIKill(r.Context(), body.TurnID)
+			if err != nil {
+				writeCloudAIErr(w, err)
+				return
+			}
+			writeJSON(w, 200, map[string]bool{"killed": killed})
+		})
+
+		s.mux.HandleFunc("/api/v1/cloud/ai/elevate", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			var body struct {
+				Secret     string `json:"secret"`
+				TTLMinutes int    `json:"ttlMinutes"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&body); err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			until, err := s.svc.Cloud.AIElevate(r.Context(), body.Secret, body.TTLMinutes)
+			if err != nil {
+				writeCloudAIErr(w, err)
+				return
+			}
+			writeJSON(w, 200, map[string]any{"ok": true, "elevatedUntil": until})
+		})
+
+		s.mux.HandleFunc("/api/v1/cloud/ai/proposals/", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			tail := strings.TrimPrefix(r.URL.Path, "/api/v1/cloud/ai/proposals/")
+			parts := strings.Split(tail, "/")
+			if len(parts) != 2 {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			id, action := parts[0], parts[1]
+			switch action {
+			case "accept":
+				var body struct {
+					ExpectedLocalSHA256 string `json:"expectedLocalSha256"`
+					FilePath            string `json:"filePath"`
+				}
+				_ = json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&body)
+				// Pre-check local desktop file SHA before accepting remotely so local edits aren't silently clobbered.
+				if body.ExpectedLocalSHA256 != "" && body.FilePath != "" {
+					if _, curSHA, rerr := s.svc.Store.ReadFile(body.FilePath); rerr == nil && curSHA != body.ExpectedLocalSHA256 {
+						writeJSON(w, http.StatusConflict, map[string]any{
+							"error":         "本地文件在审批前已发生改动，已拒绝覆盖（请先重载或处理冲突）",
+							"code":          "local_conflict",
+							"currentSha256": curSHA,
+						})
+						return
+					}
+				}
+				p, err := s.svc.Cloud.AIAcceptProposal(r.Context(), id)
+				if err != nil {
+					writeCloudAIErr(w, err)
+					return
+				}
+				// Apply accepted proposal atomically to the local desktop workspace (with snapshot) so local disk stays consistent!
+				if p.FilePath != "" && p.ProposedText != "" {
+					localSHA, werr := s.svc.Store.AtomicWrite(p.FilePath, p.ProposedText, true, "cloud-ai-accept")
+					if werr != nil {
+						writeErr(w, 500, fmt.Errorf("云端已接受补丁，但写入本地工作区失败: %w", werr))
+						return
+					}
+					p.AfterSHA256 = localSHA
+					if len(p.PreviewAST) == 0 {
+						pctx, pcancel := context.WithTimeout(r.Context(), 4*time.Second)
+						if a, aerr := s.svc.Engine.ParseAST(pctx, p.ProposedText, false); aerr == nil {
+							p.PreviewAST = a
+						}
+						pcancel()
+					}
+					s.svc.Broadcast(app.Event{Topic: "file_changed", Data: map[string]string{
+						"path":          p.FilePath,
+						"source":        "cloud-ai-accept",
+						"sha256":        localSHA,
+						"workspaceRoot": s.svc.Store.Root(),
+					}})
+				}
+				writeJSON(w, 200, p)
+			case "reject":
+				p, err := s.svc.Cloud.AIRejectProposal(r.Context(), id)
+				if err != nil {
+					writeCloudAIErr(w, err)
+					return
+				}
+				writeJSON(w, 200, p)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+
+		s.mux.HandleFunc("/api/v1/cloud/ai/turns/", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			tail := strings.TrimPrefix(r.URL.Path, "/api/v1/cloud/ai/turns/")
+			parts := strings.Split(tail, "/")
+			if len(parts) == 2 && parts[1] == "rollback" {
+				tr, err := s.svc.Cloud.AIRollbackTurn(r.Context(), parts[0])
+				if err != nil {
+					writeCloudAIErr(w, err)
+					return
+				}
+				if tr.FilePath != "" && tr.BeforeText != "" {
+					if localSHA, werr := s.svc.Store.AtomicWrite(tr.FilePath, tr.BeforeText, true, "cloud-ai-rollback"); werr == nil {
+						s.svc.Broadcast(app.Event{Topic: "file_changed", Data: map[string]string{
+							"path":          tr.FilePath,
+							"source":        "cloud-ai-rollback",
+							"sha256":        localSHA,
+							"workspaceRoot": s.svc.Store.Root(),
+						}})
+					}
+				}
+				writeJSON(w, 200, tr)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
 		})
 	}
 

@@ -194,14 +194,77 @@ func NewService(opts Options) (*Service, error) {
 		}, func(st syncclient.Status) {
 			s.Broadcast(Event{Topic: "cloud_status", Data: st})
 		})
+		s.Cloud.SetAIEventCallback(func(ev ai.StreamEvent) {
+			ev.Source = "cloud"
+			// Fill missing ASTs locally when connected to a lightweight `--core none` remote server.
+			if ev.Type == "proposal" && ev.Proposal != nil {
+				pctx, pcancel := context.WithTimeout(context.Background(), 4*time.Second)
+				if ev.Proposal.OriginalText != "" && len(ev.Proposal.OriginalAST) == 0 {
+					if a, err := s.Engine.ParseAST(pctx, ev.Proposal.OriginalText, false); err == nil {
+						ev.Proposal.OriginalAST = a
+					}
+				}
+				if ev.Proposal.ProposedText != "" && len(ev.Proposal.PreviewAST) == 0 {
+					if a, err := s.Engine.ParseAST(pctx, ev.Proposal.ProposedText, false); err == nil {
+						ev.Proposal.PreviewAST = a
+					}
+				}
+				pcancel()
+			}
+			// Mirror remote workspace-auto edits onto the local desktop workspace with a pre-write snapshot.
+			if ev.Type == "turn_applied" && ev.Turn != nil && ev.Turn.Changed && ev.Turn.FilePath != "" && ev.Turn.AfterText != "" {
+				if st := s.currentStore(); st != nil {
+					if sha, err := st.AtomicWrite(ev.Turn.FilePath, ev.Turn.AfterText, true, "cloud-ai-auto"); err == nil {
+						pctx, pcancel := context.WithTimeout(context.Background(), 4*time.Second)
+						if len(ev.Turn.BeforeAST) == 0 && ev.Turn.BeforeText != "" {
+							if a, perr := s.Engine.ParseAST(pctx, ev.Turn.BeforeText, false); perr == nil {
+								ev.Turn.BeforeAST = a
+							}
+						}
+						if len(ev.Turn.AfterAST) == 0 {
+							if a, perr := s.Engine.ParseAST(pctx, ev.Turn.AfterText, false); perr == nil {
+								ev.Turn.AfterAST = a
+							}
+						}
+						pcancel()
+						s.Broadcast(Event{Topic: "file_changed", Data: map[string]string{
+							"path":          ev.Turn.FilePath,
+							"source":        "cloud-ai",
+							"sha256":        sha,
+							"workspaceRoot": st.Root(),
+						}})
+					}
+				}
+			}
+			s.Broadcast(Event{Topic: "ai", Data: ev})
+		})
 	}
 	return s, nil
 }
 
 func (s *Service) Close() {
+	if s.Cloud != nil {
+		s.Cloud.Close()
+	}
 	if s.Engine != nil {
 		s.Engine.Close()
 	}
+}
+
+// RecheckAgy dynamically re-probes the host for the agy CLI binary and propagates the result
+// across the root service and all cached per-user sub-services.
+func (s *Service) RecheckAgy() string {
+	rootSvc := s
+	if s.parent != nil {
+		rootSvc = s.parent
+	}
+	found := rootSvc.AI.RecheckAgy()
+	rootSvc.userMu.Lock()
+	for _, u := range rootSvc.userSvcs {
+		u.AI.SetAgyPath(found)
+	}
+	rootSvc.userMu.Unlock()
+	return found
 }
 
 func (s *Service) Subscribe(fn func(Event)) func() {
@@ -278,8 +341,12 @@ func (s *Service) ForSession(sess *auth.Session) (*Service, error) {
 		owner:     uname,
 		parent:    rootSvc,
 	}
+	agyPath := rootSvc.AI.Status().AgyPath
+	if agyPath == "" {
+		agyPath = rootSvc.Opts.AgyPath
+	}
 	uSvc.AI = ai.NewOrchestrator(ai.Config{
-		AgyPath:           rootSvc.Opts.AgyPath,
+		AgyPath:           agyPath,
 		DisableAI:         rootSvc.Opts.DisableAI,
 		AllowAIFullAccess: false,
 		StagingBaseURL:    rootSvc.AI.StagingBaseURL(),

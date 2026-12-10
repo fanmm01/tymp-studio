@@ -77,7 +77,8 @@ type ProjectMeta struct {
 	AuxMode          string                  `json:"auxMode,omitempty"`   // auto | expanded | compact
 	CollapsedVoices  []int                   `json:"collapsedVoices,omitempty"`
 	Mixer            map[string]MixerChannel `json:"mixer,omitempty"`
-	ConversationID   string                  `json:"conversationId,omitempty"`
+	ConversationID      string                  `json:"conversationId,omitempty"`
+	CloudConversationID string                  `json:"cloudConversationId,omitempty"`
 	Sv2InstanceID    string                  `json:"sv2InstanceId,omitempty"`
 	Sv2ProjectFilter string                  `json:"sv2ProjectFilter,omitempty"`
 	LyricDrafts      []SparseLyricDraft      `json:"lyricDrafts,omitempty"`

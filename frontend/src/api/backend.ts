@@ -31,6 +31,7 @@ export interface EventHandlers {
   onFileChanged?: (info: { path: string; source: string; sha256?: string }) => void;
   onWorkspaceChanged?: (info: { root: string }) => void;
   onCloudStatus?: (status: DesktopCloudStatus) => void;
+  onRequestClose?: (info: { filePath?: string }) => void;
 }
 
 export interface SyncManifestEntry {
@@ -69,7 +70,7 @@ export interface StudioBackend {
   registerAccount(username: string, password: string, inviteCode?: string, rememberMe?: boolean): Promise<AuthSessionResult>;
   redeemInviteCode(inviteCode: string): Promise<{ ok: boolean; aiAccess: boolean; username?: string }>;
   logout(): Promise<{ ok: boolean }>;
-  systemInfo(): Promise<SystemInfo>;
+  systemInfo(refresh?: boolean): Promise<SystemInfo>;
   instruments(): Promise<InstrumentCatalog>;
 
   listFiles(dir?: string): Promise<WorkspaceEntry[]>;

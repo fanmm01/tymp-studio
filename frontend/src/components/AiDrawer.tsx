@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
+  Cloud,
   KeyRound,
+  Laptop,
   Lock,
   OctagonX,
   Play,
@@ -14,7 +16,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { engineController, isWailsDesktop } from '../api/client';
+import { desktopCloud, engineController, isWailsDesktop } from '../api/client';
 import type { PermissionMode } from '../api/types';
 import { selectionSummary } from '../editor/selectionModel';
 import { useStudioStore } from '../store/studioStore';
@@ -58,6 +60,13 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
   const setRightTab = useStudioStore((s) => s.setRightTab);
   const system = useStudioStore((s) => s.system);
   const auth = useStudioStore((s) => s.auth);
+  const aiSource = useStudioStore((s) => s.aiSource);
+  const setAiSource = useStudioStore((s) => s.setAiSource);
+  const desktopCloudStatus = useStudioStore((s) => s.desktopCloudStatus);
+  const cloudAiStatus = useStudioStore((s) => s.cloudAiStatus);
+  const cloudAiLoading = useStudioStore((s) => s.cloudAiLoading);
+  const refreshCloudAiStatus = useStudioStore((s) => s.refreshCloudAiStatus);
+  const redeemDesktopCloudInvite = useStudioStore((s) => s.redeemDesktopCloudInvite);
   const permissionMode = useStudioStore((s) => s.permissionMode);
   const setPermissionMode = useStudioStore((s) => s.setPermissionMode);
   const aiModel = useStudioStore((s) => s.aiModel);
@@ -100,8 +109,36 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
   const [ignoreSelChip, setIgnoreSelChip] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
 
-  const aiLockedByInvite = Boolean(auth?.authEnabled && auth.authenticated && auth.aiAccess === false);
-  const isRegularUser = auth?.role === 'user';
+  const isDesktop = isWailsDesktop();
+  const useDesktopCloud = isDesktop && aiSource === 'cloud';
+  const localHasAgy = Boolean(system?.ai.hasAgy);
+  const cloudConnected = Boolean(desktopCloudStatus?.connected);
+  const cloudAiAccess = Boolean(
+    desktopCloudStatus?.aiAccess && (cloudAiStatus ? cloudAiStatus.aiAccess : true)
+  );
+  const cloudHasAgy = Boolean(cloudAiStatus?.status.hasAgy);
+  const effectiveHasAgy = useDesktopCloud ? cloudHasAgy : localHasAgy;
+  const effectiveAllowFullAccess = useDesktopCloud
+    ? Boolean(cloudAiStatus?.allowAiFullAccess)
+    : Boolean(system?.allowAiFullAccess);
+  const aiNeedsCloudLogin = useDesktopCloud && !cloudConnected;
+  const aiLockedByInvite = useDesktopCloud
+    ? cloudConnected && !cloudAiAccess
+    : !isDesktop && Boolean(auth?.authEnabled && auth.authenticated && auth.aiAccess === false);
+  const isRegularUser = useDesktopCloud ? desktopCloudStatus?.role === 'user' : auth?.role === 'user';
+  const effectiveInviteConfigured = useDesktopCloud
+    ? (cloudAiStatus?.aiInviteConfigured ?? desktopCloudStatus?.aiInviteConfigured)
+    : auth?.aiInviteConfigured;
+  const effectiveUsername = useDesktopCloud
+    ? (cloudAiStatus?.username || desktopCloudStatus?.username || 'user')
+    : (auth?.username || 'user');
+  const isOfflineMode = !isDesktop && engineController.getMode() === 'offline';
+  const sendBlocked =
+    isOfflineMode ||
+    aiNeedsCloudLogin ||
+    aiLockedByInvite ||
+    (isDesktop && !useDesktopCloud && !localHasAgy) ||
+    (useDesktopCloud && cloudConnected && cloudAiAccess && cloudAiStatus !== null && !cloudHasAgy);
 
   const selLabel = selectionSummary(selections, ast);
   useEffect(() => {
@@ -114,19 +151,24 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
     }
   }, [messages, proposals, turns]);
 
-  const isOfflineMode = !isWailsDesktop() && engineController.getMode() === 'offline';
-
   useEffect(() => {
-    if (rightTab === 'ai' && !isOfflineMode && !system?.ai.hasAgy) {
-      void refreshSystemInfo();
+    if (rightTab === 'ai' && !isOfflineMode && !useDesktopCloud && !localHasAgy) {
+      void refreshSystemInfo(false);
     }
-  }, [rightTab, isOfflineMode, system?.ai.hasAgy, refreshSystemInfo]);
+  }, [rightTab, isOfflineMode, useDesktopCloud, localHasAgy, refreshSystemInfo]);
 
   useEffect(() => {
-    if (rightTab === 'ai' && system?.ai.hasAgy && !aiLockedByInvite) {
+    if (rightTab === 'ai' && useDesktopCloud && cloudConnected) {
+      void refreshCloudAiStatus(false);
+      void desktopCloud.aiStream(true).catch(() => {});
+    }
+  }, [rightTab, useDesktopCloud, cloudConnected, refreshCloudAiStatus]);
+
+  useEffect(() => {
+    if (rightTab === 'ai' && effectiveHasAgy && !aiLockedByInvite && !aiNeedsCloudLogin) {
       void loadAiModels(false);
     }
-  }, [rightTab, system?.ai.hasAgy, aiLockedByInvite, loadAiModels]);
+  }, [rightTab, effectiveHasAgy, aiLockedByInvite, aiNeedsCloudLogin, aiSource, loadAiModels]);
 
   if (rightTab !== 'ai') return null;
   const pm = PERM_META[permissionMode];
@@ -164,7 +206,11 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
     setInviteBusy(true);
     setInviteErr('');
     try {
-      await redeemInviteCode(inviteInput.trim());
+      if (useDesktopCloud) {
+        await redeemDesktopCloudInvite(inviteInput.trim());
+      } else {
+        await redeemInviteCode(inviteInput.trim());
+      }
       setInviteInput('');
     } catch (ex) {
       setInviteErr(ex instanceof Error ? ex.message : '邀请码验证失败');
@@ -174,7 +220,7 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
   };
 
   const handleSend = () => {
-    if (!input.trim() || activeTurnId || aiLockedByInvite) return;
+    if (!input.trim() || activeTurnId || sendBlocked) return;
     const text = input.trim();
     setInput('');
     const note = !ignoreSelChip && selLabel ? selLabel : undefined;
@@ -193,6 +239,91 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
           <X size={13} />
         </button>
       </div>
+
+      {/* Desktop Local / Cloud agy Source Switcher */}
+      {isDesktop && (
+        <div
+          data-testid="desktop-ai-source-bar"
+          style={{
+            padding: '6px 10px',
+            borderBottom: '1px solid var(--border-subtle)',
+            background: 'var(--bg-panel)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 4,
+            flexShrink: 0,
+          }}
+        >
+          <div style={{ display: 'flex', gap: 5 }}>
+            <button
+              type="button"
+              data-testid="ai-source-local"
+              className={`btn btn-sm ${aiSource === 'local' ? 'btn-primary' : 'btn-ghost-border'}`}
+              style={{ flex: 1, justifyContent: 'center', height: 26, fontSize: 11, gap: 5 }}
+              disabled={Boolean(activeTurnId)}
+              title="直接调用本机 agy CLI（无需云端登录和邀请码，需本机已安装 agy）"
+              onClick={() => void setAiSource('local', { explicit: true })}
+            >
+              <Laptop size={12} />
+              <span>本机 agy</span>
+              <span
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: '50%',
+                  background: localHasAgy ? 'var(--success)' : 'var(--warn)',
+                  display: 'inline-block',
+                }}
+              />
+            </button>
+            <button
+              type="button"
+              data-testid="ai-source-cloud"
+              className={`btn btn-sm ${aiSource === 'cloud' ? 'btn-primary' : 'btn-ghost-border'}`}
+              style={{ flex: 1, justifyContent: 'center', height: 26, fontSize: 11, gap: 5 }}
+              disabled={Boolean(activeTurnId)}
+              title="通过已连接的云端服务器调用云端 agy CLI（需云端账号登录与 AI 邀请码授权）"
+              onClick={() => void setAiSource('cloud', { explicit: true })}
+            >
+              <Cloud size={12} />
+              <span>云端 agy</span>
+              <span
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: '50%',
+                  background:
+                    cloudConnected && cloudAiAccess && (cloudAiStatus ? cloudHasAgy : true)
+                      ? 'var(--success)'
+                      : 'var(--warn)',
+                  display: 'inline-block',
+                }}
+              />
+            </button>
+          </div>
+          <div style={{ fontSize: 10, color: 'var(--text-muted)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {useDesktopCloud
+                ? cloudConnected
+                  ? `云端: @${effectiveUsername} · ${(cloudAiStatus?.serverUrl || desktopCloudStatus?.serverUrl || '').replace(/^https?:\/\//, '')}`
+                  : '云端: 未登录云端账号'
+                : localHasAgy
+                  ? '本机模式 · 无需登录和邀请码'
+                  : '本机模式 · 未检测到 agy CLI'}
+            </span>
+            {useDesktopCloud && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                style={{ height: 18, fontSize: 9.5, padding: '0 5px', flexShrink: 0 }}
+                onClick={() => setModal('desktop-cloud')}
+              >
+                云端账号
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* 4-tier Permission & Model Bar */}
       <div
@@ -223,9 +354,9 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
             <option value="plan">{PERM_META.plan.label}</option>
             <option value="patch-review">{PERM_META['patch-review'].label}</option>
             <option value="workspace-auto">{PERM_META['workspace-auto'].label}</option>
-            <option value="host-unrestricted" disabled={!system?.allowAiFullAccess || isRegularUser}>
+            <option value="host-unrestricted" disabled={!effectiveAllowFullAccess || isRegularUser}>
               {PERM_META['host-unrestricted'].label}
-              {isRegularUser ? ' (仅管理员)' : !system?.allowAiFullAccess ? ' (需启动参数)' : ''}
+              {isRegularUser ? ' (仅管理员)' : !effectiveAllowFullAccess ? ' (需启动参数)' : ''}
             </option>
           </select>
         </div>
@@ -257,8 +388,8 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
           <button
             className="btn btn-icon btn-sm"
             style={{ width: 24, height: 24, flexShrink: 0 }}
-            title="刷新服务端 agy models 真实可用模型列表"
-            disabled={aiModelsLoading || !system?.ai.hasAgy}
+            title={useDesktopCloud ? '刷新云端服务器 agy models 真实可用模型列表' : '刷新 agy models 真实可用模型列表'}
+            disabled={aiModelsLoading || !effectiveHasAgy || aiLockedByInvite || aiNeedsCloudLogin}
             onClick={() => void loadAiModels(true)}
           >
             <RefreshCw size={11} className={aiModelsLoading ? 'spin' : undefined} />
@@ -271,10 +402,27 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
             <option value="max">极限</option>
           </select>
           <label
-            style={{ fontSize: 10.5, display: 'inline-flex', alignItems: 'center', gap: 3, whiteSpace: 'nowrap', cursor: 'pointer' }}
-            title="独立开关：允许 AI 在全权限模式下直接推送主唱到 SV2（仍受文件名守卫保护）"
+            style={{
+              fontSize: 10.5,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 3,
+              whiteSpace: 'nowrap',
+              cursor: useDesktopCloud ? 'not-allowed' : 'pointer',
+              opacity: useDesktopCloud ? 0.45 : 1,
+            }}
+            title={
+              useDesktopCloud
+                ? '云端 agy 模式下无法直连本机 Synthesizer V Studio 2'
+                : '独立开关：允许 AI 在全权限模式下直接推送主唱到 SV2（仍受文件名守卫保护）'
+            }
           >
-            <input type="checkbox" checked={sv2AutoPush} onChange={(e) => setSv2AutoPush(e.target.checked)} />
+            <input
+              type="checkbox"
+              disabled={useDesktopCloud}
+              checked={useDesktopCloud ? false : sv2AutoPush}
+              onChange={(e) => setSv2AutoPush(e.target.checked)}
+            />
             SV2直推
           </label>
         </div>
@@ -308,50 +456,92 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
             <span style={{ marginLeft: 'auto', opacity: 0.75 }}>{aiModels.length} 个可用</span>
           )}
         </div>
-        {aiModelsError && system?.ai.hasAgy && (
+        {aiModelsError && effectiveHasAgy && (
           <div style={{ fontSize: 10, color: 'var(--warn)', lineHeight: 1.3 }}>
             模型列表获取提示: {aiModelsError}
           </div>
         )}
 
-        {permissionMode === 'host-unrestricted' && auth?.authEnabled && auth.elevated && (
+        {permissionMode === 'host-unrestricted' && (
+          useDesktopCloud
+            ? Boolean(cloudAiStatus?.elevated)
+            : Boolean(auth?.authEnabled && auth.elevated)
+        ) && (
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 10, color: 'var(--danger)' }}>
-            <span>已提权至 {auth.elevatedUntil.slice(11, 19)}</span>
+            <span>
+              已提权至 {((useDesktopCloud ? cloudAiStatus?.elevatedUntil : auth?.elevatedUntil) || '').slice(11, 19)}
+            </span>
             <button className="btn btn-sm" style={{ height: 18, fontSize: 10 }} onClick={() => setModal('elevate')}>
               续期
             </button>
           </div>
         )}
-        {!system?.ai.hasAgy && (
-          <div style={{ fontSize: 10.5, color: 'var(--warn)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, lineHeight: 1.35 }}>
-            <span>
+
+        {/* Missing agy notice (local desktop / cloud desktop / web server) */}
+        {!aiNeedsCloudLogin && !aiLockedByInvite && !effectiveHasAgy && (!useDesktopCloud || !cloudAiLoading) && (
+          <div style={{ fontSize: 10.5, color: 'var(--warn)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, lineHeight: 1.35, flexWrap: 'wrap' }}>
+            <span style={{ flex: 1, minWidth: 140 }}>
               {isOfflineMode ? (
                 <>当前为离线单机模式，切换至「在线同步」或「远端直连」后即可使用服务端 AI 编曲。</>
+              ) : useDesktopCloud ? (
+                cloudAiStatus?.error ? (
+                  <>⚠ 云端 AI 状态获取失败：{cloudAiStatus.error}</>
+                ) : cloudAiStatus?.status.disabled ? (
+                  <>⚠ 云端服务端已显式关闭 AI 代理（<code>--disable-ai</code>）。</>
+                ) : (
+                  <>⚠ 云端服务端未检测到 <code>agy</code> CLI（请确认远端已安装且配置 <code>--agy</code>）。</>
+                )
               ) : system?.ai.disabled ? (
                 <>⚠ 服务端已显式关闭 AI 代理（<code>--disable-ai</code> / <code>"disableAi": true</code>）。</>
-              ) : isWailsDesktop() ? (
-                <>⚠ 未检测到本机 <code>agy</code> CLI，请先安装 Antigravity CLI。</>
+              ) : isDesktop ? (
+                <>⚠ 未检测到本机 <code>agy</code> CLI（本机模式无需登录和授权，但需先在本机安装 Antigravity CLI）。</>
               ) : (
                 <>⚠ 服务端未检测到 <code>agy</code> CLI（请确认服务器已安装且运行用户有权限，或配置 <code>--agy</code> / <code>"agy"</code>）。</>
               )}
             </span>
             {!isOfflineMode && (
-              <button
-                type="button"
-                className="btn btn-sm btn-ghost-border"
-                style={{ height: 22, fontSize: 10, padding: '0 6px', flexShrink: 0 }}
-                disabled={recheckingAgy}
-                onClick={async () => {
-                  setRecheckingAgy(true);
-                  try {
-                    await refreshSystemInfo();
-                  } finally {
-                    setRecheckingAgy(false);
-                  }
-                }}
-              >
-                {recheckingAgy ? '检测中…' : '重试检测'}
-              </button>
+              <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost-border"
+                  style={{ height: 22, fontSize: 10, padding: '0 6px' }}
+                  disabled={recheckingAgy || cloudAiLoading}
+                  onClick={async () => {
+                    setRecheckingAgy(true);
+                    try {
+                      if (useDesktopCloud) {
+                        await refreshCloudAiStatus(true);
+                      } else {
+                        await refreshSystemInfo(true);
+                      }
+                    } finally {
+                      setRecheckingAgy(false);
+                    }
+                  }}
+                >
+                  {recheckingAgy || cloudAiLoading ? '检测中…' : '重试检测'}
+                </button>
+                {isDesktop && !useDesktopCloud && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    style={{ height: 22, fontSize: 10, padding: '0 6px' }}
+                    onClick={() => void setAiSource('cloud', { explicit: true })}
+                  >
+                    切换云端 agy
+                  </button>
+                )}
+                {isDesktop && useDesktopCloud && localHasAgy && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    style={{ height: 22, fontSize: 10, padding: '0 6px' }}
+                    onClick={() => void setAiSource('local', { explicit: true })}
+                  >
+                    切回本机 agy
+                  </button>
+                )}
+              </div>
             )}
           </div>
         )}
@@ -455,7 +645,11 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
         {messages.length === 0 && (
           <div style={{ padding: '12px 4px', display: 'flex', flexDirection: 'column', gap: 8 }}>
             <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-              直接调用服务端 <strong>Antigravity CLI (<code>agy</code>)</strong> 搭配 Tymp MCP 工具（音域检查、规则校验、自动快照），支持<strong>审批确认</strong>与<strong>全权限直写</strong>双轨模式。
+              {isDesktop
+                ? useDesktopCloud
+                  ? <>调用已连接云端服务器的 <strong>Antigravity CLI (<code>agy</code>)</strong>，接受补丁后自动同步写入本机工作区并保留快照。</>
+                  : <>直接调用本机 <strong>Antigravity CLI (<code>agy</code>)</strong>（无需登录与邀请码）搭配 Tymp MCP 工具，支持<strong>审批确认</strong>与<strong>全权限直写</strong>。</>
+                : <>直接调用服务端 <strong>Antigravity CLI (<code>agy</code>)</strong> 搭配 Tymp MCP 工具（音域检查、规则校验、自动快照），支持<strong>审批确认</strong>与<strong>全权限直写</strong>双轨模式。</>}
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
               {QUICK_CHIPS.map((c) => (
@@ -473,8 +667,13 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
 
         {messages.map((m) => (
           <div key={m.id} className={`chat-msg ${m.role}`}>
-            {m.role === 'ai' && (m.model || m.requestedModel || !m.pending) && (
-              <div style={{ fontSize: 9.5, color: 'var(--text-muted)', marginBottom: 3, fontFamily: 'var(--font-mono)' }}>
+            {m.role === 'ai' && (m.model || m.requestedModel || !m.pending || m.aiSource) && (
+              <div style={{ fontSize: 9.5, color: 'var(--text-muted)', marginBottom: 3, fontFamily: 'var(--font-mono)', display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+                {isDesktop && m.aiSource && (
+                  <span className={`badge ${m.aiSource === 'cloud' ? 'badge-accent' : 'badge-info'}`} style={{ fontSize: 9, padding: '0 4px' }}>
+                    {m.aiSource === 'cloud' ? '云端' : '本机'}
+                  </span>
+                )}
                 {m.model ? (
                   <>实际模型: {m.model}</>
                 ) : m.pending ? (
@@ -508,6 +707,51 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
         ))}
       </div>
 
+      {/* Desktop Cloud Login Gate */}
+      {aiNeedsCloudLogin && (
+        <div
+          data-testid="desktop-cloud-ai-login-gate"
+          style={{
+            margin: 10,
+            padding: 12,
+            borderRadius: 9,
+            border: '1px solid var(--accent)',
+            background: 'var(--bg-panel-alt)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+            flexShrink: 0,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, fontSize: 12.5, color: 'var(--text-primary)' }}>
+            <Cloud size={14} color="var(--accent)" /> 云端 agy 需先登录云端账号
+          </div>
+          <div style={{ fontSize: 11, color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+            {desktopCloudStatus?.sessionExpired
+              ? '检测到云端登录会话已过期，已自动退出。请重新登录云端服务器后继续使用云端 agy。'
+              : '登录您的 Tymp 云端服务器账号（并解锁 AI 邀请码）即可使用远端服务器上的 agy 进行编曲；无需开启自动文件同步。'}
+          </div>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => setModal('desktop-cloud')}
+            >
+              <Cloud size={12} /> 打开云端登录 / 账号设置
+            </button>
+            {localHasAgy && (
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost-border"
+                onClick={() => void setAiSource('local', { explicit: true })}
+              >
+                <Laptop size={12} /> 切回本机 agy（免登录）
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Invite-Code Unlock Gate for Registered Accounts Without AI Permission */}
       {aiLockedByInvite && (
         <form
@@ -524,19 +768,31 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
             flexShrink: 0,
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, fontSize: 12.5, color: 'var(--warn)' }}>
-            <Lock size={14} /> AI 辅助编曲需邀请码解锁
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 700, fontSize: 12.5, color: 'var(--warn)' }}>
+              <Lock size={14} /> {useDesktopCloud ? '云端 AI 编曲需邀请码解锁' : 'AI 辅助编曲需邀请码解锁'}
+            </span>
+            {useDesktopCloud && localHasAgy && (
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost-border"
+                style={{ height: 20, fontSize: 10, padding: '0 6px' }}
+                onClick={() => void setAiSource('local', { explicit: true })}
+              >
+                切回本机 agy
+              </button>
+            )}
           </div>
           <div style={{ fontSize: 11, color: 'var(--text-secondary)', lineHeight: 1.45 }}>
-            当前账号 <strong>@{auth?.username || 'user'}</strong> 已正常联机同步独立曲库。输入管理员发放的<strong>邀请码</strong>（即服务端 Token）即可<strong>永久解锁</strong> AI 编曲功能（服务端后续更换 Token 不影响已解锁账号）。
+            当前账号 <strong>@{effectiveUsername}</strong> 已正常联机同步独立曲库。输入管理员发放的<strong>邀请码</strong>（即服务端 Token）即可<strong>永久解锁</strong> AI 编曲功能（服务端后续更换 Token 不影响已解锁账号）。
           </div>
           <div style={{ display: 'flex', gap: 6 }}>
             <input
               type="password"
               value={inviteInput}
               onChange={(e) => { setInviteInput(e.target.value); setInviteErr(''); }}
-              placeholder={auth?.aiInviteConfigured === false ? '服务端未配置邀请码' : '输入 AI 邀请码…'}
-              disabled={inviteBusy || auth?.aiInviteConfigured === false}
+              placeholder={effectiveInviteConfigured === false ? '服务端未配置邀请码' : '输入 AI 邀请码…'}
+              disabled={inviteBusy || effectiveInviteConfigured === false}
               style={{
                 flex: 1,
                 minWidth: 0,
@@ -550,7 +806,7 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
             <button
               type="submit"
               className="btn btn-sm btn-primary"
-              disabled={inviteBusy || !inviteInput.trim() || auth?.aiInviteConfigured === false}
+              disabled={inviteBusy || !inviteInput.trim() || effectiveInviteConfigured === false}
             >
               <KeyRound size={12} /> {inviteBusy ? '验证中…' : '解锁'}
             </button>
@@ -592,8 +848,20 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
         )}
         <textarea
           rows={3}
-          disabled={aiLockedByInvite}
-          placeholder={aiLockedByInvite ? '请先在上方输入邀请码解锁 AI 辅助编曲…' : '输入编曲指令… (Ctrl+Enter 发送)'}
+          disabled={sendBlocked}
+          placeholder={
+            aiNeedsCloudLogin
+              ? '请先登录云端账号后再使用云端 agy…'
+              : aiLockedByInvite
+                ? '请先在上方输入邀请码解锁 AI 辅助编曲…'
+                : isDesktop && !useDesktopCloud && !localHasAgy
+                  ? '未检测到本机 agy CLI（请安装本机 agy 或切换至云端 agy）…'
+                  : useDesktopCloud && cloudAiStatus !== null && !cloudHasAgy
+                    ? '云端服务端未检测到 agy CLI…'
+                    : isOfflineMode
+                      ? '离线模式下不可用 AI，请切换在线模式…'
+                      : `输入编曲指令${isDesktop ? (useDesktopCloud ? '（云端 agy）' : '（本机 agy）') : ''}… (Ctrl+Enter 发送)`
+          }
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
@@ -615,14 +883,14 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
         />
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>
-            审计日志: .tymp-audit.jsonl
+            {useDesktopCloud ? '云端审计: .tymp-audit.jsonl' : '审计日志: .tymp-audit.jsonl'}
           </span>
           {activeTurnId ? (
             <button className="btn btn-sm btn-danger" onClick={() => void killAiTurn()}>
               <OctagonX size={13} /> 终止 AI (Kill)
             </button>
           ) : (
-            <button className="btn btn-sm btn-primary" onClick={handleSend} disabled={!input.trim() || aiLockedByInvite}>
+            <button className="btn btn-sm btn-primary" onClick={handleSend} disabled={!input.trim() || sendBlocked}>
               <Send size={12} /> 发送
             </button>
           )}

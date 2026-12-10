@@ -101,7 +101,8 @@ type ChatRequest struct {
 }
 
 type StreamEvent struct {
-	Type           string          `json:"type"` // started | thought | delta | tool_call | tool_result | proposal | turn_applied | done | error
+	Type           string          `json:"type"`             // started | thought | delta | tool_call | tool_result | proposal | turn_applied | done | error
+	Source         string          `json:"source,omitempty"` // local | cloud
 	TurnID         string          `json:"turnId"`
 	ConversationID string          `json:"conversationId,omitempty"`
 	Model          string          `json:"model,omitempty"`
@@ -192,10 +193,11 @@ type Status struct {
 type EmitFunc func(ev StreamEvent)
 
 type Orchestrator struct {
-	cfg   Config
-	store *workspace.Store
-	eng   *engine.Engine
-	emit  EmitFunc
+	cfg     Config
+	agyHint string
+	store   *workspace.Store
+	eng     *engine.Engine
+	emit    EmitFunc
 
 	mu            sync.RWMutex
 	active        map[string]*activeRun
@@ -218,12 +220,17 @@ type activeRun struct {
 }
 
 func FindAgy(hint string) string {
-	candidates := make([]string, 0, 6)
+	candidates := make([]string, 0, 8)
 	if h := strings.TrimSpace(hint); h != "" {
 		candidates = append(candidates, h)
 	}
 	if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
 		candidates = append(candidates, filepath.Join(localApp, "agy", "bin", "agy.exe"))
+	}
+	if runtime.GOOS == "windows" {
+		if prof := strings.TrimSpace(os.Getenv("USERPROFILE")); prof != "" {
+			candidates = append(candidates, filepath.Join(prof, "AppData", "Local", "agy", "bin", "agy.exe"))
+		}
 	}
 	if home := strings.TrimSpace(os.Getenv("HOME")); home != "" {
 		candidates = append(candidates, filepath.Join(home, ".local", "bin", "agy"))
@@ -243,11 +250,12 @@ func FindAgy(hint string) string {
 }
 
 func NewOrchestrator(cfg Config, store *workspace.Store, eng *engine.Engine, emit EmitFunc) *Orchestrator {
+	hint := strings.TrimSpace(cfg.AgyPath)
 	if cfg.DisableAI {
 		cfg.AgyPath = ""
 		cfg.AllowAIFullAccess = false
 	} else {
-		cfg.AgyPath = FindAgy(cfg.AgyPath)
+		cfg.AgyPath = FindAgy(hint)
 	}
 	if cfg.SelfExePath == "" {
 		if p, err := os.Executable(); err == nil {
@@ -261,6 +269,7 @@ func NewOrchestrator(cfg Config, store *workspace.Store, eng *engine.Engine, emi
 	}
 	return &Orchestrator{
 		cfg:       cfg,
+		agyHint:   hint,
 		store:     store,
 		eng:       eng,
 		emit:      emit,
@@ -268,6 +277,31 @@ func NewOrchestrator(cfg Config, store *workspace.Store, eng *engine.Engine, emi
 		proposals: make(map[string]*PatchProposal),
 		turns:     make(map[string]*TurnRecord),
 	}
+}
+
+// RecheckAgy dynamically re-scans the host for the agy CLI binary (unless AI is explicitly disabled).
+func (o *Orchestrator) RecheckAgy() string {
+	o.mu.RLock()
+	disabled := o.cfg.DisableAI
+	hint := o.agyHint
+	o.mu.RUnlock()
+	if disabled {
+		return ""
+	}
+	found := FindAgy(hint)
+	o.SetAgyPath(found)
+	return found
+}
+
+// SetAgyPath updates the resolved agy CLI path and invalidates cached models if the path changed.
+func (o *Orchestrator) SetAgyPath(path string) {
+	o.mu.Lock()
+	if !o.cfg.DisableAI && o.cfg.AgyPath != path {
+		o.cfg.AgyPath = path
+		o.cachedModels = nil
+		o.modelsAt = time.Time{}
+	}
+	o.mu.Unlock()
 }
 
 func (o *Orchestrator) InternalToken() string { return o.cfg.InternalToken }
@@ -355,6 +389,7 @@ func ReadAgyDefaultModel() string {
 		return ""
 	}
 	candidates := []string{
+		filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"),
 		filepath.Join(home, ".gemini", "config", "settings.json"),
 		filepath.Join(home, ".gemini", "antigravity", "settings.json"),
 		filepath.Join(home, ".agy", "settings.json"),
@@ -386,6 +421,9 @@ func (o *Orchestrator) ListModels(ctx context.Context, refresh bool) ([]ModelInf
 	o.mu.RUnlock()
 
 	defModel := ReadAgyDefaultModel()
+	if agyPath == "" {
+		agyPath = o.RecheckAgy()
+	}
 	if agyPath == "" {
 		return nil, defModel, lastModel, ErrAgyNotFound
 	}
@@ -420,14 +458,15 @@ func (o *Orchestrator) ListModels(ctx context.Context, refresh bool) ([]ModelInf
 }
 
 // BuildAgyArgs constructs strictly validated agy CLI arguments for each of the 4 permission tiers.
+// Uses `--input-format stream-json --output-format stream-json` without `-p` so agy 1.5+ reads
+// NDJSON prompts cleanly from stdin without `-p` consuming subsequent flags or hitting OS arg limits.
 func BuildAgyArgs(req ChatRequest, cfg Config, mcpSettingsJSON string) ([]string, error) {
 	model := strings.TrimSpace(req.Model)
 	effort := strings.TrimSpace(req.Effort)
-	if effort != "low" && effort != "medium" && effort != "high" && effort != "max" && effort != "xhigh" {
+	if effort != "none" && effort != "low" && effort != "medium" && effort != "high" && effort != "max" && effort != "xhigh" {
 		effort = "medium"
 	}
 	args := []string{
-		"-p",
 		"--input-format", "stream-json",
 		"--output-format", "stream-json",
 	}
@@ -477,16 +516,20 @@ func newID(prefix string) string {
 	return fmt.Sprintf("%s_%s", prefix, hex.EncodeToString(b[:]))
 }
 
-func (o *Orchestrator) buildMcpSettings(turnID string, perm PermissionMode, sv2Auto bool) string {
+func (o *Orchestrator) writeWorkspaceMcpPlugin(wsRoot, turnID string, perm PermissionMode, sv2Auto bool) func() {
 	o.mu.RLock()
 	baseURL := o.cfg.StagingBaseURL
 	selfExe := o.cfg.SelfExePath
 	tok := o.cfg.InternalToken
 	o.mu.RUnlock()
-	if selfExe == "" {
-		return ""
+	if strings.TrimSpace(wsRoot) == "" || strings.TrimSpace(selfExe) == "" {
+		return nil
 	}
-	mcpArgs := []string{"--mcp", "--workspace", o.store.Root(), "--permission", string(perm), "--turn-id", turnID}
+	lowExe := strings.ToLower(selfExe)
+	if strings.HasSuffix(lowExe, ".test") || strings.HasSuffix(lowExe, ".test.exe") {
+		return nil
+	}
+	mcpArgs := []string{"--mcp", "--workspace", wsRoot, "--permission", string(perm), "--turn-id", turnID}
 	if baseURL != "" {
 		mcpArgs = append(mcpArgs, "--staging-url", baseURL)
 	}
@@ -496,7 +539,7 @@ func (o *Orchestrator) buildMcpSettings(turnID string, perm PermissionMode, sv2A
 	env := map[string]string{
 		"TYMP_MCP_TOKEN": tok,
 	}
-	obj := map[string]any{
+	cfgObj := map[string]any{
 		"mcpServers": map[string]any{
 			"tymp": map[string]any{
 				"command": selfExe,
@@ -505,8 +548,32 @@ func (o *Orchestrator) buildMcpSettings(turnID string, perm PermissionMode, sv2A
 			},
 		},
 	}
-	b, _ := json.Marshal(obj)
-	return string(b)
+	cfgBytes, err := json.MarshalIndent(cfgObj, "", "  ")
+	if err != nil {
+		return nil
+	}
+	agentsDir := filepath.Join(wsRoot, ".agents")
+	pluginsDir := filepath.Join(agentsDir, "plugins")
+	plugDir := filepath.Join(pluginsDir, "tymp-studio-mcp")
+	if err := os.MkdirAll(plugDir, 0o700); err != nil {
+		return nil
+	}
+	_ = os.WriteFile(filepath.Join(plugDir, "plugin.json"), []byte("{\n  \"name\": \"tymp-studio-mcp\"\n}\n"), 0o600)
+	if err := os.WriteFile(filepath.Join(plugDir, "mcp_config.json"), append(cfgBytes, '\n'), 0o600); err != nil {
+		return nil
+	}
+	return func() {
+		o.mu.RLock()
+		stillActive := len(o.active) > 0
+		o.mu.RUnlock()
+		if stillActive {
+			return
+		}
+		_ = os.RemoveAll(plugDir)
+		// Only remove parent directories if they are empty (never disturb user's own .agents content).
+		_ = os.Remove(pluginsDir)
+		_ = os.Remove(agentsDir)
+	}
 }
 
 func (o *Orchestrator) RegisterProposal(prop *PatchProposal) (*PatchProposal, error) {
@@ -744,7 +811,15 @@ func (o *Orchestrator) GetTurnDraft(turnID string) (*TurnDraft, bool) {
 
 // StartChat starts an async streaming agy CLI turn and immediately returns the turnID.
 func (o *Orchestrator) StartChat(req ChatRequest) (string, error) {
-	if o.cfg.AgyPath == "" {
+	o.mu.RLock()
+	agyPath := o.cfg.AgyPath
+	cfgCopy := o.cfg
+	o.mu.RUnlock()
+	if agyPath == "" {
+		agyPath = o.RecheckAgy()
+		cfgCopy.AgyPath = agyPath
+	}
+	if agyPath == "" {
 		return "", ErrAgyNotFound
 	}
 	perm := req.Permission
@@ -753,8 +828,8 @@ func (o *Orchestrator) StartChat(req ChatRequest) (string, error) {
 	}
 	req.Permission = perm
 	turnID := newID("turn")
-	mcpCfg := o.buildMcpSettings(turnID, perm, req.Sv2AutoPush)
-	args, err := BuildAgyArgs(req, o.cfg, mcpCfg)
+	// agy 1.5+ rejects `"mcpServers"` inside `--settings`; pass MCP config via workspace `.agents/plugins/tymp-studio-mcp/mcp_config.json`.
+	args, err := BuildAgyArgs(req, cfgCopy, "")
 	if err != nil {
 		return "", err
 	}
@@ -815,19 +890,26 @@ func (o *Orchestrator) StartChat(req ChatRequest) (string, error) {
 	o.turns[turnID] = tr
 	o.mu.Unlock()
 
+	cleanupPlugin := o.writeWorkspaceMcpPlugin(turnWsRoot, turnID, perm, req.Sv2AutoPush)
 	ctx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(ctx, o.cfg.AgyPath, args...)
-	cmd.Dir = o.store.Root()
+	cmd := exec.CommandContext(ctx, agyPath, args...)
+	cmd.Dir = turnWsRoot
 	setupProcGroup(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cancel()
+		if cleanupPlugin != nil {
+			cleanupPlugin()
+		}
 		return "", err
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		stdin.Close()
 		cancel()
+		if cleanupPlugin != nil {
+			cleanupPlugin()
+		}
 		return "", err
 	}
 	stderr, err := cmd.StderrPipe()
@@ -835,10 +917,16 @@ func (o *Orchestrator) StartChat(req ChatRequest) (string, error) {
 		stdin.Close()
 		stdout.Close()
 		cancel()
+		if cleanupPlugin != nil {
+			cleanupPlugin()
+		}
 		return "", err
 	}
 	if err := cmd.Start(); err != nil {
 		cancel()
+		if cleanupPlugin != nil {
+			cleanupPlugin()
+		}
 		return "", fmt.Errorf("failed to start agy: %w", err)
 	}
 
@@ -846,11 +934,14 @@ func (o *Orchestrator) StartChat(req ChatRequest) (string, error) {
 	o.active[turnID] = &activeRun{cancel: cancel, cmd: cmd}
 	o.mu.Unlock()
 
-	go o.pumpTurn(ctx, turnID, req, tr, cmd, stdin, stdout, stderr)
+	go o.pumpTurn(ctx, turnID, req, tr, cmd, stdin, stdout, stderr, cleanupPlugin)
 	return turnID, nil
 }
 
 func (o *Orchestrator) send(ev StreamEvent) {
+	if ev.Source == "" {
+		ev.Source = "local"
+	}
 	ev.Timestamp = time.Now().Format(time.RFC3339)
 	if o.emit != nil {
 		o.emit(ev)
@@ -858,11 +949,14 @@ func (o *Orchestrator) send(ev StreamEvent) {
 }
 
 func (o *Orchestrator) pumpTurn(ctx context.Context, turnID string, req ChatRequest, tr *TurnRecord,
-	cmd *exec.Cmd, stdin io.WriteCloser, stdout, stderr io.ReadCloser) {
+	cmd *exec.Cmd, stdin io.WriteCloser, stdout, stderr io.ReadCloser, cleanupPlugin func()) {
 	defer func() {
 		o.mu.Lock()
 		delete(o.active, turnID)
 		o.mu.Unlock()
+		if cleanupPlugin != nil {
+			cleanupPlugin()
+		}
 	}()
 
 	o.send(StreamEvent{Type: "started", TurnID: turnID, ConversationID: req.ConversationID, Model: tr.Model})
@@ -896,20 +990,27 @@ func (o *Orchestrator) pumpTurn(ctx context.Context, turnID string, req ChatRequ
 	pb.WriteString(req.Prompt)
 
 	inMsg, _ := json.Marshal(map[string]any{
-		"type":    "user",
+		"event":   "user",
 		"message": map[string]any{"role": "user", "content": pb.String()},
 	})
 	_, _ = stdin.Write(append(inMsg, '\n'))
 	_ = stdin.Close()
 
 	var errBuf strings.Builder
+	stderrDone := make(chan struct{})
 	go func() {
+		defer close(stderrDone)
 		sc := bufio.NewScanner(stderr)
 		for sc.Scan() {
 			errBuf.WriteString(sc.Text())
 			errBuf.WriteByte('\n')
 		}
 	}()
+
+	streamedText := false
+	streamErr := ""
+	terminalErrEmitted := false
+	emittedToolSteps := make(map[int]bool)
 
 	sc := bufio.NewScanner(stdout)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -920,12 +1021,11 @@ func (o *Orchestrator) pumpTurn(ctx context.Context, turnID string, req ChatRequ
 		}
 		var obj map[string]any
 		if json.Unmarshal([]byte(line), &obj) != nil {
+			streamedText = true
 			o.send(StreamEvent{Type: "delta", TurnID: turnID, Text: line + "\n"})
 			continue
 		}
-		if cid, _ := obj["conversation_id"].(string); cid != "" {
-			tr.ConversationID = cid
-		} else if cid, _ := obj["session_id"].(string); cid != "" {
+		if cid := extractConversationID(obj); cid != "" {
 			tr.ConversationID = cid
 		}
 		if rm := extractEventModel(obj); rm != "" && rm != tr.Model {
@@ -934,6 +1034,110 @@ func (o *Orchestrator) pumpTurn(ctx context.Context, turnID string, req ChatRequ
 			o.lastUsedModel = rm
 			o.mu.Unlock()
 		}
+
+		// Modern agy 1.5+ stream-json protocol uses `"event": "init" | "step_update" | "result" | "error"`.
+		if evName, _ := obj["event"].(string); evName != "" {
+			switch evName {
+			case "init":
+				if tr.Model != "" || tr.ConversationID != "" {
+					o.send(StreamEvent{Type: "started", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model})
+				}
+			case "step_update":
+				su, _ := obj["step_update"].(map[string]any)
+				if su == nil {
+					break
+				}
+				stepType, _ := su["step_type"].(string)
+				state, _ := su["state"].(string)
+				stepIdx := -1
+				if idxF, ok := su["step_index"].(float64); ok {
+					stepIdx = int(idxF)
+				}
+				switch stepType {
+				case "user_input":
+					// Do not echo the user prompt back as assistant output.
+				case "agent_response":
+					if th := firstNonEmptyString(su, "thought_delta", "thinking_delta", "reasoning_delta"); th != "" {
+						o.send(StreamEvent{Type: "thought", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Text: th})
+					}
+					if td := firstNonEmptyString(su, "text_delta", "delta", "text"); td != "" {
+						streamedText = true
+						o.send(StreamEvent{Type: "delta", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Text: td})
+					}
+				case "thinking", "thought", "reasoning":
+					if th := firstNonEmptyString(su, "thought_delta", "thinking_delta", "reasoning_delta", "text_delta", "delta", "text"); th != "" {
+						o.send(StreamEvent{Type: "thought", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Text: th})
+					}
+				case "tool":
+					toolName, _ := su["tool_name"].(string)
+					var toolArgs any
+					if ti, ok := su["tool_info"].(map[string]any); ok {
+						if toolName == "" {
+							toolName, _ = ti["name"].(string)
+						}
+						if p, exists := ti["parameters"]; exists {
+							toolArgs = p
+						} else if p, exists := ti["input"]; exists {
+							toolArgs = p
+						} else if p, exists := ti["arguments"]; exists {
+							toolArgs = p
+						}
+					}
+					if strings.EqualFold(state, "ACTIVE") || (stepIdx >= 0 && !emittedToolSteps[stepIdx]) {
+						if stepIdx < 0 || !emittedToolSteps[stepIdx] {
+							if stepIdx >= 0 {
+								emittedToolSteps[stepIdx] = true
+							}
+							if toolName != "" {
+								tr.ToolCalls = append(tr.ToolCalls, toolName)
+							}
+							o.send(StreamEvent{Type: "tool_call", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, ToolName: toolName, ToolArgs: toolArgs})
+						}
+					}
+					if strings.EqualFold(state, "DONE") || strings.EqualFold(state, "ERROR") {
+						resTxt := firstNonEmptyString(su, "error", "output", "tool_result", "text_delta")
+						o.send(StreamEvent{Type: "tool_result", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, ToolName: toolName, Text: resTxt})
+					}
+				default:
+					if td := firstNonEmptyString(su, "text_delta"); td != "" {
+						streamedText = true
+						o.send(StreamEvent{Type: "delta", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Text: td})
+					}
+				}
+			case "result":
+				res, _ := obj["result"].(map[string]any)
+				if res == nil {
+					break
+				}
+				status, _ := res["status"].(string)
+				errStr, _ := res["error"].(string)
+				if strings.EqualFold(status, "ERROR") || strings.TrimSpace(errStr) != "" {
+					msg := strings.TrimSpace(errStr)
+					if msg == "" {
+						msg = "agy CLI returned error status"
+					}
+					streamErr = msg
+					terminalErrEmitted = true
+					o.send(StreamEvent{Type: "error", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Error: msg})
+				} else if !streamedText {
+					if respStr, _ := res["response"].(string); respStr != "" {
+						streamedText = true
+						o.send(StreamEvent{Type: "delta", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Text: respStr})
+					}
+				}
+			case "error":
+				msg := strings.TrimSpace(extractAnyText(obj))
+				if msg == "" {
+					msg = "agy CLI error"
+				}
+				streamErr = msg
+				terminalErrEmitted = true
+				o.send(StreamEvent{Type: "error", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Error: msg})
+			}
+			continue
+		}
+
+		// Legacy `"type"` stream-json compatibility (older CLIs / unit-test mocks).
 		evType, _ := obj["type"].(string)
 		switch evType {
 		case "thinking", "thought", "reasoning":
@@ -949,15 +1153,22 @@ func (o *Orchestrator) pumpTurn(ctx context.Context, turnID string, req ChatRequ
 			if tn != "" {
 				tr.ToolCalls = append(tr.ToolCalls, tn)
 			}
-			o.send(StreamEvent{Type: "tool_call", TurnID: turnID, Model: tr.Model, ToolName: tn, ToolArgs: obj["input"]})
+			o.send(StreamEvent{Type: "tool_call", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, ToolName: tn, ToolArgs: obj["input"]})
 		case "tool_result":
 			tn, _ := obj["name"].(string)
-			o.send(StreamEvent{Type: "tool_result", TurnID: turnID, Model: tr.Model, ToolName: tn, Text: extractAnyText(obj)})
+			o.send(StreamEvent{Type: "tool_result", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, ToolName: tn, Text: extractAnyText(obj)})
 		case "error":
-			o.send(StreamEvent{Type: "error", TurnID: turnID, Model: tr.Model, Error: extractAnyText(obj)})
+			msg := strings.TrimSpace(extractAnyText(obj))
+			if msg == "" {
+				msg = "agy CLI error"
+			}
+			streamErr = msg
+			terminalErrEmitted = true
+			o.send(StreamEvent{Type: "error", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Error: msg})
 		default:
 			txt := extractAnyText(obj)
 			if txt != "" {
+				streamedText = true
 				o.send(StreamEvent{Type: "delta", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Text: txt})
 			} else if evType == "system" || evType == "init" {
 				if tr.Model != "" {
@@ -968,6 +1179,7 @@ func (o *Orchestrator) pumpTurn(ctx context.Context, turnID string, req ChatRequ
 	}
 
 	waitErr := cmd.Wait()
+	<-stderrDone
 	tr.FinishedAt = time.Now().Format(time.RFC3339)
 
 	// Detect direct file edits made during autonomous full-access turns for hot-reload + A/B preview
@@ -1008,18 +1220,48 @@ func (o *Orchestrator) pumpTurn(ctx context.Context, turnID string, req ChatRequ
 		AfterSHA256:    afterSHA,
 		Action:         "run",
 	}
-	if waitErr != nil && ctx.Err() == nil {
-		msg := strings.TrimSpace(errBuf.String())
+	if (waitErr != nil && ctx.Err() == nil) || streamErr != "" {
+		msg := streamErr
 		if msg == "" {
+			msg = strings.TrimSpace(errBuf.String())
+		}
+		if msg == "" && waitErr != nil {
 			msg = waitErr.Error()
 		}
 		audit.Error = msg
 		_ = o.store.AppendAudit(audit)
-		o.send(StreamEvent{Type: "error", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Error: msg})
+		if !terminalErrEmitted {
+			o.send(StreamEvent{Type: "error", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Error: msg})
+		}
 		return
 	}
 	_ = o.store.AppendAudit(audit)
 	o.send(StreamEvent{Type: "done", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Turn: tr})
+}
+
+func firstNonEmptyString(obj map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if s, ok := obj[k].(string); ok && s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func extractConversationID(obj map[string]any) string {
+	for _, k := range []string{"conversation_id", "session_id", "conversationId"} {
+		if s, ok := obj[k].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	for _, nest := range []string{"init", "step_update", "result", "session", "metadata"} {
+		if sub, ok := obj[nest].(map[string]any); ok {
+			if s := extractConversationID(sub); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
 }
 
 func extractEventModel(obj map[string]any) string {
@@ -1028,7 +1270,7 @@ func extractEventModel(obj map[string]any) string {
 			return strings.TrimSpace(s)
 		}
 	}
-	for _, nest := range []string{"message", "metadata", "result", "usage", "session", "data"} {
+	for _, nest := range []string{"init", "step_update", "message", "metadata", "result", "usage", "session", "data"} {
 		if sub, ok := obj[nest].(map[string]any); ok {
 			if s := extractEventModel(sub); s != "" {
 				return s
@@ -1039,7 +1281,7 @@ func extractEventModel(obj map[string]any) string {
 }
 
 func extractAnyText(obj map[string]any) string {
-	for _, k := range []string{"delta", "text", "content", "result", "error", "message"} {
+	for _, k := range []string{"text_delta", "thought_delta", "thinking_delta", "reasoning_delta", "delta", "text", "response", "content", "result", "error", "message"} {
 		v, ok := obj[k]
 		if !ok || v == nil {
 			continue

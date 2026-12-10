@@ -146,11 +146,11 @@ export class HybridSyncBackend implements StudioBackend {
     }
   }
 
-  public async systemInfo(): Promise<SystemInfo> {
+  public async systemInfo(refresh = false): Promise<SystemInfo> {
     const net = await getNetworkStatus();
     if (!net.connected) return this.local.systemInfo();
     try {
-      const info = await this.withBootTimeout(this.remote.systemInfo());
+      const info = await this.withBootTimeout(this.remote.systemInfo(refresh));
       return {
         ...info,
         capabilities: { ...info.capabilities, hasSvpC: true },

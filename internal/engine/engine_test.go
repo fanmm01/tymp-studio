@@ -102,8 +102,13 @@ func TestEngineSvpJianpuAndPermissions(t *testing.T) {
 	if err != nil || !strings.Contains(strings.Join(aFull, " "), "--dangerously-skip-permissions") || strings.Contains(strings.Join(aFull, " "), "--sandbox") {
 		t.Fatalf("unexpected full-access args: %v err=%v", aFull, err)
 	}
+	for _, tok := range aFull {
+		if tok == "-p" || tok == "--print" {
+			t.Fatalf("BuildAgyArgs must NOT pass bare -p/--print with --input-format stream-json, got: %v", aFull)
+		}
+	}
 	aWs, err := ai.BuildAgyArgs(ai.ChatRequest{Permission: ai.PermWorkspaceAuto}, cfgNoFull, "")
-	if err != nil || !strings.Contains(strings.Join(aWs, " "), "--mode auto --sandbox") {
+	if err != nil || !strings.Contains(strings.Join(aWs, " "), "--mode auto --sandbox") || !strings.Contains(strings.Join(aWs, " "), "--input-format stream-json --output-format stream-json") {
 		t.Fatalf("unexpected workspace-auto args: %v err=%v", aWs, err)
 	}
 }

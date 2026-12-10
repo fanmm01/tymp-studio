@@ -17,7 +17,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { api, engineController, type ApiError } from '../api/client';
+import { api, desktopCloud, engineController, isWailsDesktop, type ApiError } from '../api/client';
 import {
   canEncryptCredentialsLocally,
   clearSavedCredential,
@@ -1437,17 +1437,25 @@ const ElevateModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   const [ttl, setTtl] = useState(60);
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
+  const aiSource = useStudioStore((s) => s.aiSource);
   const refreshAuth = useStudioStore((s) => s.refreshAuth);
+  const refreshCloudAiStatus = useStudioStore((s) => s.refreshCloudAiStatus);
   const showToast = useStudioStore((s) => s.showToast);
+  const isDesktopCloud = isWailsDesktop() && aiSource === 'cloud';
 
   const submit = async () => {
     setBusy(true);
     setErr('');
     try {
-      await api.aiElevate(secret, ttl);
-      await refreshAuth();
+      if (isDesktopCloud) {
+        await desktopCloud.aiElevate(secret, ttl);
+        await refreshCloudAiStatus(true);
+      } else {
+        await api.aiElevate(secret, ttl);
+        await refreshAuth();
+      }
       useStudioStore.setState({ permissionMode: 'host-unrestricted' });
-      showToast(`已开启 AI 全权限无限制模式 (${ttl} 分钟)`, 'warn');
+      showToast(`已开启${isDesktopCloud ? '云端 ' : ''}AI 全权限无限制模式 (${ttl} 分钟)`, 'warn');
       onClose();
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
@@ -1631,10 +1639,11 @@ const UnsavedGuardModal: React.FC = () => {
   const unsavedPrompt = useStudioStore((s) => s.unsavedPrompt);
   const resolveUnsavedPrompt = useStudioStore((s) => s.resolveUnsavedPrompt);
   if (!unsavedPrompt) return null;
+  const isExit = unsavedPrompt.actionLabel.includes('退出');
 
   return (
     <ModalShell
-      title={<><AlertTriangle size={15} color="var(--warn)" /> 未保存的修改</>}
+      title={<><AlertTriangle size={15} color="var(--warn)" /> {isExit ? '未保存便退出警告' : '未保存的修改'}</>}
       width={440}
       zIndex={1100}
       onClose={() => resolveUnsavedPrompt('cancel')}
@@ -1649,10 +1658,10 @@ const UnsavedGuardModal: React.FC = () => {
             style={{ color: 'var(--danger)', borderColor: 'var(--danger)' }}
             onClick={() => resolveUnsavedPrompt('discard')}
           >
-            放弃改动
+            {isExit ? '放弃并退出' : '放弃改动'}
           </button>
           <button className="btn btn-primary" data-testid="unsaved-save" onClick={() => resolveUnsavedPrompt('save')}>
-            保存并继续
+            {isExit ? '保存并退出' : '保存并继续'}
           </button>
         </>
       }

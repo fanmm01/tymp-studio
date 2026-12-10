@@ -61,6 +61,18 @@ const mockApi = vi.hoisted(() => ({
 
 vi.mock('../../api/client', () => ({
   api: mockApi,
+  desktopCloud: {
+    aiStatus: vi.fn(),
+    aiModels: vi.fn(),
+    aiStream: vi.fn().mockResolvedValue({ ok: true, active: false }),
+    aiChat: vi.fn(),
+    aiKill: vi.fn(),
+    aiElevate: vi.fn(),
+    aiAcceptProposal: vi.fn(),
+    aiRejectProposal: vi.fn(),
+    aiRollbackTurn: vi.fn(),
+    redeemInvite: vi.fn(),
+  },
   isWailsDesktop: () => true,
 }));
 
@@ -344,7 +356,13 @@ describe('studioStore lifecycle & race condition guards (#2, #3, #4, #8, #9, #11
 
   it('#10 & #11 merges fast WS delta+done arriving BEFORE /ai/chat HTTP response without duplicate bubble or fake model', async () => {
     useStudioStore.getState().loadOpenedResult(makeFileRes('ai.tymp', 'v0', 'sha0'));
-    useStudioStore.setState({ messages: [], activeTurnId: null, aiModel: 'gemini-4-neon-high' });
+    const prevSys = useStudioStore.getState().system;
+    useStudioStore.setState({
+      messages: [],
+      activeTurnId: null,
+      aiModel: 'gemini-4-neon-high',
+      system: prevSys ? { ...prevSys, ai: { ...prevSys.ai, hasAgy: true, agyPath: 'agy' } } : prevSys,
+    });
 
     const deferredChat = makeDeferred<{ turnId: string }>();
     mockApi.aiChat.mockReturnValueOnce(deferredChat.promise);

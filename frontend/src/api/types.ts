@@ -213,6 +213,7 @@ export interface ProjectMeta {
   collapsedVoices?: number[];
   mixer?: Record<string, MixerChannel>;
   conversationId?: string;
+  cloudConversationId?: string;
   sv2InstanceId?: string;
   sv2ProjectFilter?: string;
   lyricDrafts?: SparseLyricDraft[];
@@ -223,6 +224,7 @@ export type PitchMode = 'octave-band' | 'diatonic-roll' | 'chromatic-roll';
 export type AuxMode = 'auto' | 'expanded' | 'compact';
 export type EditMode = 'edit' | 'aux-ins';
 export type PermissionMode = 'plan' | 'patch-review' | 'workspace-auto' | 'host-unrestricted';
+export type AiSource = 'local' | 'cloud';
 
 export interface AuthStatus {
   authEnabled: boolean;
@@ -301,6 +303,7 @@ export interface FileReadResult {
 export interface PatchProposal {
   id: string;
   turnId: string;
+  source?: AiSource;
   workspaceRoot?: string;
   filePath: string;
   baseSha256?: string;
@@ -316,6 +319,7 @@ export interface PatchProposal {
 
 export interface TurnRecord {
   turnId: string;
+  source?: AiSource;
   conversationId?: string;
   filePath: string;
   permission: PermissionMode;
@@ -335,6 +339,7 @@ export interface TurnRecord {
 
 export interface AiStreamEvent {
   type: 'started' | 'thought' | 'delta' | 'tool_call' | 'tool_result' | 'proposal' | 'turn_applied' | 'done' | 'error';
+  source?: AiSource;
   turnId: string;
   conversationId?: string;
   model?: string;
@@ -458,4 +463,18 @@ export interface DesktopCloudSingleResult {
   sha256?: string;
   conflict?: DesktopCloudConflict;
   message: string;
+}
+
+export interface DesktopCloudAiStatus {
+  connected: boolean;
+  serverUrl?: string;
+  username?: string;
+  role?: string;
+  aiAccess: boolean;
+  aiInviteConfigured: boolean;
+  allowAiFullAccess: boolean;
+  elevated: boolean;
+  elevatedUntil?: string;
+  status: SystemInfo['ai'];
+  error?: string;
 }

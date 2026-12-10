@@ -294,8 +294,8 @@ export class RemoteDirectBackend implements StudioBackend {
     return this.reqJSON<{ ok: boolean }>('/api/v1/auth/logout', { method: 'POST' });
   }
 
-  public systemInfo() {
-    return this.reqJSON<SystemInfo>('/api/v1/system');
+  public systemInfo(refresh = false) {
+    return this.reqJSON<SystemInfo>(refresh ? '/api/v1/system?refresh=1' : '/api/v1/system');
   }
 
   public async instruments(): Promise<InstrumentCatalog> {
@@ -623,11 +623,15 @@ export class RemoteDirectBackend implements StudioBackend {
       const u4 = winRuntime.EventsOn('tymp:cloud_status', (d) =>
         handlers.onCloudStatus?.(d as DesktopCloudStatus)
       );
+      const u5 = winRuntime.EventsOn('tymp:request_close', (d) =>
+        handlers.onRequestClose?.((d as { filePath?: string }) ?? {})
+      );
       return () => {
         u1?.();
         u2?.();
         u3?.();
         u4?.();
+        u5?.();
       };
     }
 

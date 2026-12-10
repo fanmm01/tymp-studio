@@ -32,15 +32,38 @@ type DesktopConfig struct {
 }
 
 type DesktopApp struct {
-	ctx       context.Context
-	svc       *app.Service
-	unsub     func()
-	ln        net.Listener
-	srv       *http.Server
-	token     string
-	statePath string
-	winMu     sync.Mutex
-	winState  desktopwin.WindowState
+	ctx            context.Context
+	svc            *app.Service
+	unsub          func()
+	ln             net.Listener
+	srv            *http.Server
+	token          string
+	statePath      string
+	winMu          sync.Mutex
+	winState       desktopwin.WindowState
+	closeMu        sync.Mutex
+	dirty          bool
+	dirtyFilePath  string
+	closeSyncReady bool
+	forceClose     bool
+}
+
+func (d *DesktopApp) setDirtyState(dirty bool, filePath string) {
+	d.closeMu.Lock()
+	d.dirty = dirty
+	d.dirtyFilePath = filePath
+	d.closeSyncReady = true
+	d.closeMu.Unlock()
+}
+
+func (d *DesktopApp) confirmClose() {
+	d.closeMu.Lock()
+	d.forceClose = true
+	ctx := d.ctx
+	d.closeMu.Unlock()
+	if ctx != nil {
+		go runtime.Quit(ctx)
+	}
 }
 
 func (d *DesktopApp) startup(ctx context.Context) {
@@ -94,6 +117,37 @@ func (d *DesktopApp) ensureFitsCurrentScreen(ctx context.Context) {
 }
 
 func (d *DesktopApp) beforeClose(ctx context.Context) bool {
+	d.closeMu.Lock()
+	dirty := d.dirty
+	dirtyPath := d.dirtyFilePath
+	force := d.forceClose
+	webReady := d.closeSyncReady
+	d.closeMu.Unlock()
+
+	if dirty && !force {
+		if webReady {
+			// Restore window if closed from taskbar while minimized so the user sees the exit warning dialog.
+			runtime.WindowUnminimise(ctx)
+			runtime.WindowShow(ctx)
+			// Prevent immediate window close and ask the frontend to show the 3-button UnsavedGuardModal.
+			runtime.EventsEmit(ctx, "tymp:request_close", map[string]any{
+				"filePath": dirtyPath,
+			})
+			return true
+		}
+		choice, err := runtime.MessageDialog(ctx, runtime.MessageDialogOptions{
+			Type:          runtime.QuestionDialog,
+			Title:         "未保存的修改",
+			Message:       "当前乐谱有尚未保存的编辑，确定放弃改动并退出 Tymp Studio 吗？",
+			Buttons:       []string{"取消", "放弃并退出"},
+			DefaultButton: "取消",
+			CancelButton:  "取消",
+		})
+		if err != nil || choice != "放弃并退出" {
+			return true
+		}
+	}
+
 	isMin := runtime.WindowIsMinimised(ctx)
 	isFull := runtime.WindowIsFullscreen(ctx)
 	isMax := runtime.WindowIsMaximised(ctx)
@@ -272,6 +326,7 @@ func main() {
 			Maximized: bounds.Maximized,
 		},
 	}
+	hs.SetDesktopCloseHooks(dapp.setDirtyState, dapp.confirmClose)
 	err = wails.Run(&options.App{
 		Title:            "Tymp Studio — .tymp 现代化记谱工作站",
 		Width:            bounds.Width,

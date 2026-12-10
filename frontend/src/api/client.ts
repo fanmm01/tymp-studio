@@ -25,12 +25,16 @@ import {
   type ServerProfile,
 } from './serverProfiles';
 import type {
+  AiModelsResponse,
+  DesktopCloudAiStatus,
   DesktopCloudManifest,
   DesktopCloudPingResult,
   DesktopCloudSingleResult,
   DesktopCloudStatus,
   DesktopCloudSummary,
   FileReadResult,
+  PatchProposal,
+  TurnRecord,
 } from './types';
 
 export type { ApiError, EngineMode, EngineSettings, ServerProfile, StudioBackend, SyncConflictInfo, SyncSummary };
@@ -388,7 +392,7 @@ export const api = {
     await engineController.clearActiveSessionToken();
     return res;
   },
-  systemInfo: () => activeBackend().systemInfo(),
+  systemInfo: (refresh = false) => activeBackend().systemInfo(refresh),
   instruments: () => activeBackend().instruments(),
 
   listFiles: (dir = '') => activeBackend().listFiles(dir),
@@ -637,5 +641,73 @@ export const desktopCloud = {
         body: JSON.stringify({ path, choice }),
       })
     );
+  },
+  aiStatus(refresh = false): Promise<DesktopCloudAiStatus> {
+    const q = refresh ? '?refresh=1' : '';
+    return cloudJSON<DesktopCloudAiStatus>(`/api/v1/cloud/ai/status${q}`);
+  },
+  aiModels(refresh = false): Promise<AiModelsResponse> {
+    const q = refresh ? '?refresh=1' : '';
+    return cloudJSON<AiModelsResponse>(`/api/v1/cloud/ai/models${q}`);
+  },
+  aiStream(active: boolean): Promise<{ ok: boolean; active: boolean }> {
+    return cloudJSON<{ ok: boolean; active: boolean }>('/api/v1/cloud/ai/stream', {
+      method: 'POST',
+      body: JSON.stringify({ active }),
+    });
+  },
+  aiChat(req: Parameters<StudioBackend['aiChat']>[0]): Promise<{ turnId: string }> {
+    return cloudJSON<{ turnId: string }>('/api/v1/cloud/ai/chat', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+  },
+  aiKill(turnId: string): Promise<{ killed: boolean }> {
+    return cloudJSON<{ killed: boolean }>('/api/v1/cloud/ai/kill', {
+      method: 'POST',
+      body: JSON.stringify({ turnId }),
+    });
+  },
+  aiElevate(secret: string, ttlMinutes = 60): Promise<{ ok: boolean; elevatedUntil: string }> {
+    return cloudJSON<{ ok: boolean; elevatedUntil: string }>('/api/v1/cloud/ai/elevate', {
+      method: 'POST',
+      body: JSON.stringify({ secret, ttlMinutes }),
+    });
+  },
+  aiAcceptProposal(
+    id: string,
+    opts?: { expectedLocalSha256?: string; filePath?: string }
+  ): Promise<PatchProposal> {
+    return cloudJSON<PatchProposal>(`/api/v1/cloud/ai/proposals/${encodeURIComponent(id)}/accept`, {
+      method: 'POST',
+      body: JSON.stringify(opts ?? {}),
+    });
+  },
+  aiRejectProposal(id: string): Promise<PatchProposal> {
+    return cloudJSON<PatchProposal>(`/api/v1/cloud/ai/proposals/${encodeURIComponent(id)}/reject`, {
+      method: 'POST',
+    });
+  },
+  aiRollbackTurn(turnId: string): Promise<TurnRecord> {
+    return cloudJSON<TurnRecord>(`/api/v1/cloud/ai/turns/${encodeURIComponent(turnId)}/rollback`, {
+      method: 'POST',
+    });
+  },
+};
+
+/** Desktop-only native window close-guard loopback helpers. */
+export const desktopWindow = {
+  async setDirtyState(dirty: boolean, filePath: string): Promise<void> {
+    if (!isWailsDesktopEnv()) return;
+    await cloudJSON<{ ok: boolean }>('/api/v1/desktop/dirty', {
+      method: 'POST',
+      body: JSON.stringify({ dirty, filePath }),
+    });
+  },
+  async confirmClose(): Promise<void> {
+    if (!isWailsDesktopEnv()) return;
+    await cloudJSON<{ ok: boolean }>('/api/v1/desktop/confirm-close', {
+      method: 'POST',
+    });
   },
 };

@@ -16,7 +16,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { api, desktopCloud, engineController, isWailsDesktop, subscribeEvents, type EngineMode } from './api/client';
+import { api, desktopCloud, desktopWindow, engineController, isWailsDesktop, subscribeEvents, type EngineMode } from './api/client';
 import type { DesktopCloudStatus } from './api/types';
 import { audioEngine } from './audio/AudioEngine';
 import { OctaveGridEditor } from './canvas/OctaveGridEditor';
@@ -83,6 +83,7 @@ const StudioInner: React.FC = () => {
   const lastCloudExpiredToastRef = useRef(false);
   const lastDesktopVerifyRef = useRef(0);
   const lastSessionVerifyRef = useRef(0);
+  const closingInFlightRef = useRef(false);
   const mountedTierInitRef = useRef(false);
   const prevTierRef = useRef<LayoutTier>(viewport.layoutTier);
   const editorSplitRef = useRef<HTMLDivElement>(null);
@@ -110,6 +111,7 @@ const StudioInner: React.FC = () => {
     const handleStatusUpdate = (st: DesktopCloudStatus) => {
       if (!alive) return;
       setCloudStatus(st);
+      useStudioStore.getState().setDesktopCloudStatus(st);
       if (st.sessionExpired && !st.connected) {
         if (!lastCloudExpiredToastRef.current) {
           lastCloudExpiredToastRef.current = true;
@@ -227,6 +229,7 @@ const StudioInner: React.FC = () => {
   const caret = useStudioStore((s) => s.caret);
   const selections = useStudioStore((s) => s.selections);
   const filePath = useStudioStore((s) => s.filePath);
+  const dirty = useStudioStore((s) => s.dirty);
   const editMode = useStudioStore((s) => s.editMode);
   const pitchMode = useStudioStore((s) => s.pitchMode);
   const auxMode = useStudioStore((s) => s.auxMode);
@@ -398,12 +401,91 @@ const StudioInner: React.FC = () => {
       onFileChanged: (info) => { if (!disposed) void applyExternalReload(info.path, info.source); },
       onWorkspaceChanged: (info) => { if (!disposed) void handleWorkspaceChangedExternal(info?.root ?? ''); },
       onCloudStatus: (st) => { if (!disposed) desktopCloud.emitStatus(st); },
+      onRequestClose: () => {
+        if (disposed || closingInFlightRef.current) return;
+        closingInFlightRef.current = true;
+        void (async () => {
+          try {
+            const st = useStudioStore.getState();
+            if (!st.dirty) {
+              await st.flushPendingMeta({ keepalive: true });
+              await desktopWindow.confirmClose();
+              return;
+            }
+            const ok = await st.guardUnsavedChanges('退出 Tymp Studio');
+            if (!ok) return;
+            await useStudioStore.getState().flushPendingMeta({ keepalive: true });
+            await desktopWindow.confirmClose();
+          } finally {
+            closingInFlightRef.current = false;
+          }
+        })();
+      },
     });
     return () => {
       disposed = true;
       unsub();
     };
   }, [booted, subscriptionKey, auth?.authEnabled, auth?.authenticated, handleAiEvent, applyExternalReload, handleWorkspaceChangedExternal]);
+
+  // Sync live dirty state to Wails desktop Go host so native X / Alt+F4 triggers the unsaved exit dialog
+  useEffect(() => {
+    if (!isWailsDesktop() || !booted) return;
+    void desktopWindow.setDirtyState(dirty, filePath).catch(() => {});
+  }, [booted, dirty, filePath]);
+
+  // Android native hardware/gesture back button unsaved exit guard
+  useEffect(() => {
+    if (isWailsDesktop()) return;
+    const capApp = (window as unknown as {
+      Capacitor?: {
+        Plugins?: {
+          App?: {
+            addListener?: (
+              ev: 'backButton',
+              cb: () => void
+            ) => Promise<{ remove: () => Promise<void> }>;
+            exitApp?: () => Promise<void>;
+          };
+        };
+      };
+    }).Capacitor?.Plugins?.App;
+    if (!capApp?.addListener) return;
+    let removeBack: (() => Promise<void>) | null = null;
+    void capApp
+      .addListener('backButton', () => {
+        const st = useStudioStore.getState();
+        if (st.unsavedPrompt) {
+          st.resolveUnsavedPrompt('cancel');
+          return;
+        }
+        if (st.modal) {
+          st.setModal(null);
+          return;
+        }
+        if (closingInFlightRef.current) return;
+        closingInFlightRef.current = true;
+        void (async () => {
+          try {
+            if (st.dirty) {
+              const ok = await st.guardUnsavedChanges('退出 Tymp Studio');
+              if (!ok) return;
+            }
+            await useStudioStore.getState().flushPendingMeta({ keepalive: true });
+            await capApp.exitApp?.();
+          } finally {
+            closingInFlightRef.current = false;
+          }
+        })();
+      })
+      .then((h) => {
+        removeBack = h.remove;
+      })
+      .catch(() => {});
+    return () => {
+      if (removeBack) void removeBack().catch(() => {});
+    };
+  }, []);
 
   // Flush pending sidecar metadata and guard tab close when dirty
   useEffect(() => {

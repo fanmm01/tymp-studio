@@ -165,9 +165,8 @@ func writeMockAgyCLI(t *testing.T, dir, name, stdinDumpPath string, lines []stri
 		p := filepath.Join(dir, name+".cmd")
 		var sb strings.Builder
 		sb.WriteString("@echo off\r\n")
-		sb.WriteString("setlocal enabledelayedexpansion\r\n")
 		if stdinDumpPath != "" {
-			sb.WriteString("more > \"" + stdinDumpPath + "\"\r\n")
+			sb.WriteString("powershell -NoProfile -Command \"$in=[Console]::OpenStandardInput(); $out=[IO.File]::Create('" + strings.ReplaceAll(stdinDumpPath, "'", "''") + "'); $in.CopyTo($out); $out.Close()\"\r\n")
 		}
 		for _, ln := range lines {
 			sb.WriteString("echo " + ln + "\r\n")
@@ -334,22 +333,28 @@ func TestAIModelTruthEmbeddedPromptAndDraftEndpoint(t *testing.T) {
 		t.Fatalf("unexpected draft payload: %+v", dp)
 	}
 
-	// Verify embedded arranging skill prompt + unsaved draft notice were sent to agy stdin
+	// Verify embedded arranging skill prompt + unsaved draft notice + agy 1.5 `"event":"user"` envelope sent to stdin
 	promptBytes, err := os.ReadFile(stdinNoModel)
 	if err != nil {
 		t.Fatalf("read mock stdin dump: %v", err)
 	}
 	var inObj struct {
+		Event   string `json:"event"`
 		Message struct {
+			Role    string `json:"role"`
 			Content string `json:"content"`
 		} `json:"message"`
 	}
-	if err := json.Unmarshal(bytes.TrimSpace(promptBytes), &inObj); err == nil && inObj.Message.Content != "" {
-		content := inObj.Message.Content
-		for _, want := range []string{"docs_rule.md", "tymp_get_rule", "tymp_validate", "tymp_patch_lines", "增三和弦", "存在未保存编辑"} {
-			if !strings.Contains(content, want) {
-				t.Fatalf("expected embedded arranging prompt to contain %q", want)
-			}
+	if err := json.Unmarshal(bytes.TrimSpace(promptBytes), &inObj); err != nil {
+		t.Fatalf("expected valid NDJSON stdin payload, got err=%v raw=%q", err, string(promptBytes))
+	}
+	if inObj.Event != "user" || inObj.Message.Role != "user" {
+		t.Fatalf("expected agy 1.5 event=user & role=user, got %+v", inObj)
+	}
+	content := inObj.Message.Content
+	for _, want := range []string{"docs_rule.md", "tymp_get_rule", "tymp_validate", "tymp_patch_lines", "增三和弦", "存在未保存编辑"} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("expected embedded arranging prompt to contain %q", want)
 		}
 	}
 
@@ -361,6 +366,249 @@ func TestAIModelTruthEmbeddedPromptAndDraftEndpoint(t *testing.T) {
 	}
 	if len(audB) != 1 || audB[0].Model != "claude-sonnet-5-5-high" || audB[0].RequestedModel != "gemini-4-neon-high" {
 		t.Fatalf("unexpected audit record for runtime-confirmed model: %+v", audB)
+	}
+}
+
+func TestAgy15StreamJsonProtocolAndRecheck(t *testing.T) {
+	ws := t.TempDir()
+	binDir := t.TempDir()
+	coreDir, err := filepath.Abs(filepath.Join("..", "..", "core"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	score := "Stream Test by Author\ninstruments:PNO\n#timestamp:||| . . . |\n{ |4/4 |=C |vb120||\nmelody >4  ||1 2 3 4 |\n}          ||\n"
+	if err := os.WriteFile(filepath.Join(ws, "stream.tymp"), []byte(score), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) Real agy 1.5.27 event schema: init.model + step_update (user_input, tool ACTIVE/DONE, agent_response text_delta) + result SUCCESS
+	mockV15 := writeMockAgyCLI(t, binDir, "mock_agy_v15", "", []string{
+		`{"event":"init","conversation_id":"conv-v15-1","init":{"model":"gemini-4-neon-xhigh","cwd":"."}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-v15-1","step_index":0,"state":"DONE","step_type":"user_input"}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-v15-1","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"tymp_validate","tool_info":{"name":"tymp_validate","parameters":{"path":"stream.tymp"}}}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-v15-1","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"tymp_validate"}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-v15-1","step_index":1,"state":"DONE","step_type":"tool","tool_name":"tymp_validate"}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-v15-1","step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hel"}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-v15-1","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"lo!"}}`,
+		`{"event":"result","result":{"conversation_id":"conv-v15-1","status":"SUCCESS","response":"Hello!"}}`,
+	})
+	svc, err := app.NewService(app.Options{
+		WorkspaceDir: ws,
+		CoreDir:      coreDir,
+		IsDesktop:    true,
+		AgyPath:      mockV15,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	var (
+		evMu    sync.Mutex
+		events  []ai.StreamEvent
+		doneCh  = make(chan struct{})
+		doneOne sync.Once
+	)
+	unsub := svc.Subscribe(func(ev app.Event) {
+		if ev.Topic != "ai" {
+			return
+		}
+		se, ok := ev.Data.(ai.StreamEvent)
+		if !ok {
+			return
+		}
+		evMu.Lock()
+		events = append(events, se)
+		evMu.Unlock()
+		if se.Type == "done" || se.Type == "error" {
+			doneOne.Do(func() { close(doneCh) })
+		}
+	})
+	defer unsub()
+
+	turnID, err := svc.AI.StartChat(ai.ChatRequest{
+		FilePath:   "stream.tymp",
+		Prompt:     "test",
+		Model:      "gemini-4-neon-xhigh",
+		Permission: ai.PermPlan,
+	})
+	if err != nil {
+		t.Fatalf("StartChat failed: %v", err)
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for agy 1.5 turn %s", turnID)
+	}
+
+	var deltaBuf strings.Builder
+	toolCalls := 0
+	sawConfirmedModel := ""
+	sawDone := false
+	evMu.Lock()
+	for _, e := range events {
+		if e.Source != "local" {
+			t.Fatalf("expected local source on local orchestrator event, got %q", e.Source)
+		}
+		if e.Model != "" {
+			sawConfirmedModel = e.Model
+		}
+		switch e.Type {
+		case "delta":
+			deltaBuf.WriteString(e.Text)
+		case "tool_call":
+			toolCalls++
+		case "error":
+			t.Fatalf("unexpected error event: %+v", e)
+		case "done":
+			sawDone = true
+		}
+	}
+	evMu.Unlock()
+	if !sawDone {
+		t.Fatalf("expected done event")
+	}
+	// Must NOT duplicate response text when text_delta already streamed!
+	if deltaBuf.String() != "Hello!" {
+		t.Fatalf("expected non-duplicated delta 'Hello!', got %q", deltaBuf.String())
+	}
+	// Duplicate ACTIVE step_update on step_index=1 must emit only ONE tool_call!
+	if toolCalls != 1 {
+		t.Fatalf("expected 1 deduped tool_call, got %d", toolCalls)
+	}
+	if sawConfirmedModel != "gemini-4-neon-xhigh" || svc.AI.Status().LastUsedModel != "gemini-4-neon-xhigh" {
+		t.Fatalf("expected init.model=gemini-4-neon-xhigh, got stream=%q status=%q", sawConfirmedModel, svc.AI.Status().LastUsedModel)
+	}
+
+	// 2) agy 1.5 ERROR result must emit single error event with real message and NO done event
+	mockErr := writeMockAgyCLI(t, binDir, "mock_agy_err", "", []string{
+		`{"event":"init","conversation_id":"conv-err","init":{"model":"gemini-4-neon-low"}}`,
+		`{"event":"result","result":{"conversation_id":"conv-err","status":"ERROR","error":"quota exceeded"}}`,
+	})
+	svcErr, err := app.NewService(app.Options{
+		WorkspaceDir: ws,
+		CoreDir:      coreDir,
+		IsDesktop:    true,
+		AgyPath:      mockErr,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svcErr.Close()
+
+	var errEvents []ai.StreamEvent
+	var errMu sync.Mutex
+	errDone := make(chan struct{})
+	var errOnce sync.Once
+	u2 := svcErr.Subscribe(func(ev app.Event) {
+		if ev.Topic != "ai" {
+			return
+		}
+		if se, ok := ev.Data.(ai.StreamEvent); ok {
+			errMu.Lock()
+			errEvents = append(errEvents, se)
+			errMu.Unlock()
+			if se.Type == "error" || se.Type == "done" {
+				errOnce.Do(func() { close(errDone) })
+			}
+		}
+	})
+	defer u2()
+	if _, err := svcErr.AI.StartChat(ai.ChatRequest{FilePath: "stream.tymp", Prompt: "fail", Permission: ai.PermPlan}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-errDone:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for error turn")
+	}
+	time.Sleep(150 * time.Millisecond)
+	errMu.Lock()
+	errCnt, doneCnt := 0, 0
+	errText := ""
+	for _, e := range errEvents {
+		if e.Type == "error" {
+			errCnt++
+			errText = e.Error
+		}
+		if e.Type == "done" {
+			doneCnt++
+		}
+	}
+	errMu.Unlock()
+	if errCnt != 1 || doneCnt != 0 || errText != "quota exceeded" {
+		t.Fatalf("expected 1 error ('quota exceeded') and 0 done, got errCnt=%d doneCnt=%d err=%q", errCnt, doneCnt, errText)
+	}
+
+	// 3) Dynamic RecheckAgy via GET /api/v1/system?refresh=1 picks up newly installed agy binary
+	lateDir := t.TempDir()
+	lateBin := filepath.Join(lateDir, "late_agy.cmd")
+	if runtime.GOOS != "windows" {
+		lateBin = filepath.Join(lateDir, "late_agy.sh")
+	}
+	t.Setenv("PATH", lateDir)
+	t.Setenv("LOCALAPPDATA", lateDir)
+	t.Setenv("USERPROFILE", lateDir)
+	t.Setenv("HOME", lateDir)
+
+	svcLate, err := app.NewService(app.Options{
+		WorkspaceDir: ws,
+		CoreDir:      coreDir,
+		IsDesktop:    true,
+		AgyPath:      lateBin, // does not exist yet
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svcLate.Close()
+	hsLate := server.New(svcLate, nil)
+	tsLate := httptest.NewServer(hsLate.Handler())
+	defer tsLate.Close()
+
+	if svcLate.GetSystemInfo().AI.HasAgy {
+		t.Fatalf("expected HasAgy=false before binary exists")
+	}
+	if err := os.WriteFile(lateBin, []byte("echo ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Get(tsLate.URL + "/api/v1/system?refresh=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sysInfo app.SystemInfo
+	_ = json.NewDecoder(resp.Body).Decode(&sysInfo)
+	resp.Body.Close()
+	if !sysInfo.AI.HasAgy || sysInfo.AI.AgyPath != lateBin {
+		t.Fatalf("expected GET /api/v1/system?refresh=1 to discover late agy=%q, got %+v", lateBin, sysInfo.AI)
+	}
+
+	// 4) Desktop-only unsaved-exit hooks (/api/v1/desktop/dirty & /api/v1/desktop/confirm-close)
+	var (
+		gotDirty    bool
+		gotPath     string
+		gotConfirm  bool
+	)
+	hsLate.SetDesktopCloseHooks(func(dirty bool, path string) {
+		gotDirty = dirty
+		gotPath = path
+	}, func() {
+		gotConfirm = true
+	})
+	rd, err := http.Post(tsLate.URL+"/api/v1/desktop/dirty", "application/json", bytes.NewBufferString(`{"dirty":true,"filePath":"stream.tymp"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rd.Body.Close()
+	if rd.StatusCode != 200 || !gotDirty || gotPath != "stream.tymp" {
+		t.Fatalf("expected desktop dirty hook invoked, status=%d dirty=%v path=%q", rd.StatusCode, gotDirty, gotPath)
+	}
+	rc, err := http.Post(tsLate.URL+"/api/v1/desktop/confirm-close", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc.Body.Close()
+	if rc.StatusCode != 200 || !gotConfirm {
+		t.Fatalf("expected desktop confirm-close hook invoked, status=%d confirm=%v", rc.StatusCode, gotConfirm)
 	}
 }
 

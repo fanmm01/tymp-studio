@@ -19,7 +19,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"tymp-studio/internal/ai"
 	"tymp-studio/internal/workspace"
+
+	"github.com/gorilla/websocket"
 )
 
 const (
@@ -231,6 +234,14 @@ type Manager struct {
 	syncing    bool
 	wsRootFn   func() string
 	onStatusCb func(Status)
+	onAIEvent  func(ai.StreamEvent)
+
+	aiStreamMu   sync.Mutex
+	aiStreamStop context.CancelFunc
+	aiStreamConn *websocket.Conn
+	aiStreamURL  string
+	aiStreamTok  string
+	aiStreamGen  uint64
 
 	syncMu sync.Mutex // serializes SyncNow / SyncSingleFile / ResolveConflict
 }
@@ -302,6 +313,7 @@ func (m *Manager) handleSessionExpired(expectedURL, expectedToken, reason string
 	m.cfg.LastError = reason
 	_ = m.saveConfigLocked()
 	m.mu.Unlock()
+	m.StopAIStream()
 	m.emitStatus()
 	return true
 }
@@ -538,6 +550,7 @@ func (m *Manager) buildStatus(wsRoot string) Status {
 }
 
 func (m *Manager) UpdateConfig(wsRoot string, patch ConfigPatch) (Status, error) {
+	urlChanged := false
 	m.mu.Lock()
 	if patch.ServerURL != nil {
 		norm := NormalizeServerURL(*patch.ServerURL)
@@ -545,6 +558,7 @@ func (m *Manager) UpdateConfig(wsRoot string, patch ConfigPatch) (Status, error)
 			norm = DefaultServerURL
 		}
 		if !strings.EqualFold(norm, m.cfg.ServerURL) {
+			urlChanged = true
 			// Clear old credentials AND saved passwords whenever target server URL changes so secrets NEVER leak across hosts!
 			m.cfg.ServerURL = norm
 			m.cfg.Token = ""
@@ -568,12 +582,18 @@ func (m *Manager) UpdateConfig(wsRoot string, patch ConfigPatch) (Status, error)
 	if patch.Enabled != nil {
 		if *patch.Enabled && strings.TrimSpace(m.cfg.Token) == "" {
 			m.mu.Unlock()
+			if urlChanged {
+				m.StopAIStream()
+			}
 			return m.Status(wsRoot), ErrNotConnected
 		}
 		m.cfg.Enabled = *patch.Enabled
 	}
 	err := m.saveConfigLocked()
 	m.mu.Unlock()
+	if urlChanged {
+		m.StopAIStream()
+	}
 	return m.Status(wsRoot), err
 }
 
@@ -878,6 +898,7 @@ func (m *Manager) finishAuthConnect(ctx context.Context, wsRoot, baseURL, token,
 	}
 	err := m.saveConfigLocked()
 	m.mu.Unlock()
+	m.StopAIStream()
 	m.emitStatus()
 	return m.Status(wsRoot), err
 }
@@ -1028,6 +1049,7 @@ func (m *Manager) RedeemInvite(ctx context.Context, wsRoot, inviteCode string) (
 	}
 	_ = m.saveConfigLocked()
 	m.mu.Unlock()
+	m.emitStatus()
 	return m.Status(wsRoot), nil
 }
 
@@ -1055,6 +1077,7 @@ func (m *Manager) Logout(ctx context.Context, wsRoot string) (Status, error) {
 	m.cfg.LastError = ""
 	err := m.saveConfigLocked()
 	m.mu.Unlock()
+	m.StopAIStream()
 	m.emitStatus()
 	return m.Status(wsRoot), err
 }

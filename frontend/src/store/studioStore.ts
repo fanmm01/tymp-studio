@@ -1,13 +1,16 @@
 import { create } from 'zustand';
-import { api, engineController, isWailsDesktop, type ApiError } from '../api/client';
+import { api, desktopCloud, engineController, isWailsDesktop, type ApiError } from '../api/client';
 import { getNetworkStatus } from '../platform/mobileBridge';
 import { localWorkspace } from '../storage/opfsStore';
 import type {
   AiModelInfo,
+  AiSource,
   AiStreamEvent,
   AstResponse,
   AuthStatus,
   AuxMode,
+  DesktopCloudAiStatus,
+  DesktopCloudStatus,
   EditMode,
   InstrumentCatalog,
   MixerChannel,
@@ -50,6 +53,7 @@ export interface ChatMessage {
   id: string;
   role: 'user' | 'ai';
   turnId?: string;
+  aiSource?: AiSource;
   requestedModel?: string;
   model?: string; // strictly runtime-confirmed model reported by server stream events
   text: string;
@@ -161,6 +165,11 @@ interface StudioState {
   abSource: 'A' | 'B';
 
   // AI state
+  aiSource: AiSource;
+  aiSourceExplicit: boolean;
+  desktopCloudStatus: DesktopCloudStatus | null;
+  cloudAiStatus: DesktopCloudAiStatus | null;
+  cloudAiLoading: boolean;
   permissionMode: PermissionMode;
   aiModel: string;
   aiModels: AiModelInfo[];
@@ -171,6 +180,7 @@ interface StudioState {
   aiEffort: string;
   sv2AutoPush: boolean;
   activeTurnId: string | null;
+  activeTurnSource: AiSource | null;
   messages: ChatMessage[];
   proposals: PatchProposal[];
   turns: TurnRecord[];
@@ -190,7 +200,7 @@ interface StudioState {
   clearSessionExpiredNotice: () => void;
   handleSessionExpired: (reason?: string) => Promise<void>;
   verifyActiveSession: () => Promise<void>;
-  refreshSystemInfo: () => Promise<void>;
+  refreshSystemInfo: (refresh?: boolean) => Promise<void>;
   redeemInviteCode: (inviteCode: string) => Promise<boolean>;
   refreshFiles: () => Promise<void>;
   guardUnsavedChanges: (actionLabel: string) => Promise<boolean>;
@@ -256,6 +266,10 @@ interface StudioState {
   auditionDiff: (which: 'A' | 'B', astA?: AstResponse, astB?: AstResponse) => void;
 
   // AI actions
+  setAiSource: (source: AiSource, opts?: { explicit?: boolean }) => Promise<void>;
+  setDesktopCloudStatus: (st: DesktopCloudStatus | null) => void;
+  refreshCloudAiStatus: (refresh?: boolean) => Promise<void>;
+  redeemDesktopCloudInvite: (inviteCode: string) => Promise<boolean>;
   setPermissionMode: (m: PermissionMode) => void;
   setAiModel: (m: string) => void;
   loadAiModels: (refresh?: boolean) => Promise<void>;
@@ -279,6 +293,7 @@ let editVersion = 0;
 let saveSeq = 0;
 let lastAckedSaveSeq = 0;
 let openSeq = 0;
+let modelsReqSeq = 0;
 let toastSeq = 0;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -385,12 +400,32 @@ function saveCascadeDeletePref(v: boolean) {
     localStorage.setItem(CASCADE_DELETE_STORAGE_KEY, v ? '1' : '0');
   } catch { /* ignore storage errors */ }
 }
-function loadSavedAiModel(): string {
-  if (typeof localStorage === 'undefined') return '';
+const AI_SOURCE_STORAGE_KEY = 'tymp-desktop-ai-source';
+
+function loadSavedDesktopAiSource(): { source: AiSource; explicit: boolean } {
+  if (typeof localStorage === 'undefined') return { source: 'local', explicit: false };
   try {
-    const raw = (localStorage.getItem('tymp-ai-model') || '').trim();
+    const raw = (localStorage.getItem(AI_SOURCE_STORAGE_KEY) || '').trim();
+    if (raw === 'local' || raw === 'cloud') {
+      return { source: raw, explicit: true };
+    }
+  } catch {
+    // ignore
+  }
+  return { source: 'local', explicit: false };
+}
+
+function modelStorageKey(source: AiSource): string {
+  return source === 'cloud' ? 'tymp-cloud-ai-model' : 'tymp-ai-model';
+}
+
+function loadSavedAiModel(source: AiSource = 'local'): string {
+  if (typeof localStorage === 'undefined') return '';
+  const key = modelStorageKey(source);
+  try {
+    const raw = (localStorage.getItem(key) || '').trim();
     if (!raw || LEGACY_FAKE_AI_MODELS.has(raw)) {
-      if (raw) localStorage.removeItem('tymp-ai-model');
+      if (raw) localStorage.removeItem(key);
       return '';
     }
     return raw;
@@ -398,6 +433,8 @@ function loadSavedAiModel(): string {
     return '';
   }
 }
+
+const initialDesktopAiSource = loadSavedDesktopAiSource();
 
 const initialThemeSettings = loadThemeSettings();
 const initialResolvedTheme = resolveActiveTheme(initialThemeSettings, getSystemColorScheme());
@@ -562,8 +599,13 @@ export const useStudioStore = create<StudioState>((set, get) => {
     metronome: false,
     abSource: 'A',
 
+    aiSource: initialDesktopAiSource.source,
+    aiSourceExplicit: initialDesktopAiSource.explicit,
+    desktopCloudStatus: null,
+    cloudAiStatus: null,
+    cloudAiLoading: false,
     permissionMode: 'patch-review',
-    aiModel: loadSavedAiModel(),
+    aiModel: loadSavedAiModel(isWailsDesktop() ? initialDesktopAiSource.source : 'local'),
     aiModels: [],
     aiDefaultModel: '',
     aiLastUsedModel: '',
@@ -572,6 +614,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
     aiEffort: 'medium',
     sv2AutoPush: false,
     activeTurnId: null,
+    activeTurnSource: null,
     messages: [],
     proposals: [],
     turns: [],
@@ -620,15 +663,39 @@ export const useStudioStore = create<StudioState>((set, get) => {
           // Optional catalog failure (e.g. headless `--core none` node without local WASM) must NOT block startup!
           get().showToast('未获取到远端乐器目录（无核心节点可正常浏览与同步乐谱）', 'info');
         }
+        const useCloudInitial = isWailsDesktop() && get().aiSource === 'cloud';
         set({
           system: system ?? null,
           instruments: instruments ?? null,
           files,
           booted: true,
-          aiDefaultModel: system?.ai?.defaultModel ?? '',
-          aiLastUsedModel: system?.ai?.lastUsedModel ?? '',
-          aiModels: system?.ai?.models?.length ? system.ai.models : [],
+          ...(useCloudInitial
+            ? {}
+            : {
+                aiDefaultModel: system?.ai?.defaultModel ?? '',
+                aiLastUsedModel: system?.ai?.lastUsedModel ?? '',
+                aiModels: system?.ai?.models?.length ? system.ai.models : [],
+              }),
         });
+
+        // Auto-switch desktop AI source to cloud when no explicit preference was set,
+        // local agy is absent, and cloud account is already connected with AI access.
+        if (isWailsDesktop()) {
+          const cur = get();
+          if (
+            !cur.aiSourceExplicit &&
+            cur.aiSource === 'local' &&
+            !cur.activeTurnId &&
+            system &&
+            !system.ai.hasAgy &&
+            cur.desktopCloudStatus?.connected &&
+            cur.desktopCloudStatus.aiAccess
+          ) {
+            void cur.setAiSource('cloud', { explicit: false });
+          } else if (cur.aiSource === 'cloud' && cur.desktopCloudStatus?.connected) {
+            void cur.refreshCloudAiStatus(false);
+          }
+        }
 
         // Auto-open first score file in workspace
         const first =
@@ -751,13 +818,18 @@ export const useStudioStore = create<StudioState>((set, get) => {
       }
     },
 
-    refreshSystemInfo: async () => {
+    refreshSystemInfo: async (refresh = false) => {
       try {
-        const system = await api.systemInfo();
+        const system = await api.systemInfo(refresh);
+        const isCloudActive = isWailsDesktop() && get().aiSource === 'cloud';
         set((s) => ({
           system,
-          aiDefaultModel: system.ai?.defaultModel ?? s.aiDefaultModel,
-          aiLastUsedModel: system.ai?.lastUsedModel || s.aiLastUsedModel,
+          ...(isCloudActive
+            ? {}
+            : {
+                aiDefaultModel: system.ai?.defaultModel ?? s.aiDefaultModel,
+                aiLastUsedModel: system.ai?.lastUsedModel || s.aiLastUsedModel,
+              }),
         }));
       } catch {
         // Keep existing system snapshot on transient probe error
@@ -1503,26 +1575,221 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     // AI
+    setAiSource: async (source, opts) => {
+      if (!isWailsDesktop()) return;
+      const st = get();
+      if (st.activeTurnId) {
+        st.showToast('当前有正在执行的 AI 回合，请先等待完成或终止后再切换本地/云端 agy', 'warn');
+        return;
+      }
+      const explicit = opts?.explicit !== false;
+      if (explicit && typeof localStorage !== 'undefined') {
+        try {
+          localStorage.setItem(AI_SOURCE_STORAGE_KEY, source);
+        } catch {
+          // ignore
+        }
+      }
+      modelsReqSeq++;
+      const nextModel = loadSavedAiModel(source);
+      const nextState: Partial<StudioState> = {
+        aiSource: source,
+        aiSourceExplicit: explicit ? true : st.aiSourceExplicit,
+        aiModel: nextModel,
+        aiModels: source === 'local' ? (st.system?.ai.models ?? []) : (st.cloudAiStatus?.status.models ?? []),
+        aiDefaultModel: source === 'local' ? (st.system?.ai.defaultModel ?? '') : (st.cloudAiStatus?.status.defaultModel ?? ''),
+        aiLastUsedModel: source === 'local' ? (st.system?.ai.lastUsedModel ?? '') : (st.cloudAiStatus?.status.lastUsedModel ?? ''),
+        aiModelsLoading: false,
+        aiModelsError: '',
+      };
+      if (source === 'cloud') {
+        const cloudCanFull = Boolean(st.cloudAiStatus?.allowAiFullAccess && st.desktopCloudStatus?.role !== 'user');
+        if (st.permissionMode === 'host-unrestricted' && !cloudCanFull) {
+          nextState.permissionMode = 'patch-review';
+        }
+        if (st.sv2AutoPush) {
+          nextState.sv2AutoPush = false;
+        }
+      }
+      set(nextState);
+
+      if (source === 'cloud') {
+        await get().refreshCloudAiStatus(false);
+        const cur = get();
+        if (cur.aiSource === 'cloud' && cur.desktopCloudStatus?.connected) {
+          void desktopCloud.aiStream(true).catch(() => {});
+          if (cur.cloudAiStatus?.aiAccess && cur.cloudAiStatus?.status.hasAgy) {
+            void cur.loadAiModels(false);
+          }
+        }
+      } else {
+        void desktopCloud.aiStream(false).catch(() => {});
+        const cur = get();
+        if (cur.aiSource === 'local' && cur.system?.ai.hasAgy) {
+          void cur.loadAiModels(false);
+        }
+      }
+    },
+
+    setDesktopCloudStatus: (st) => {
+      const prev = get().desktopCloudStatus;
+      set({ desktopCloudStatus: st });
+      if (!isWailsDesktop()) return;
+
+      const cur = get();
+      if (!st || !st.connected) {
+        set({
+          cloudAiStatus: st
+            ? {
+                connected: false,
+                serverUrl: st.serverUrl,
+                aiAccess: false,
+                aiInviteConfigured: st.aiInviteConfigured,
+                allowAiFullAccess: false,
+                elevated: false,
+                status: { hasAgy: false, agyPath: '', allowAiFullAccess: false },
+                error: st.sessionExpired ? '云端登录已过期，请重新登录' : undefined,
+              }
+            : null,
+          ...(cur.aiSource === 'cloud'
+            ? { aiModels: [], aiDefaultModel: '', aiLastUsedModel: '', aiModelsError: '' }
+            : {}),
+        });
+        return;
+      }
+
+      // Auto-switch to cloud agy when user hasn't picked an explicit preference,
+      // local agy is not installed, and the cloud account has AI access.
+      if (
+        !cur.aiSourceExplicit &&
+        cur.aiSource === 'local' &&
+        !cur.activeTurnId &&
+        cur.system &&
+        !cur.system.ai.hasAgy &&
+        st.connected &&
+        st.aiAccess
+      ) {
+        void cur.setAiSource('cloud', { explicit: false });
+        return;
+      }
+
+      const authChanged =
+        !prev ||
+        prev.connected !== st.connected ||
+        prev.username !== st.username ||
+        prev.serverUrl !== st.serverUrl ||
+        prev.aiAccess !== st.aiAccess;
+      if (cur.aiSource === 'cloud' && authChanged) {
+        void cur.refreshCloudAiStatus(false).then(() => {
+          const after = get();
+          if (after.aiSource === 'cloud' && after.desktopCloudStatus?.connected) {
+            void desktopCloud.aiStream(true).catch(() => {});
+            if (after.cloudAiStatus?.aiAccess && after.cloudAiStatus?.status.hasAgy) {
+              void after.loadAiModels(true);
+            }
+          }
+        });
+      }
+    },
+
+    refreshCloudAiStatus: async (refresh = false) => {
+      if (!isWailsDesktop()) return;
+      set({ cloudAiLoading: true });
+      try {
+        const res = await desktopCloud.aiStatus(refresh);
+        set((s) => {
+          const isCloud = s.aiSource === 'cloud';
+          const nextPerm =
+            isCloud &&
+            s.permissionMode === 'host-unrestricted' &&
+            (!res.allowAiFullAccess || res.role === 'user')
+              ? 'patch-review'
+              : s.permissionMode;
+          return {
+            cloudAiStatus: res,
+            cloudAiLoading: false,
+            permissionMode: nextPerm,
+            ...(isCloud
+              ? {
+                  aiDefaultModel: res.status?.defaultModel ?? s.aiDefaultModel,
+                  aiLastUsedModel: res.status?.lastUsedModel || s.aiLastUsedModel,
+                }
+              : {}),
+          };
+        });
+      } catch (e) {
+        set({
+          cloudAiLoading: false,
+          cloudAiStatus: {
+            connected: Boolean(get().desktopCloudStatus?.connected),
+            serverUrl: get().desktopCloudStatus?.serverUrl,
+            username: get().desktopCloudStatus?.username,
+            role: get().desktopCloudStatus?.role,
+            aiAccess: Boolean(get().desktopCloudStatus?.aiAccess),
+            aiInviteConfigured: Boolean(get().desktopCloudStatus?.aiInviteConfigured),
+            allowAiFullAccess: false,
+            elevated: false,
+            status: { hasAgy: false, agyPath: '', allowAiFullAccess: false },
+            error: e instanceof Error ? e.message : String(e),
+          },
+        });
+      }
+    },
+
+    redeemDesktopCloudInvite: async (inviteCode) => {
+      const code = inviteCode.trim();
+      if (!code) {
+        get().showToast('请输入云端 AI 邀请码', 'warn');
+        return false;
+      }
+      const st = await desktopCloud.redeemInvite(code);
+      get().setDesktopCloudStatus(st);
+      await get().refreshCloudAiStatus(true);
+      const after = get();
+      if (after.aiSource === 'cloud' && after.cloudAiStatus?.status.hasAgy && after.cloudAiStatus.aiAccess) {
+        void after.loadAiModels(true);
+      }
+      get().showToast('邀请码验证成功，已为云端账号永久解锁 AI 辅助编曲', 'success');
+      return true;
+    },
+
     setPermissionMode: (m) => {
       const st = get();
+      const useDesktopCloud = isWailsDesktop() && st.aiSource === 'cloud';
       if (m === 'host-unrestricted') {
-        if (!st.system?.allowAiFullAccess) {
-          st.showToast('服务端未启用 --allow-ai-full-access，无法开启全权限模式', 'danger');
-          return;
-        }
-        if (st.auth?.authEnabled && !st.auth.elevated) {
-          set({ modal: 'elevate' });
-          return;
+        if (useDesktopCloud) {
+          if (st.desktopCloudStatus?.role === 'user') {
+            st.showToast('普通云端账号不可使用全权限模式（仅云端管理员可用）', 'danger');
+            return;
+          }
+          if (!st.cloudAiStatus?.allowAiFullAccess) {
+            st.showToast('云端服务端未启用 --allow-ai-full-access，无法开启全权限模式', 'danger');
+            return;
+          }
+          if (!st.cloudAiStatus.elevated) {
+            set({ modal: 'elevate' });
+            return;
+          }
+        } else {
+          if (!st.system?.allowAiFullAccess) {
+            st.showToast('服务端未启用 --allow-ai-full-access，无法开启全权限模式', 'danger');
+            return;
+          }
+          if (st.auth?.authEnabled && !st.auth.elevated) {
+            set({ modal: 'elevate' });
+            return;
+          }
         }
       }
       set({ permissionMode: m });
     },
     setAiModel: (aiModel) => {
       const clean = LEGACY_FAKE_AI_MODELS.has(aiModel.trim()) ? '' : aiModel.trim();
+      const key = modelStorageKey(isWailsDesktop() ? get().aiSource : 'local');
       if (typeof localStorage !== 'undefined') {
         try {
-          if (clean) localStorage.setItem('tymp-ai-model', clean);
-          else localStorage.removeItem('tymp-ai-model');
+          if (clean) localStorage.setItem(key, clean);
+          else localStorage.removeItem(key);
         } catch {
           // ignore storage quota errors
         }
@@ -1531,12 +1798,24 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
     loadAiModels: async (refresh = false) => {
       const st = get();
-      if (st.aiModelsLoading) return;
-      if (st.auth?.authEnabled && st.auth.aiAccess === false) return;
+      const useDesktopCloud = isWailsDesktop() && st.aiSource === 'cloud';
+      const targetSource: AiSource = useDesktopCloud ? 'cloud' : 'local';
+      if (st.aiModelsLoading && !refresh) return;
+      if (useDesktopCloud) {
+        if (!st.desktopCloudStatus?.connected || st.desktopCloudStatus.aiAccess === false) return;
+      } else {
+        if (!isWailsDesktop() && st.auth?.authEnabled && st.auth.aiAccess === false) return;
+        if (!st.system?.ai.hasAgy) return;
+      }
       if (!refresh && st.aiModels.length > 0) return;
+      const reqSeq = ++modelsReqSeq;
       set({ aiModelsLoading: true, aiModelsError: '' });
       try {
-        const res = await api.aiModels(refresh);
+        const res = useDesktopCloud
+          ? await desktopCloud.aiModels(refresh)
+          : await api.aiModels(refresh);
+        if (reqSeq !== modelsReqSeq) return;
+        if (isWailsDesktop() && get().aiSource !== targetSource) return;
         set((s) => ({
           aiModels: Array.isArray(res.models) ? res.models : s.aiModels,
           aiDefaultModel: res.defaultModel ?? s.aiDefaultModel,
@@ -1545,6 +1824,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
           aiModelsLoading: false,
         }));
       } catch (e) {
+        if (reqSeq !== modelsReqSeq) return;
         set({
           aiModelsError: e instanceof Error ? e.message : String(e),
           aiModelsLoading: false,
@@ -1557,10 +1837,35 @@ export const useStudioStore = create<StudioState>((set, get) => {
     sendAiPrompt: async (prompt, selectionNote) => {
       const st = get();
       if (!prompt.trim()) return;
-      if (st.auth?.authEnabled && st.auth.aiAccess === false) {
-        st.showToast('AI 辅助编曲需先输入邀请码解锁', 'warn');
-        return;
+      const useDesktopCloud = isWailsDesktop() && st.aiSource === 'cloud';
+      const activeSource: AiSource = useDesktopCloud ? 'cloud' : 'local';
+
+      if (useDesktopCloud) {
+        if (!st.desktopCloudStatus?.connected) {
+          st.showToast('使用云端 agy 前请先登录云端账号', 'warn');
+          return;
+        }
+        if (st.desktopCloudStatus.aiAccess === false || st.cloudAiStatus?.aiAccess === false) {
+          st.showToast('云端 AI 辅助编曲需先输入邀请码解锁', 'warn');
+          return;
+        }
+        if (st.cloudAiStatus && !st.cloudAiStatus.status.hasAgy) {
+          st.showToast('云端服务器未检测到可用的 agy CLI', 'warn');
+          return;
+        }
+      } else if (isWailsDesktop()) {
+        // Desktop local agy: zero login / zero invite code required, strictly gated on local agy detection!
+        if (!st.system?.ai.hasAgy) {
+          st.showToast('未检测到本机 agy CLI，请先安装本机 agy 或切换至「云端 agy」', 'warn');
+          return;
+        }
+      } else {
+        if (st.auth?.authEnabled && st.auth.aiAccess === false) {
+          st.showToast('AI 辅助编曲需先输入邀请码解锁', 'warn');
+          return;
+        }
       }
+
       if (!st.filePath) {
         st.showToast('请先打开一个 .tymp 乐谱文件', 'warn');
         return;
@@ -1568,6 +1873,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
       const userMsg: ChatMessage = {
         id: 'u-' + Date.now(),
         role: 'user',
+        aiSource: isWailsDesktop() ? activeSource : undefined,
         text: prompt,
         thoughts: [],
         tools: [],
@@ -1575,17 +1881,20 @@ export const useStudioStore = create<StudioState>((set, get) => {
       };
       set((s) => ({ messages: [...s.messages, userMsg], rightTab: 'ai' }));
       try {
-        const res = await api.aiChat({
+        const chatPayload = {
           filePath: st.filePath,
           currentText: st.content,
           prompt,
-          conversationId: st.meta.conversationId,
+          conversationId: useDesktopCloud ? st.meta.cloudConversationId : st.meta.conversationId,
           model: st.aiModel,
           effort: st.aiEffort,
           permission: st.permissionMode,
-          sv2AutoPush: st.sv2AutoPush,
+          sv2AutoPush: useDesktopCloud ? false : st.sv2AutoPush,
           selectionNote,
-        });
+        };
+        const res = useDesktopCloud
+          ? await desktopCloud.aiChat(chatPayload)
+          : await api.aiChat(chatPayload);
         const requestedModel = st.aiModel || undefined;
         set((s) => {
           const existingIdx = s.messages.findIndex((m) => m.role === 'ai' && m.turnId === res.turnId);
@@ -1596,18 +1905,21 @@ export const useStudioStore = create<StudioState>((set, get) => {
             const prev = messages[existingIdx];
             messages[existingIdx] = {
               ...prev,
+              aiSource: prev.aiSource || (isWailsDesktop() ? activeSource : undefined),
               requestedModel: prev.requestedModel || requestedModel,
             };
             const stillRunning = prev.pending !== false && !prev.error;
             return {
               messages,
               activeTurnId: stillRunning ? res.turnId : s.activeTurnId,
+              activeTurnSource: stillRunning ? activeSource : s.activeTurnSource,
             };
           }
           const aiMsg: ChatMessage = {
             id: 'a-' + res.turnId,
             role: 'ai',
             turnId: res.turnId,
+            aiSource: isWailsDesktop() ? activeSource : undefined,
             requestedModel,
             // model remains undefined until server stream reports a runtime-confirmed model!
             text: '',
@@ -1616,12 +1928,17 @@ export const useStudioStore = create<StudioState>((set, get) => {
             pending: true,
             timestamp: new Date().toISOString(),
           };
-          return { activeTurnId: res.turnId, messages: [...s.messages, aiMsg] };
+          return {
+            activeTurnId: res.turnId,
+            activeTurnSource: activeSource,
+            messages: [...s.messages, aiMsg],
+          };
         });
       } catch (e) {
         const ae = e as ApiError;
         if (ae?.status === 403 && ae?.code === 'ai_invite_required') {
-          void get().refreshAuth();
+          if (useDesktopCloud) void get().refreshCloudAiStatus(true);
+          else void get().refreshAuth();
         }
         const msg = e instanceof Error ? e.message : String(e);
         set((s) => ({
@@ -1630,6 +1947,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
             {
               id: 'err-' + Date.now(),
               role: 'ai',
+              aiSource: isWailsDesktop() ? activeSource : undefined,
               text: '',
               thoughts: [],
               tools: [],
@@ -1642,12 +1960,15 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     killAiTurn: async () => {
-      const tid = get().activeTurnId;
+      const st = get();
+      const tid = st.activeTurnId;
       if (!tid) return;
+      const useDesktopCloud = isWailsDesktop() && (st.activeTurnSource ?? st.aiSource) === 'cloud';
       try {
-        await api.aiKill(tid);
-        set({ activeTurnId: null });
-        get().showToast('已强制终止 AI 进程树', 'warn');
+        if (useDesktopCloud) await desktopCloud.aiKill(tid);
+        else await api.aiKill(tid);
+        set({ activeTurnId: null, activeTurnSource: null });
+        get().showToast(useDesktopCloud ? '已强制终止云端 AI 进程树' : '已强制终止 AI 进程树', 'warn');
       } catch (e) {
         get().showToast(`终止失败: ${e instanceof Error ? e.message : String(e)}`, 'danger');
       }
@@ -1655,6 +1976,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
     handleAiEvent: (ev) => {
       set((s) => {
+        const desktop = isWailsDesktop();
+        const evSource: AiSource = ev.source ?? (desktop ? (s.activeTurnSource ?? s.aiSource) : 'local');
         const evModel = (ev.model || ev.turn?.model || '').trim();
         const messages = [...s.messages];
         let idx = messages.findIndex((m) => m.role === 'ai' && m.turnId === ev.turnId);
@@ -1663,6 +1986,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
             id: 'a-' + ev.turnId,
             role: 'ai',
             turnId: ev.turnId,
+            aiSource: desktop ? evSource : undefined,
             model: evModel || undefined,
             text: '',
             thoughts: [],
@@ -1674,6 +1998,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         }
         if (idx >= 0) {
           const m = { ...messages[idx] };
+          if (desktop && !m.aiSource) m.aiSource = evSource;
           if (evModel) m.model = evModel;
           if (ev.type === 'thought' && ev.text) m.thoughts = [...m.thoughts, ev.text];
           else if (ev.type === 'delta' && ev.text) m.text += ev.text;
@@ -1690,32 +2015,61 @@ export const useStudioStore = create<StudioState>((set, get) => {
         let proposals = s.proposals;
         let activeDiffProposalId = s.activeDiffProposalId;
         if (ev.type === 'proposal' && ev.proposal) {
-          proposals = [ev.proposal, ...s.proposals.filter((p) => p.id !== ev.proposal!.id)];
-          activeDiffProposalId = ev.proposal.id;
+          const taggedProp: PatchProposal = desktop
+            ? { ...ev.proposal, source: ev.proposal.source ?? evSource }
+            : ev.proposal;
+          proposals = [taggedProp, ...s.proposals.filter((p) => p.id !== taggedProp.id)];
+          activeDiffProposalId = taggedProp.id;
         }
 
         let turns = s.turns;
         let activeDiffTurnId = s.activeDiffTurnId;
         if (ev.type === 'turn_applied' && ev.turn) {
-          turns = [ev.turn, ...s.turns.filter((t) => t.turnId !== ev.turn!.turnId)];
-          if (ev.turn.changed) activeDiffTurnId = ev.turn.turnId;
+          const taggedTurn: TurnRecord = desktop
+            ? { ...ev.turn, source: ev.turn.source ?? evSource }
+            : ev.turn;
+          turns = [taggedTurn, ...s.turns.filter((t) => t.turnId !== taggedTurn.turnId)];
+          if (taggedTurn.changed) activeDiffTurnId = taggedTurn.turnId;
         }
 
-        const activeTurnId =
-          ev.type === 'done' || ev.type === 'error'
-            ? s.activeTurnId === ev.turnId
-              ? null
-              : s.activeTurnId
-            : s.activeTurnId;
+        const endedActive = (ev.type === 'done' || ev.type === 'error') && s.activeTurnId === ev.turnId;
+        const activeTurnId = endedActive ? null : s.activeTurnId;
+        const activeTurnSource = endedActive ? null : s.activeTurnSource;
 
         let meta = s.meta;
-        if (ev.conversationId && ev.conversationId !== s.meta.conversationId) {
-          meta = { ...s.meta, conversationId: ev.conversationId };
-          persistMetaDebounced(s.filePath, meta);
+        if (ev.conversationId) {
+          if (desktop && evSource === 'cloud') {
+            if (ev.conversationId !== s.meta.cloudConversationId) {
+              meta = { ...s.meta, cloudConversationId: ev.conversationId };
+              persistMetaDebounced(s.filePath, meta);
+            }
+          } else if (ev.conversationId !== s.meta.conversationId) {
+            meta = { ...s.meta, conversationId: ev.conversationId };
+            persistMetaDebounced(s.filePath, meta);
+          }
         }
 
-        const aiLastUsedModel = evModel || s.aiLastUsedModel;
-        return { messages, proposals, turns, activeDiffProposalId, activeDiffTurnId, activeTurnId, meta, aiLastUsedModel };
+        const matchesActiveSource = !desktop || evSource === s.aiSource;
+        const aiLastUsedModel = matchesActiveSource && evModel ? evModel : s.aiLastUsedModel;
+        const cloudAiStatus =
+          desktop && evSource === 'cloud' && evModel && s.cloudAiStatus
+            ? {
+                ...s.cloudAiStatus,
+                status: { ...s.cloudAiStatus.status, lastUsedModel: evModel },
+              }
+            : s.cloudAiStatus;
+        return {
+          messages,
+          proposals,
+          turns,
+          activeDiffProposalId,
+          activeDiffTurnId,
+          activeTurnId,
+          activeTurnSource,
+          meta,
+          aiLastUsedModel,
+          cloudAiStatus,
+        };
       });
     },
 
@@ -1726,11 +2080,17 @@ export const useStudioStore = create<StudioState>((set, get) => {
         get().showToast('当前谱面有未保存的人工编辑，请先保存或撤销后再审批该 AI 补丁', 'warn');
         return;
       }
+      const useDesktopCloud = isWailsDesktop() && (targetProp?.source ?? before.aiSource) === 'cloud';
       const reqGen = docGeneration;
       const reqEditVer = editVersion;
       const reqContent = before.content;
       try {
-        const p = await api.aiAcceptProposal(id);
+        const p = useDesktopCloud
+          ? await desktopCloud.aiAcceptProposal(id, {
+              expectedLocalSha256: targetProp?.filePath === before.filePath ? before.savedSha || undefined : undefined,
+              filePath: targetProp?.filePath,
+            })
+          : await api.aiAcceptProposal(id);
         const st = get();
         const sameDoc = p.filePath === st.filePath && docGeneration === reqGen;
         const editedInFlight = sameDoc && (editVersion !== reqEditVer || st.content !== reqContent);
@@ -1755,7 +2115,10 @@ export const useStudioStore = create<StudioState>((set, get) => {
             activeDiffProposalId: st.activeDiffProposalId === id ? null : st.activeDiffProposalId,
             proposals: st.proposals.map((x) => (x.id === id ? { ...x, status: 'accepted' } : x)),
           });
-          get().showToast('已接受 AI 补丁并写入 Undo 栈', 'success');
+          get().showToast(
+            useDesktopCloud ? '已接受云端 AI 补丁并同步写入本地 Undo 栈' : '已接受 AI 补丁并写入 Undo 栈',
+            'success'
+          );
         } else if (editedInFlight) {
           // User continued editing while accept request was in flight: preserve newer local buffer!
           set({
@@ -1773,7 +2136,10 @@ export const useStudioStore = create<StudioState>((set, get) => {
             activeDiffProposalId: st.activeDiffProposalId === id ? null : st.activeDiffProposalId,
             proposals: st.proposals.map((x) => (x.id === id ? { ...x, status: 'accepted' } : x)),
           });
-          get().showToast('已接受 AI 补丁并写入 Undo 栈', 'success');
+          get().showToast(
+            useDesktopCloud ? '已接受云端 AI 补丁并同步至本地工作区' : '已接受 AI 补丁并写入 Undo 栈',
+            'success'
+          );
         }
       } catch (e) {
         get().showToast(`接受补丁失败: ${e instanceof Error ? e.message : String(e)}`, 'danger');
@@ -1781,8 +2147,12 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     rejectProposal: async (id) => {
+      const before = get();
+      const targetProp = before.proposals.find((x) => x.id === id);
+      const useDesktopCloud = isWailsDesktop() && (targetProp?.source ?? before.aiSource) === 'cloud';
       try {
-        await api.aiRejectProposal(id);
+        if (useDesktopCloud) await desktopCloud.aiRejectProposal(id);
+        else await api.aiRejectProposal(id);
         set((s) => ({
           proposals: s.proposals.map((x) => (x.id === id ? { ...x, status: 'rejected' } : x)),
           activeDiffProposalId: s.activeDiffProposalId === id ? null : s.activeDiffProposalId,
@@ -1794,8 +2164,13 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     rollbackTurn: async (turnId) => {
+      const before = get();
+      const targetTurn = before.turns.find((x) => x.turnId === turnId);
+      const useDesktopCloud = isWailsDesktop() && (targetTurn?.source ?? before.aiSource) === 'cloud';
       try {
-        const tr = await api.aiRollbackTurn(turnId);
+        const tr = useDesktopCloud
+          ? await desktopCloud.aiRollbackTurn(turnId)
+          : await api.aiRollbackTurn(turnId);
         const st = get();
         if (tr.filePath === st.filePath && tr.beforeText !== undefined) {
           const ast = await api.parseAST(tr.beforeText, false);
@@ -1808,7 +2183,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
             activeDiffTurnId: st.activeDiffTurnId === turnId ? null : st.activeDiffTurnId,
           });
         }
-        get().showToast('已一键回滚该轮 AI 修改', 'success');
+        get().showToast(useDesktopCloud ? '已一键回滚云端与本地该轮 AI 修改' : '已一键回滚该轮 AI 修改', 'success');
       } catch (e) {
         get().showToast(`回滚失败: ${e instanceof Error ? e.message : String(e)}`, 'danger');
       }
