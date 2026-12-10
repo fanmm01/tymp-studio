@@ -211,6 +211,42 @@ export function computeVoiceNoteSpans(notes: readonly AstNote[]): NoteTickSpan[]
 }
 
 /**
+ * Resolves the active BPM at a given column for a work using the exact same
+ * explicit-segment + `|vbN` direction precedence as `buildTimeline` (including
+ * backward compatibility with older servers that omit `tempoValid`).
+ */
+export function getActiveTempoAt(ast: AstResponse | null | undefined, workIdx = 0, col = 0): number {
+  if (!ast) return 120;
+  const workSegs = (ast.timeSegs ?? []).filter((s) => s.work === workIdx);
+  const segs = [...(workSegs.length ? workSegs : (ast.timeSegs ?? []))].sort((a, b) => a.startCol - b.startCol);
+
+  let bpm = segs[0]?.tempo > 0 ? segs[0].tempo : 120;
+  let bestCol = 0;
+  let prevSegTempo = -1;
+  for (let idx = 0; idx < segs.length; idx++) {
+    const s = segs[idx];
+    const explicitTempo =
+      idx === 0 ||
+      s.tempoValid === true ||
+      (s.tempoValid === undefined && s.tempo !== prevSegTempo);
+    if (s.tempo > 0 && explicitTempo && s.startCol <= col && s.startCol >= bestCol) {
+      bestCol = s.startCol;
+      bpm = s.tempo;
+    }
+    if (s.tempo > 0) prevSegTempo = s.tempo;
+  }
+
+  for (const d of ast.directions ?? []) {
+    if (d.work !== workIdx || d.kind !== 'tempo' || !(d.tempo > 0)) continue;
+    if (d.col <= col && d.col >= bestCol) {
+      bestCol = d.col;
+      bpm = d.tempo;
+    }
+  }
+  return bpm;
+}
+
+/**
  * Builds a piecewise column -> seconds map respecting timeSegs & tempo directions for a single work.
  * Consistent with `tymp2musicXML.c` (`<beat-unit>quarter</beat-unit>`), `tymp2svp.c`, and SMF:
  * BPM is quarter-notes per minute and 1 grid column is always 1/16 note (`COLS_PER_QUARTER = 4`),
@@ -233,12 +269,20 @@ export function buildTimeline(ast: AstResponse, workIdx = 0): {
 
   const changeMap = new Map<number, { bpm?: number }>();
   changeMap.set(0, { bpm: defaultBpm });
-  for (const s of segs) {
-    if (s.tempo > 0) {
+  let prevSegTempo = -1;
+  for (let idx = 0; idx < segs.length; idx++) {
+    const s = segs[idx];
+    // Pure meter-change segments (tempoValid === false) must NEVER clobber an earlier |vbN tempo!
+    const explicitTempo =
+      idx === 0 ||
+      s.tempoValid === true ||
+      (s.tempoValid === undefined && s.tempo !== prevSegTempo);
+    if (s.tempo > 0 && explicitTempo) {
       const cur = changeMap.get(s.startCol) ?? {};
       cur.bpm = s.tempo;
       changeMap.set(s.startCol, cur);
     }
+    if (s.tempo > 0) prevSegTempo = s.tempo;
   }
   // Explicit |vbN directions override base segment tempo on the same column
   for (const d of dirs) {

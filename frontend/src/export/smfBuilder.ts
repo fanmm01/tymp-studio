@@ -79,7 +79,9 @@ export function buildSmfFromAst(ast: AstResponse, workIdx = 0): Uint8Array {
     .map((ts, idx) => ({ ts, idx }))
     .sort((a, b) => a.ts.startCol - b.ts.startCol || a.idx - b.idx);
 
-  for (const { ts } of segs) {
+  let prevSegTempo = -1;
+  for (let sIdx = 0; sIdx < segs.length; sIdx++) {
+    const { ts } = segs[sIdx];
     const tk = ts.startCol * 120;
     if (ts.beats > 0 && ts.beatType > 0 && (ts.beats !== lastB || ts.beatType !== lastBT)) {
       metaEvs.push({
@@ -92,9 +94,15 @@ export function buildSmfFromAst(ast: AstResponse, workIdx = 0): Uint8Array {
       lastBT = ts.beatType;
       hasMeter = true;
     }
-    if (ts.tempo > 0) {
+    // Pure meter-change segments (tempoValid === false) must NEVER clobber an earlier |vbN tempo!
+    const explicitTempo =
+      sIdx === 0 ||
+      ts.tempoValid === true ||
+      (ts.tempoValid === undefined && ts.tempo !== prevSegTempo);
+    if (ts.tempo > 0 && explicitTempo) {
       tempoChanges.push({ tick: tk, prio: 0, seq: evSeq++, bpm: ts.tempo });
     }
+    if (ts.tempo > 0) prevSegTempo = ts.tempo;
   }
 
   for (const d of ast.directions ?? []) {

@@ -447,4 +447,132 @@ describe('Pure C99 WASM core parity, memory leak check & TS exporters', () => {
     expect(jp.pages[0]).not.toContain('♮');
     expect(jp.pages[0]).toContain('啊');
   });
+
+  it('preserves |vb tempo across mid-score meter changes in WASM AST, TS SMF, SVP, and matches native core', async () => {
+    const m = await loadWasm();
+    // Place directives at exact music columns:
+    // L2 head: C0 |vb60, C12 |vb80, C24 |4/4, C40 |3/4, C52 |6/8, C64 |8/8, C80 |vb60, C96 |4/4
+    // L4 bare below-aux row: C52 |vb90 (out-of-order vs L2 C80 and has no voice below!)
+    const padTo = (base: string, items: Array<[number, string]>): string => {
+      let s = '';
+      for (const [col, tok] of items) {
+        if (s.length < col) s += ' '.repeat(col - s.length);
+        s += tok;
+      }
+      return base + s;
+    };
+    const score = [
+      'Vb After Meter by Test',
+      padTo('{ |3/4 |=C |vb112 }||', [
+        [0, '|vb60'],
+        [12, '|vb80'],
+        [24, '|4/4'],
+        [40, '|3/4'],
+        [52, '|6/8'],
+        [64, '|8/8'],
+        [80, '|vb60'],
+        [96, '|4/4'],
+      ]),
+      padTo('>4                 ||', [
+        [0, '1   2   3'],
+        [12, '4   5   6'],
+        [24, '1   2   3   4'],
+        [40, '5   6   7'],
+        [52, '1 2 3 4 5 6'],
+        [64, '1 2 3 4 5 6 7 1'],
+        [80, '6 5 4 3 2 1 2 3'],
+        [96, '1   3   5   1'],
+      ]),
+      padTo('                   ||', [[52, '|vb90']]),
+      '}||',
+      '',
+    ].join('\n');
+
+    const wasmAst = wasmParseAst(m, score);
+    expect(wasmAst.timeSegs.map((s) => [s.startCol, s.beats, s.beatType, s.tempo, s.tempoValid])).toEqual([
+      [0, 3, 4, 60, true],
+      [24, 4, 4, 80, false],
+      [40, 3, 4, 80, false],
+      [52, 6, 8, 90, false],
+      [64, 8, 8, 90, false],
+      [96, 4, 4, 60, false],
+    ]);
+    expect(wasmAst.directions.some((d) => d.kind === 'tempo' && d.col === 52 && d.tempo === 90)).toBe(true);
+
+    // Verify native C core exact parity
+    if (fs.existsSync(nativeXmlExe)) {
+      const tmp = path.join(repoRoot, 'frontend', '.tmp_vb_meter_parity.tymp');
+      fs.writeFileSync(tmp, score, 'utf8');
+      try {
+        const nativeRaw = execFileSync(nativeXmlExe, ['-json-ast', tmp, '-'], { maxBuffer: 8 * 1024 * 1024 });
+        const nativeAst = JSON.parse(nativeRaw.toString('utf8')) as AstResponse;
+        expect(wasmAst.timeSegs).toEqual(nativeAst.timeSegs);
+        expect(wasmAst.directions).toEqual(nativeAst.directions);
+      } finally {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      }
+    }
+
+    // Parse Track 0 of TS SMF and assert exact tempo meta events (0xFF 0x51 0x03) without bogus meter-change resets
+    const smf = buildSmfFromAst(wasmAst, 0);
+    const readVLQ = (buf: Uint8Array, pos: { i: number }): number => {
+      let v = 0;
+      while (pos.i < buf.length) {
+        const b = buf[pos.i++];
+        v = (v << 7) | (b & 0x7f);
+        if ((b & 0x80) === 0) break;
+      }
+      return v;
+    };
+    expect(dec.decode(smf.subarray(14, 18))).toBe('MTrk');
+    const trkLen =
+      ((smf[18] << 24) | (smf[19] << 16) | (smf[20] << 8) | smf[21]) >>> 0;
+    const pos = { i: 22 };
+    const end = 22 + trkLen;
+    let tick = 0;
+    const smfTempos: Array<[number, number]> = [];
+    while (pos.i < end) {
+      tick += readVLQ(smf, pos);
+      const st = smf[pos.i++];
+      if (st === 0xff) {
+        const mtype = smf[pos.i++];
+        const mlen = readVLQ(smf, pos);
+        if (mtype === 0x51 && mlen === 3) {
+          const uspq = (smf[pos.i] << 16) | (smf[pos.i + 1] << 8) | smf[pos.i + 2];
+          smfTempos.push([tick, Math.round(60_000_000 / uspq)]);
+        }
+        pos.i += mlen;
+      } else {
+        break;
+      }
+    }
+    expect(smfTempos).toEqual([
+      [0, 60],
+      [12 * 120, 80],
+      [52 * 120, 90],
+      [80 * 120, 60],
+    ]);
+
+    // Verify pure C99 WASM SVP tempo curve has chronological sorted tempo changes
+    const outLen = m._malloc(4);
+    const inp = allocStr(m, score);
+    const opts = allocStr(m, JSON.stringify({ vocalsOnly: true, uuidSeed: 7, language: 'mandarin' }));
+    try {
+      const sp = m._tymp_wasm_export_svp(inp.ptr, inp.len, opts.ptr, outLen);
+      const svp = JSON.parse(dec.decode(takeBuf(m, sp, outLen))) as {
+        time: { tempo: Array<{ position: number; bpm: number }> };
+      };
+      const COL_BLICKS = 176400000;
+      expect(svp.time.tempo.map((t) => [t.position, Math.round(t.bpm)])).toEqual([
+        [0, 60],
+        [12 * COL_BLICKS, 80],
+        [52 * COL_BLICKS, 90],
+        [80 * COL_BLICKS, 60],
+      ]);
+    } finally {
+      m._free(inp.ptr);
+      m._free(opts.ptr);
+      m._free(outLen);
+    }
+  });
 });

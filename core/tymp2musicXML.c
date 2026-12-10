@@ -3145,8 +3145,11 @@ static void parse_chords_row(const char *music, int len, GroupState *gs) {
 }
 
 /* 组头行:解析 { ... } 内(head)的拍号/调号/速度/力度/定音/定义 + 乐曲区(music)的方向/定义/把位
- * 组头力度作用域 = scope 1(仅旋律/和声,rule.md §2.4);速度与延音自动为 scope 0(全局)。 */
-static void parse_group_head_row(const char *head, const char *music, GroupState *gs, int work) {
+ * 组头力度作用域 = scope 1(仅旋律/和声,rule.md §2.4);速度与延音自动为 scope 0(全局)。
+ * out_head_tempo_explicit: 仅当 { ... || 组头内显式写有 |vbN 时置 1。 */
+static void parse_group_head_row(const char *head, const char *music, GroupState *gs, int work,
+                                 int *out_head_tempo_explicit) {
+    if (out_head_tempo_explicit) *out_head_tempo_explicit = 0;
     const char *p = head;
     while (*p == ' ' || *p == '\t') p++;
     if (*p == '{') p++;
@@ -3166,6 +3169,7 @@ static void parse_group_head_row(const char *head, const char *music, GroupState
                 }
             } else if (p[1] == 'v' && p[2] == 'b' && isdigit((unsigned char)p[3])) {
                 parse_tempo_mark(p, gs);
+                if (out_head_tempo_explicit) *out_head_tempo_explicit = 1;
             } else {
                 /* 组头 || 之前的力度/变速/延音记号不再丢弃(力度 scope=1 仅旋律/和声) */
                 record_direction_ex(0, p, gs, work, 1, -1);
@@ -3894,14 +3898,13 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
         g_diag_line = g->head->lineno;
         int prev_head_beats = ctx.gs.beats, prev_head_bt = ctx.gs.beat_type;
         int prev_head_fifths = ctx.gs.fifths, prev_head_minor = ctx.gs.is_minor;
-        double prev_head_tempo = ctx.gs.tempo;
-        int prev_head_tv = ctx.gs.tempo_valid;
-        parse_group_head_row(g->head->head, g->head->music, &ctx.gs, g->work);
+        int head_tempo_explicit = 0;
+        parse_group_head_row(g->head->head, g->head->music, &ctx.gs, g->work, &head_tempo_explicit);
         int head_meta_changed = (ctx.gs.beats != prev_head_beats ||
                                  ctx.gs.beat_type != prev_head_bt ||
                                  ctx.gs.fifths != prev_head_fifths ||
                                  ctx.gs.is_minor != prev_head_minor ||
-                                 (ctx.gs.tempo_valid && (!prev_head_tv || ctx.gs.tempo != prev_head_tempo)));
+                                 head_tempo_explicit);
         if (!has_gs_first) { gs_first = ctx.gs; has_gs_first = 1; }
 
         int nb = g->nbody;
@@ -4322,8 +4325,16 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
                     continue;
                 }
                 if (it->kind == IT_SEG_PIPE) {
-                    if (below_blk >= 0 && it->text && !row_has_eq_at(&its[below_blk], it->col))
+                    if (below_blk >= 0 && it->text && !row_has_eq_at(&its[below_blk], it->col)) {
                         apply_segment(&ctx, &ctx.voices[vof[below_blk]], it->text, it->col);
+                    } else if (below_blk < 0 && it->text && it->text[0]) {
+                        /* 无下方声部时的全局/声部方向记号(如在裸下附加行或末轨直接书写 |vbN / |rit. / |sN) */
+                        char bar_tok[40];
+                        snprintf(bar_tok, sizeof(bar_tok), "|%.37s", it->text);
+                        int dir_row = (above_blk >= 0 && vof[above_blk] >= 0) ? ctx.voices[vof[above_blk]].row_no
+                                    : (isnum[a] && vof[a] >= 0 ? ctx.voices[vof[a]].row_no : -1);
+                        record_direction_ex(it->col, bar_tok, &ctx.gs, g->work, dir_row >= 0 ? 2 : 0, dir_row);
+                    }
                 } else if (it->kind == IT_IGNORE) {
                     /* 数字行自身孤立 '-' 是显式终止记号,不得再作为降号施加给前一音 */
                     if (isnum[a] && it->degree == (int)'-') continue;
@@ -4519,7 +4530,7 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
             ctx.gs.beat_type != segs[nsegs - 1].beat_type ||
             ctx.gs.fifths != segs[nsegs - 1].fifths ||
             ctx.gs.is_minor != segs[nsegs - 1].is_minor ||
-            (ctx.gs.tempo_valid && ctx.gs.tempo != segs[nsegs - 1].tempo));
+            head_tempo_explicit);
         /* 空续组若自身无组头元数据变化且无音符，不压入 start_col=0 的虚假重复段 */
         if (base_diff && (!prev_same_work || seg_start != INT_MAX || head_meta_changed)) {
             if (nsegs >= segcap) {
@@ -4539,7 +4550,8 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
             ts->beat_type = ctx.gs.beat_type > 0 ? ctx.gs.beat_type : 4;
             ts->mcols = mcols_from_meter(ts->beats, ts->beat_type);
             ts->fifths = ctx.gs.fifths; ts->is_minor = ctx.gs.is_minor;
-            ts->tempo = ctx.gs.tempo; ts->tempo_valid = ctx.gs.tempo_valid;
+            ts->tempo = ctx.gs.tempo;
+            ts->tempo_valid = (!prev_same_work) ? ctx.gs.tempo_valid : head_tempo_explicit;
             ts->seg_group = gi;
             ts->work = g->work;
             ts->accu = accu_from_beat_type(ts->beat_type);
@@ -4617,6 +4629,35 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
         if (len < 0) len = 0;
         segs[s2].measure_base = segs[s2 - 1].measure_base
             + (len + segs[s2 - 1].mcols - 1) / segs[s2 - 1].mcols;
+    }
+
+    /* 同步各 TimeSeg 在 start_col 处的真实生效速度:
+     * 变拍新段(tempo_valid==0)不得把先前 |vbN 改过的速度重置回组头旧速度! */
+    for (int s2 = 0; s2 < nsegs; s2++) {
+        int wk = segs[s2].work;
+        int sc = segs[s2].start_col;
+        double eff_bpm = segs[s2].tempo > 0 ? segs[s2].tempo : 120.0;
+        int best_col = -1;
+        /* 1) 先找 <= sc 的最近一个显式设速的 TimeSeg(含作品首段) */
+        for (int s3 = 0; s3 <= s2; s3++) {
+            if (segs[s3].work != wk || segs[s3].start_col > sc) continue;
+            if ((s3 == 0 || segs[s3 - 1].work != wk || segs[s3].tempo_valid) && segs[s3].tempo > 0) {
+                if (segs[s3].start_col >= best_col) {
+                    best_col = segs[s3].start_col;
+                    eff_bpm = segs[s3].tempo;
+                }
+            }
+        }
+        /* 2) 再叠加 <= sc 的所有 |vbN 方向记号(同列 |vbN 优先于段基础速度) */
+        for (int di = 0; di < g_ndirs; di++) {
+            const DirEv *de = &g_dirs[di];
+            if (de->work != wk || de->kind != 1 || de->tempo <= 0) continue;
+            if (de->col <= sc && de->col >= best_col) {
+                best_col = de->col;
+                eff_bpm = de->tempo;
+            }
+        }
+        segs[s2].tempo = eff_bpm;
     }
 
     if (hook) {
@@ -5456,7 +5497,18 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
                         fprintf(wfp, "      </attributes>\n");
                     }
                 }
-                if (m == 0 || (tgs.tempo_valid && (!pseg || tgs.tempo != pseg->tempo))) {
+                int has_dir_tempo_at_seg = 0;
+                if (m > 0 && tgs.tempo_valid) {
+                    int seg_sc = wsegs_tmp[seg_idx].start_col;
+                    for (int di = 0; di < g_ndirs; di++) {
+                        if (g_dirs[di].work == w && g_dirs[di].kind == 1 &&
+                            g_dirs[di].tempo > 0 && g_dirs[di].col == seg_sc) {
+                            has_dir_tempo_at_seg = 1;
+                            break;
+                        }
+                    }
+                }
+                if (m == 0 || (is_first_part && tgs.tempo_valid && !has_dir_tempo_at_seg)) {
                     double bpm = tgs.tempo > 0 ? tgs.tempo : 120.0;
                     fprintf(wfp, "      <direction>\n        <direction-type>"
                                 "<metronome><beat-unit>quarter</beat-unit><per-minute>%.0f</per-minute></metronome>"
@@ -5657,10 +5709,11 @@ int tymp_emit_json_ast_stream(const TympParsedView *view, FILE *out) {
         const TimeSeg *ts = &view->segs[s];
         if (s) fputc(',', out);
         fprintf(out, "{\"work\":%d,\"group\":%d,\"startCol\":%d,\"measureBase\":%d,\"mcols\":%d,"
-                     "\"beats\":%d,\"beatType\":%d,\"accu\":%d,\"fifths\":%d,\"isMinor\":%s,\"tempo\":%.3f}",
+                     "\"beats\":%d,\"beatType\":%d,\"accu\":%d,\"fifths\":%d,\"isMinor\":%s,\"tempo\":%.3f,\"tempoValid\":%s}",
                 ts->work, ts->seg_group, ts->start_col, ts->measure_base, ts->mcols,
                 ts->beats, ts->beat_type, ts->accu > 0 ? ts->accu : 4, ts->fifths,
-                ts->is_minor ? "true" : "false", ts->tempo > 0 ? ts->tempo : 120.0);
+                ts->is_minor ? "true" : "false", ts->tempo > 0 ? ts->tempo : 120.0,
+                ts->tempo_valid ? "true" : "false");
     }
 
     fputs("],\"groups\":[", out);

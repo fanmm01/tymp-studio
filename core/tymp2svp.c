@@ -175,6 +175,18 @@ static int cmp_tempo(const void *a, const void *b) {
     return 0;
 }
 
+typedef struct {
+    DirEv ev;
+    int   seq;
+} SvpDirRef;
+
+static int cmp_dir_ref(const void *a, const void *b) {
+    const SvpDirRef *da = (const SvpDirRef *)a;
+    const SvpDirRef *db = (const SvpDirRef *)b;
+    if (da->ev.col != db->ev.col) return da->ev.col - db->ev.col;
+    return da->seq - db->seq;
+}
+
 int svp_load_midi_tempo_map(const char *mid_path, SvpTempo **out_tempos, int *out_n) {
     if (!mid_path || !out_tempos || !out_n) return -1;
     *out_tempos = NULL; *out_n = 0;
@@ -581,13 +593,24 @@ static void build_time_axis(const TympParsedView *view, const SvpExportOpts *opt
             nt++;
         }
     }
-    /* 加入组中 |vbN 与 1 拍插值的 rit./rall./accel. 速度曲线 */
+    /* 加入组中 |vbN 与 1 拍插值的 rit./rall./accel. 速度曲线(先按列升序排序避免跨行乱序) */
+    SvpDirRef *sdirs = NULL;
+    int nsdirs = 0;
+    if (view->ndirs > 0) {
+        sdirs = (SvpDirRef *)malloc((size_t)view->ndirs * sizeof(SvpDirRef));
+        for (int i = 0; i < view->ndirs; i++) {
+            if (view->dirs[i].work != wk) continue;
+            sdirs[nsdirs].ev = view->dirs[i];
+            sdirs[nsdirs].seq = i;
+            nsdirs++;
+        }
+        if (nsdirs > 1) qsort(sdirs, (size_t)nsdirs, sizeof(SvpDirRef), cmp_dir_ref);
+    }
     int ramp_dir = 0; /* -1=rit/rall, +1=accel */
     int64_t ramp_start = 0;
     double cur_bpm = nt > 0 ? ts_arr[0].bpm : 120.0;
-    for (int i = 0; i < view->ndirs; i++) {
-        const DirEv *de = &view->dirs[i];
-        if (de->work != wk) continue;
+    for (int i = 0; i < nsdirs; i++) {
+        const DirEv *de = &sdirs[i].ev;
         int64_t pos = (int64_t)de->col * SV_COL16_BLICKS;
         if (de->kind == 1 && de->tempo > 0) {
             if (ramp_dir != 0 && pos > ramp_start) {
@@ -635,6 +658,7 @@ static void build_time_axis(const TympParsedView *view, const SvpExportOpts *opt
             }
         }
     }
+    free(sdirs);
     if (ramp_dir != 0 && max_blick > ramp_start) {
         int64_t end_p = ramp_start + 8LL * SV_QUARTER_BLICKS;
         if (end_p > max_blick) end_p = max_blick;

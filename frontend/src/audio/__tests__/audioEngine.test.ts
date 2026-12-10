@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { AstNote, AstResponse, AstVoice } from '../../api/types';
-import { buildTimeline, computeVoiceNoteSpans, extractNotes } from '../AudioEngine';
+import { buildTimeline, computeVoiceNoteSpans, extractNotes, getActiveTempoAt } from '../AudioEngine';
 
 function makeNote(partial: Partial<AstNote> & { col: number; midi: number }): AstNote {
   return {
@@ -166,5 +166,115 @@ describe('AudioEngine fractional timing (#6 & COLS_PER_QUARTER)', () => {
     const notes = extractNotes(ast, tl.colToSec, 0);
     expect(notes[0].startSec).toBeCloseTo(0, 6);
     expect(notes[0].endSec).toBeCloseTo(0.75, 6);
+  });
+
+  it('preserves |vb80 across mid-score meter changes (tempoValid: false) and resolves getActiveTempoAt accurately', () => {
+    const ast = makeAst(
+      [
+        makeNote({ col: 0, dur: 4, durNum: 60, durDen: 1, midi: 60 }),   // 60 BPM -> 1.0s
+        makeNote({ col: 12, dur: 4, durNum: 60, durDen: 1, midi: 62 }),  // 80 BPM -> 0.75s
+        makeNote({ col: 24, dur: 4, durNum: 60, durDen: 1, midi: 64 }),  // after |4/4 -> still 80 BPM -> 0.75s!
+        makeNote({ col: 40, dur: 4, durNum: 60, durDen: 1, midi: 65 }),  // after |3/4 -> still 80 BPM -> 0.75s!
+        makeNote({ col: 52, dur: 4, durNum: 60, durDen: 1, midi: 67 }),  // |6/8 + |vb90 -> 90 BPM -> 2/3s
+        makeNote({ col: 64, dur: 4, durNum: 60, durDen: 1, midi: 69 }),  // after |8/8 -> still 90 BPM -> 2/3s!
+        makeNote({ col: 80, dur: 4, durNum: 60, durDen: 1, midi: 71 }),  // |vb60 -> 60 BPM -> 1.0s
+        makeNote({ col: 96, dur: 4, durNum: 60, durDen: 1, midi: 72 }),  // after |4/4 -> still 60 BPM -> 1.0s!
+      ],
+      {
+        maxCol: 112,
+        timeSegs: [
+          { work: 0, group: 0, startCol: 0, measureBase: 0, mcols: 12, beats: 3, beatType: 4, accu: 4, fifths: 0, isMinor: false, tempo: 60, tempoValid: true },
+          { work: 0, group: 0, startCol: 24, measureBase: 2, mcols: 16, beats: 4, beatType: 4, accu: 4, fifths: 0, isMinor: false, tempo: 80, tempoValid: false },
+          { work: 0, group: 0, startCol: 40, measureBase: 3, mcols: 12, beats: 3, beatType: 4, accu: 4, fifths: 0, isMinor: false, tempo: 80, tempoValid: false },
+          { work: 0, group: 0, startCol: 52, measureBase: 4, mcols: 12, beats: 6, beatType: 8, accu: 2, fifths: 0, isMinor: false, tempo: 90, tempoValid: false },
+          { work: 0, group: 0, startCol: 64, measureBase: 5, mcols: 16, beats: 8, beatType: 8, accu: 2, fifths: 0, isMinor: false, tempo: 90, tempoValid: false },
+          { work: 0, group: 0, startCol: 96, measureBase: 7, mcols: 16, beats: 4, beatType: 4, accu: 4, fifths: 0, isMinor: false, tempo: 60, tempoValid: false },
+        ],
+        // Intentionally out-of-order (L4 C80 before L6 C52) as emitted by multi-row parser!
+        directions: [
+          { kind: 'tempo', work: 0, col: 0, scope: 0, partRow: -1, level: 0, tempo: 60, text: 'vb60' },
+          { kind: 'tempo', work: 0, col: 12, scope: 0, partRow: -1, level: 0, tempo: 80, text: 'vb80' },
+          { kind: 'tempo', work: 0, col: 80, scope: 0, partRow: -1, level: 0, tempo: 60, text: 'vb60' },
+          { kind: 'tempo', work: 0, col: 52, scope: 0, partRow: 1, level: 0, tempo: 90, text: 'vb90' },
+        ],
+      }
+    );
+
+    const tl = buildTimeline(ast, 0);
+    const notes = extractNotes(ast, tl.colToSec, 0);
+    const durs = notes.map((n) => n.endSec - n.startSec);
+    expect(durs[0]).toBeCloseTo(1.0, 6);
+    expect(durs[1]).toBeCloseTo(0.75, 6);
+    expect(durs[2]).toBeCloseTo(0.75, 6); // stayed 80 across |4/4!
+    expect(durs[3]).toBeCloseTo(0.75, 6); // stayed 80 across |3/4!
+    expect(durs[4]).toBeCloseTo(60 / 90, 6);
+    expect(durs[5]).toBeCloseTo(60 / 90, 6); // stayed 90 across |8/8!
+    expect(durs[6]).toBeCloseTo(1.0, 6);
+    expect(durs[7]).toBeCloseTo(1.0, 6);
+
+    // Exact colToSec <-> secToCol round-trip across every tempo/meter boundary
+    for (const c of [0, 12, 24, 36, 40, 52, 64, 80, 96, 108]) {
+      expect(tl.secToCol(tl.colToSec(c))).toBeCloseTo(c, 5);
+    }
+
+    // getActiveTempoAt matches buildTimeline everywhere (even with unsorted directions)
+    expect(getActiveTempoAt(ast, 0, 0)).toBe(60);
+    expect(getActiveTempoAt(ast, 0, 12)).toBe(80);
+    expect(getActiveTempoAt(ast, 0, 30)).toBe(80);
+    expect(getActiveTempoAt(ast, 0, 44)).toBe(80);
+    expect(getActiveTempoAt(ast, 0, 52)).toBe(90);
+    expect(getActiveTempoAt(ast, 0, 70)).toBe(90);
+    expect(getActiveTempoAt(ast, 0, 80)).toBe(60);
+    expect(getActiveTempoAt(ast, 0, 100)).toBe(60);
+  });
+
+  it('remains backward-compatible when older server omits tempoValid on meter-change segments', () => {
+    // Legacy server AST: stale tempo=60 copied onto mid-score |4/4 segment with tempoValid undefined
+    const ast = makeAst(
+      [
+        makeNote({ col: 16, dur: 4, durNum: 60, durDen: 1, midi: 60 }),
+        makeNote({ col: 32, dur: 4, durNum: 60, durDen: 1, midi: 64 }),
+      ],
+      {
+        maxCol: 48,
+        timeSegs: [
+          { work: 0, group: 0, startCol: 0, measureBase: 0, mcols: 12, beats: 3, beatType: 4, accu: 4, fifths: 0, isMinor: false, tempo: 60 },
+          { work: 0, group: 0, startCol: 32, measureBase: 3, mcols: 16, beats: 4, beatType: 4, accu: 4, fifths: 0, isMinor: false, tempo: 60 },
+        ],
+        directions: [
+          { kind: 'tempo', work: 0, col: 16, scope: 0, partRow: -1, level: 0, tempo: 80, text: 'vb80' },
+        ],
+      }
+    );
+    const tl = buildTimeline(ast, 0);
+    const notes = extractNotes(ast, tl.colToSec, 0);
+    expect(notes[0].endSec - notes[0].startSec).toBeCloseTo(0.75, 6);
+    expect(notes[1].endSec - notes[1].startSec).toBeCloseTo(0.75, 6); // NOT reset back to 1.0s!
+    expect(getActiveTempoAt(ast, 0, 36)).toBe(80);
+  });
+
+  it('honors explicit continuation-group tempo (tempoValid: true) even when matching initial BPM', () => {
+    const ast = makeAst(
+      [
+        makeNote({ col: 16, dur: 4, durNum: 60, durDen: 1, midi: 60 }), // 80 BPM -> 0.75s
+        makeNote({ col: 32, dur: 4, durNum: 60, durDen: 1, midi: 62 }), // Group 2 explicit |vb60 -> 1.0s
+      ],
+      {
+        maxCol: 48,
+        timeSegs: [
+          { work: 0, group: 0, startCol: 0, measureBase: 0, mcols: 16, beats: 4, beatType: 4, accu: 4, fifths: 0, isMinor: false, tempo: 60, tempoValid: true },
+          { work: 0, group: 1, startCol: 32, measureBase: 2, mcols: 16, beats: 4, beatType: 4, accu: 4, fifths: 0, isMinor: false, tempo: 60, tempoValid: true },
+        ],
+        directions: [
+          { kind: 'tempo', work: 0, col: 16, scope: 0, partRow: -1, level: 0, tempo: 80, text: 'vb80' },
+        ],
+      }
+    );
+    const tl = buildTimeline(ast, 0);
+    const notes = extractNotes(ast, tl.colToSec, 0);
+    expect(notes[0].endSec - notes[0].startSec).toBeCloseTo(0.75, 6);
+    expect(notes[1].endSec - notes[1].startSec).toBeCloseTo(1.0, 6);
+    expect(getActiveTempoAt(ast, 0, 20)).toBe(80);
+    expect(getActiveTempoAt(ast, 0, 36)).toBe(60);
   });
 });

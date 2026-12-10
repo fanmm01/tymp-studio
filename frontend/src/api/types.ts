@@ -18,6 +18,7 @@ export interface AstTimeSeg {
   fifths: number;
   isMinor: boolean;
   tempo: number;
+  tempoValid?: boolean;
 }
 
 export interface AstGroup {

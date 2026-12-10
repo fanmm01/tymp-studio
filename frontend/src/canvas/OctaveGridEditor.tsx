@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { isWailsDesktop } from '../api/client';
 import type { AstNote, AstResponse, AstVoice, SparseLyricDraft } from '../api/types';
-import { audioEngine, computeVoiceNoteSpans, type NoteTickSpan } from '../audio/AudioEngine';
+import { audioEngine, computeVoiceNoteSpans, getActiveTempoAt, type NoteTickSpan } from '../audio/AudioEngine';
 import { AutocompletePopup } from '../components/AutocompletePopup';
 import { LyricPill, type LyricPillState } from '../components/LyricPill';
 import {
@@ -1950,6 +1950,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
 
     // Direction markers (tempo / dynamic) along ruler top
     for (const d of ast.directions ?? []) {
+      if (d.work !== rulerWorkIdx) continue;
       if (d.col < visStartCol - 4 || d.col > visEndCol) continue;
       if (d.kind === 'tempo' && d.tempo > 0) {
         const dx = GUTTER_W + d.col * colWidth - scrollX;
@@ -2189,6 +2190,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     ctx.stroke();
 
     const curCornerSeg = getActiveTimeSeg(ast, rulerWorkIdx, caret.col);
+    const cornerBpm = getActiveTempoAt(ast, rulerWorkIdx, caret.col);
     ctx.fillStyle = txtSec;
     ctx.font = `700 10.5px ${fontMono}`;
     ctx.textAlign = 'left';
@@ -2196,7 +2198,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     const keyTxt = curCornerSeg
       ? GUTTER_W <= 90
         ? `${curCornerSeg.beats}/${curCornerSeg.beatType}`
-        : `${curCornerSeg.beats}/${curCornerSeg.beatType} · ♩${Math.round(curCornerSeg.tempo || 120)}`
+        : `${curCornerSeg.beats}/${curCornerSeg.beatType} · ♩${Math.round(cornerBpm)}`
       : '4/4';
     ctx.fillText(keyTxt, GUTTER_W <= 90 ? 6 : 10, RULER_H * 0.5);
     ctx.fillStyle = editMode === 'aux-ins' ? modeAux : accent;

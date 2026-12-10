@@ -820,11 +820,12 @@ func BuildSMFFromASTForWork(astRaw json.RawMessage, workIdx int) ([]byte, error)
 	}
 	var ast struct {
 		TimeSegs []struct {
-			Work     int     `json:"work"`
-			StartCol int     `json:"startCol"`
-			Beats    int     `json:"beats"`
-			BeatType int     `json:"beatType"`
-			Tempo    float64 `json:"tempo"`
+			Work       int     `json:"work"`
+			StartCol   int     `json:"startCol"`
+			Beats      int     `json:"beats"`
+			BeatType   int     `json:"beatType"`
+			Tempo      float64 `json:"tempo"`
+			TempoValid *bool   `json:"tempoValid"`
 		} `json:"timeSegs"`
 		Directions []struct {
 			Work  int     `json:"work"`
@@ -903,24 +904,27 @@ func BuildSMFFromASTForWork(astRaw json.RawMessage, workIdx int) ([]byte, error)
 	lastB, lastBT := -1, -1
 
 	segs := make([]struct {
-		StartCol int
-		Beats    int
-		BeatType int
-		Tempo    float64
+		StartCol   int
+		Beats      int
+		BeatType   int
+		Tempo      float64
+		TempoValid *bool
 	}, 0, len(ast.TimeSegs))
 	for _, ts := range ast.TimeSegs {
 		if ts.Work != workIdx {
 			continue
 		}
 		segs = append(segs, struct {
-			StartCol int
-			Beats    int
-			BeatType int
-			Tempo    float64
-		}{ts.StartCol, ts.Beats, ts.BeatType, ts.Tempo})
+			StartCol   int
+			Beats      int
+			BeatType   int
+			Tempo      float64
+			TempoValid *bool
+		}{ts.StartCol, ts.Beats, ts.BeatType, ts.Tempo, ts.TempoValid})
 	}
 	sort.SliceStable(segs, func(i, j int) bool { return segs[i].StartCol < segs[j].StartCol })
-	for _, ts := range segs {
+	prevSegTempo := -1.0
+	for sIdx, ts := range segs {
 		tk := int64(ts.StartCol) * 120
 		if ts.Beats > 0 && ts.BeatType > 0 && (ts.Beats != lastB || ts.BeatType != lastBT) {
 			dd := byte(2)
@@ -942,8 +946,15 @@ func BuildSMFFromASTForWork(astRaw json.RawMessage, workIdx int) ([]byte, error)
 			lastB, lastBT = ts.Beats, ts.BeatType
 			hasMeter = true
 		}
-		if ts.Tempo > 0 {
+		// Pure meter-change segments (tempoValid == false) must NEVER clobber an earlier |vbN tempo!
+		explicitTempo := sIdx == 0 ||
+			(ts.TempoValid != nil && *ts.TempoValid) ||
+			(ts.TempoValid == nil && ts.Tempo != prevSegTempo)
+		if ts.Tempo > 0 && explicitTempo {
 			tempoChanges = append(tempoChanges, tempoChange{tick: tk, prio: 0, bpm: ts.Tempo})
+		}
+		if ts.Tempo > 0 {
+			prevSegTempo = ts.Tempo
 		}
 	}
 	for _, d := range ast.Directions {

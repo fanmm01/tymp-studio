@@ -710,3 +710,346 @@ func TestV11ContiguousPipeDirectivesWithoutSpaces(t *testing.T) {
 		t.Fatalf("expected remeter to preserve contiguous |=G|vb132|s7, got:\n%s", remetered)
 	}
 }
+
+func TestTempoVbPreservedAfterMeterChangeAndOutOfOrderSvp(t *testing.T) {
+	eng := engine.New("../../core")
+	defer eng.Close()
+	ctx := context.Background()
+
+	padTo := func(base string, items []struct {
+		col int
+		tok string
+	}) string {
+		var sb strings.Builder
+		for _, it := range items {
+			if sb.Len() < it.col {
+				sb.WriteString(strings.Repeat(" ", it.col-sb.Len()))
+			}
+			sb.WriteString(it.tok)
+		}
+		return base + sb.String()
+	}
+
+	// Decode Track 0 0xFF 0x51 0x03 tempo events from SMF Type 1
+	parseSMFTempos := func(smf []byte) [][2]int {
+		if len(smf) < 22 || string(smf[14:18]) != "MTrk" {
+			t.Fatalf("invalid SMF header/track0: len=%d", len(smf))
+		}
+		trkLen := (int(smf[18]) << 24) | (int(smf[19]) << 16) | (int(smf[20]) << 8) | int(smf[21])
+		pos, end := 22, 22+trkLen
+		readVLQ := func() int {
+			v := 0
+			for pos < end {
+				b := smf[pos]
+				pos++
+				v = (v << 7) | int(b&0x7F)
+				if b&0x80 == 0 {
+					break
+				}
+			}
+			return v
+		}
+		tick := 0
+		var out [][2]int
+		for pos < end {
+			tick += readVLQ()
+			if pos >= end {
+				break
+			}
+			st := smf[pos]
+			pos++
+			if st == 0xFF {
+				mtype := smf[pos]
+				pos++
+				mlen := readVLQ()
+				if mtype == 0x51 && mlen == 3 {
+					uspq := (int(smf[pos]) << 16) | (int(smf[pos+1]) << 8) | int(smf[pos+2])
+					bpm := (60_000_000 + uspq/2) / uspq
+					out = append(out, [2]int{tick, bpm})
+				}
+				pos += mlen
+			} else {
+				break
+			}
+		}
+		return out
+	}
+
+	extractPerMinutes := func(xmlStr string) []string {
+		var res []string
+		rest := xmlStr
+		for {
+			i := strings.Index(rest, "<per-minute>")
+			if i < 0 {
+				break
+			}
+			rest = rest[i+len("<per-minute>"):]
+			j := strings.Index(rest, "</per-minute>")
+			if j < 0 {
+				break
+			}
+			res = append(res, rest[:j])
+			rest = rest[j+len("</per-minute>"):]
+		}
+		return res
+	}
+
+	// Case A: Mid-score meter changes after |vb80, bare below-aux |vb90 at C52 (out-of-order vs L2 C80 |vb60)
+	scoreA := strings.Join([]string{
+		"Vb After Meter by Tester",
+		padTo("{ |3/4 |=C |vb112 }||", []struct {
+			col int
+			tok string
+		}{
+			{0, "|vb60"},
+			{12, "|vb80"},
+			{24, "|4/4"},
+			{40, "|3/4"},
+			{52, "|6/8"},
+			{64, "|8/8"},
+			{80, "|vb60"},
+			{96, "|4/4"},
+		}),
+		padTo(">4                 ||", []struct {
+			col int
+			tok string
+		}{
+			{0, "1   2   3"},
+			{12, "4   5   6"},
+			{24, "1   2   3   4"},
+			{40, "5   6   7"},
+			{52, "1 2 3 4 5 6"},
+			{64, "1 2 3 4 5 6 7 1"},
+			{80, "6 5 4 3 2 1 2 3"},
+			{96, "1   3   5   1"},
+		}),
+		padTo("                   ||", []struct {
+			col int
+			tok string
+		}{{52, "|vb90"}}),
+		"}||",
+		"",
+	}, "\n")
+
+	rawA, err := eng.ParseAST(ctx, scoreA, false)
+	if err != nil {
+		t.Fatalf("ParseAST scoreA failed: %v", err)
+	}
+	var astA struct {
+		TimeSegs []struct {
+			StartCol   int     `json:"startCol"`
+			Beats      int     `json:"beats"`
+			BeatType   int     `json:"beatType"`
+			Tempo      float64 `json:"tempo"`
+			TempoValid bool    `json:"tempoValid"`
+		} `json:"timeSegs"`
+		Directions []struct {
+			Kind  string  `json:"kind"`
+			Col   int     `json:"col"`
+			Tempo float64 `json:"tempo"`
+		} `json:"directions"`
+	}
+	if err := json.Unmarshal(rawA, &astA); err != nil {
+		t.Fatalf("unmarshal astA: %v", err)
+	}
+	wantSegsA := []struct {
+		col   int
+		b, bt int
+		bpm   float64
+		valid bool
+	}{
+		{0, 3, 4, 60, true},
+		{24, 4, 4, 80, false},
+		{40, 3, 4, 80, false},
+		{52, 6, 8, 90, false},
+		{64, 8, 8, 90, false},
+		{96, 4, 4, 60, false},
+	}
+	if len(astA.TimeSegs) != len(wantSegsA) {
+		t.Fatalf("expected %d timeSegs, got %d: %+v", len(wantSegsA), len(astA.TimeSegs), astA.TimeSegs)
+	}
+	for i, w := range wantSegsA {
+		g := astA.TimeSegs[i]
+		if g.StartCol != w.col || g.Beats != w.b || g.BeatType != w.bt || g.Tempo != w.bpm || g.TempoValid != w.valid {
+			t.Fatalf("timeSeg[%d] mismatch: want %+v, got %+v", i, w, g)
+		}
+	}
+	foundBelowVb90 := false
+	for _, d := range astA.Directions {
+		if d.Kind == "tempo" && d.Col == 52 && d.Tempo == 90 {
+			foundBelowVb90 = true
+		}
+	}
+	if !foundBelowVb90 {
+		t.Fatalf("bare below-aux |vb90@52 missing from directions: %+v", astA.Directions)
+	}
+
+	// Verify MusicXML does NOT emit spurious metronome reset on mid-score meter changes
+	tmpDir := t.TempDir()
+	srcA := filepath.Join(tmpDir, "caseA.tymp")
+	dstA := filepath.Join(tmpDir, "caseA.musicxml")
+	if err := os.WriteFile(srcA, []byte(scoreA), 0o644); err != nil {
+		t.Fatalf("write srcA: %v", err)
+	}
+	if _, err := eng.ExportMusicXML(ctx, srcA, dstA, false, false, false); err != nil {
+		t.Fatalf("ExportMusicXML caseA failed: %v", err)
+	}
+	xmlBytesA, err := os.ReadFile(dstA)
+	if err != nil {
+		t.Fatalf("read dstA: %v", err)
+	}
+	wantXMLA := []string{"60", "80", "90", "60"}
+	gotXMLA := extractPerMinutes(string(xmlBytesA))
+	if strings.Join(gotXMLA, ",") != strings.Join(wantXMLA, ",") {
+		t.Fatalf("MusicXML caseA <per-minute> mismatch: want %v, got %v", wantXMLA, gotXMLA)
+	}
+
+	// Verify Go SMF preserves |vb80 and |vb90 across every meter change
+	smfA, err := converter.BuildSMFFromASTForWork(rawA, 0)
+	if err != nil {
+		t.Fatalf("BuildSMFFromASTForWork caseA: %v", err)
+	}
+	wantSMFA := [][2]int{{0, 60}, {12 * 120, 80}, {52 * 120, 90}, {80 * 120, 60}}
+	gotSMFA := parseSMFTempos(smfA)
+	if len(gotSMFA) != len(wantSMFA) {
+		t.Fatalf("Go SMF caseA tempo events mismatch: want %v, got %v", wantSMFA, gotSMFA)
+	}
+	for i := range wantSMFA {
+		if gotSMFA[i] != wantSMFA[i] {
+			t.Fatalf("Go SMF caseA tempo[%d]: want %v, got %v", i, wantSMFA[i], gotSMFA[i])
+		}
+	}
+
+	// Verify pure C99 SVP sorts cross-row directions chronologically
+	svpExp := sv2.NewExporter(eng)
+	svpBytesA, _, err := svpExp.ExportBytes(ctx, scoreA, sv2.ExportOptions{VocalsOnly: true, Seed: 7})
+	if err != nil {
+		t.Fatalf("ExportBytes SVP caseA failed: %v", err)
+	}
+	var svpA struct {
+		Time struct {
+			Tempo []struct {
+				Position int64   `json:"position"`
+				BPM      float64 `json:"bpm"`
+			} `json:"tempo"`
+		} `json:"time"`
+	}
+	if err := json.Unmarshal(svpBytesA, &svpA); err != nil {
+		t.Fatalf("unmarshal svpA: %v", err)
+	}
+	const colBlicks = int64(176400000)
+	wantSVPA := []struct {
+		pos int64
+		bpm int
+	}{
+		{0, 60},
+		{12 * colBlicks, 80},
+		{52 * colBlicks, 90},
+		{80 * colBlicks, 60},
+	}
+	if len(svpA.Time.Tempo) != len(wantSVPA) {
+		t.Fatalf("SVP caseA tempo count mismatch: want %+v, got %+v", wantSVPA, svpA.Time.Tempo)
+	}
+	for i, w := range wantSVPA {
+		if svpA.Time.Tempo[i].Position != w.pos || int(svpA.Time.Tempo[i].BPM+0.5) != w.bpm {
+			t.Fatalf("SVP caseA tempo[%d]: want %+v, got %+v", i, w, svpA.Time.Tempo[i])
+		}
+	}
+
+	// Case B: Continuation groups — meter-only group inherits |vb80, explicit { |4/4 |vb60 } resets to 60!
+	scoreB := strings.Join([]string{
+		"Continuation Groups by Tester",
+		padTo("{ |4/4 |=C |vb60 }||", []struct {
+			col int
+			tok string
+		}{{16, "|vb80"}}),
+		padTo(">4                ||", []struct {
+			col int
+			tok string
+		}{{0, "1   2   3   4"}, {16, "5   6   7   1"}}),
+		"}||",
+		"{ |3/4 }          ||",
+		padTo("                  ||", []struct {
+			col int
+			tok string
+		}{{32, "3   4   5"}}),
+		"}||",
+		"{ |4/4 |vb60 }    ||",
+		padTo("                  ||", []struct {
+			col int
+			tok string
+		}{{44, "1   3   5   1"}}),
+		"}||",
+		"",
+	}, "\n")
+
+	rawB, err := eng.ParseAST(ctx, scoreB, false)
+	if err != nil {
+		t.Fatalf("ParseAST scoreB failed: %v", err)
+	}
+	var astB struct {
+		TimeSegs []struct {
+			StartCol   int     `json:"startCol"`
+			Beats      int     `json:"beats"`
+			BeatType   int     `json:"beatType"`
+			Tempo      float64 `json:"tempo"`
+			TempoValid bool    `json:"tempoValid"`
+		} `json:"timeSegs"`
+	}
+	if err := json.Unmarshal(rawB, &astB); err != nil {
+		t.Fatalf("unmarshal astB: %v", err)
+	}
+	if len(astB.TimeSegs) != 3 {
+		t.Fatalf("expected 3 timeSegs in caseB, got %+v", astB.TimeSegs)
+	}
+	if astB.TimeSegs[1].Tempo != 80 || astB.TimeSegs[1].TempoValid {
+		t.Fatalf("Group 2 meter-only segment must inherit 80 BPM with tempoValid=false, got %+v", astB.TimeSegs[1])
+	}
+	if astB.TimeSegs[2].Tempo != 60 || !astB.TimeSegs[2].TempoValid {
+		t.Fatalf("Group 3 explicit |vb60 segment must have tempo=60, tempoValid=true, got %+v", astB.TimeSegs[2])
+	}
+
+	srcB := filepath.Join(tmpDir, "caseB.tymp")
+	dstB := filepath.Join(tmpDir, "caseB.musicxml")
+	if err := os.WriteFile(srcB, []byte(scoreB), 0o644); err != nil {
+		t.Fatalf("write srcB: %v", err)
+	}
+	if _, err := eng.ExportMusicXML(ctx, srcB, dstB, false, false, false); err != nil {
+		t.Fatalf("ExportMusicXML caseB failed: %v", err)
+	}
+	xmlBytesB, err := os.ReadFile(dstB)
+	if err != nil {
+		t.Fatalf("read dstB: %v", err)
+	}
+	xmlStrB := string(xmlBytesB)
+	firstPartEnd := strings.Index(xmlStrB, "</part>")
+	if firstPartEnd < 0 {
+		t.Fatalf("missing </part> in MusicXML caseB")
+	}
+	wantXMLB := []string{"60", "80", "60"}
+	gotXMLB := extractPerMinutes(xmlStrB[:firstPartEnd])
+	if strings.Join(gotXMLB, ",") != strings.Join(wantXMLB, ",") {
+		t.Fatalf("MusicXML caseB part 1 <per-minute> mismatch: want %v, got %v", wantXMLB, gotXMLB)
+	}
+	// Measure 3 (Group 2 pure meter change |3/4) must not emit any <metronome> in any part
+	for _, seg := range strings.Split(xmlStrB, `<measure number="3">`)[1:] {
+		m3End := strings.Index(seg, "</measure>")
+		if m3End > 0 && strings.Contains(seg[:m3End], "<per-minute>") {
+			t.Fatalf("MusicXML caseB measure 3 emitted bogus <metronome>:\n%s", seg[:m3End])
+		}
+	}
+	smfB, err := converter.BuildSMFFromASTForWork(rawB, 0)
+	if err != nil {
+		t.Fatalf("BuildSMFFromASTForWork caseB: %v", err)
+	}
+	wantSMFB := [][2]int{{0, 60}, {16 * 120, 80}, {44 * 120, 60}}
+	gotSMFB := parseSMFTempos(smfB)
+	if len(gotSMFB) != len(wantSMFB) {
+		t.Fatalf("Go SMF caseB tempo events mismatch: want %v, got %v", wantSMFB, gotSMFB)
+	}
+	for i := range wantSMFB {
+		if gotSMFB[i] != wantSMFB[i] {
+			t.Fatalf("Go SMF caseB tempo[%d]: want %v, got %v", i, wantSMFB[i], gotSMFB[i])
+		}
+	}
+}
