@@ -31,22 +31,45 @@ func TestModelHasEffortSuffixAndBuildAgyArgs(t *testing.T) {
 		if !ai.ModelHasEffortSuffix(m) {
 			t.Fatalf("expected ModelHasEffortSuffix(%q)=true", m)
 		}
-		args, err := ai.BuildAgyArgs(ai.ChatRequest{
-			Model:      m,
-			Effort:     "medium",
-			Permission: ai.PermPlan,
-		}, ai.Config{}, "/tmp/session_settings.json")
-		if err != nil {
-			t.Fatalf("BuildAgyArgs(%q) failed: %v", m, err)
-		}
-		joined := strings.Join(args, " ")
-		if strings.Contains(joined, "--effort") {
-			t.Fatalf("expected --effort omitted for suffixed model %q, got args: %v", m, args)
-		}
-		if !strings.Contains(joined, "--settings /tmp/session_settings.json") {
-			t.Fatalf("expected --settings path passed, got args: %v", args)
+		for _, eff := range []string{"", "medium", "high"} {
+			args, err := ai.BuildAgyArgs(ai.ChatRequest{
+				Model:      m,
+				Effort:     eff,
+				Permission: ai.PermPlan,
+			}, ai.Config{}, "/tmp/session_settings.json")
+			if err != nil {
+				t.Fatalf("BuildAgyArgs(%q, effort=%q) failed: %v", m, eff, err)
+			}
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "--effort") {
+				t.Fatalf("expected --effort omitted for suffixed model %q (effort=%q), got args: %v", m, eff, args)
+			}
+			if !strings.Contains(joined, "--settings /tmp/session_settings.json") {
+				t.Fatalf("expected --settings path passed, got args: %v", args)
+			}
 		}
 	}
+
+	// Default model from settings.json with effort suffix MUST also suppress --effort when req.Model == ""
+	cfgDir := filepath.Join(emptyHome, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "settings.json"), []byte(`{"model":"gemini-4-neon-xhigh"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	defArgs, err := ai.BuildAgyArgs(ai.ChatRequest{
+		Model:      "",
+		Effort:     "medium",
+		Permission: ai.PermPatchReview,
+	}, ai.Config{}, "")
+	if err != nil {
+		t.Fatalf("BuildAgyArgs with suffixed default model failed: %v", err)
+	}
+	if strings.Contains(strings.Join(defArgs, " "), "--effort") {
+		t.Fatalf("expected --effort omitted when default settings model has suffix, got args: %v", defArgs)
+	}
+	_ = os.Remove(filepath.Join(cfgDir, "settings.json"))
 
 	for _, m := range []string{"", "gemini-3-pro", "claude-sonnet-5"} {
 		if ai.ModelHasEffortSuffix(m) {

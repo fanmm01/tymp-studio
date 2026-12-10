@@ -30,6 +30,10 @@ func writeMockAgyWithModels(t *testing.T, dir string) string {
 			"echo claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)",
 			"exit /b 0",
 			":chat",
+			"set HAS_XHIGH=0",
+			"set HAS_EFFORT=0",
+			"for %%A in (%*) do (if \"%%~A\"==\"gemini-4-neon-xhigh\" set HAS_XHIGH=1 & if \"%%~A\"==\"--effort\" set HAS_EFFORT=1)",
+			"if \"%HAS_XHIGH%\"==\"1\" if \"%HAS_EFFORT%\"==\"1\" (echo invalid model selection: conflicts with --effort 1>&2 & exit /b 1)",
 			"echo {\"event\":\"init\",\"conversation_id\":\"cloud-conv-1\",\"init\":{\"model\":\"gemini-4-neon-xhigh\"}}",
 			"echo {\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"cloud-conv-1\",\"step_index\":1,\"state\":\"ACTIVE\",\"step_type\":\"agent_response\",\"text_delta\":\"Cloud \"}}",
 			"echo {\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"cloud-conv-1\",\"step_index\":1,\"state\":\"DONE\",\"step_type\":\"agent_response\",\"text_delta\":\"OK!\"}}",
@@ -48,6 +52,16 @@ if [ "$1" = "models" ]; then
   exit 0
 fi
 cat > /dev/null
+HAS_XHIGH=0
+HAS_EFFORT=0
+for arg in "$@"; do
+  if [ "$arg" = "gemini-4-neon-xhigh" ]; then HAS_XHIGH=1; fi
+  if [ "$arg" = "--effort" ]; then HAS_EFFORT=1; fi
+done
+if [ "$HAS_XHIGH" = "1" ] && [ "$HAS_EFFORT" = "1" ]; then
+  echo "invalid model selection: conflicts with --effort" >&2
+  exit 1
+fi
 printf '%s\n' '{"event":"init","conversation_id":"cloud-conv-1","init":{"model":"gemini-4-neon-xhigh"}}'
 printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"cloud-conv-1","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Cloud "}}'
 printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"cloud-conv-1","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"OK!"}}'
@@ -235,6 +249,7 @@ func TestDesktopLocalVsCloudAgyProxyAndProposalSync(t *testing.T) {
 		CurrentText: origScore,
 		Prompt:      "请给主旋律加和声",
 		Model:       "gemini-4-neon-xhigh",
+		Effort:      "medium", // MUST be stripped by desktop cloud proxy & omitted by server BuildAgyArgs!
 		Permission:  ai.PermPatchReview,
 	})
 	rChat, err := http.Post(desktopTS.URL+"/api/v1/cloud/ai/chat", "application/json", bytes.NewReader(chatReq))

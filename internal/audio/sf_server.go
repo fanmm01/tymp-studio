@@ -25,8 +25,17 @@ func FindDefaultSoundFont(hint string) string {
 		`D:\Program Files\MuseScore 4\sound\MS Basic.sf3`,
 		`C:\Program Files\MuseScore 4\sound\MS Basic.sf3`,
 		`/Applications/MuseScore 4.app/Contents/Resources/sound/MS Basic.sf3`,
+		`/opt/musescore4/MS Basic.sf3`,
 		`/usr/share/sounds/sf2/FluidR3_GM.sf2`,
 		`/usr/share/sounds/sf3/MuseScore_General.sf3`,
+	}
+	for _, pattern := range []string{
+		`/opt/musescore4/squashfs-root/share/*/sound/MS Basic.sf3`,
+		`/usr/share/mscore4*/sound/MS Basic.sf3`,
+	} {
+		if matches, err := filepath.Glob(pattern); err == nil {
+			candidates = append(candidates, matches...)
+		}
 	}
 	for _, c := range candidates {
 		if c != "" {

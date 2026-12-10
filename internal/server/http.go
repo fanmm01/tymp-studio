@@ -2106,7 +2106,7 @@ func (s *HTTPServer) routes() {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"service":    "tymp-server",
 				"apiVersion": APIVersion,
-				"version":    "1.0.0",
+				"version":    app.Version,
 				"headless":   true,
 				"ping":       "/api/v1/ping",
 			})

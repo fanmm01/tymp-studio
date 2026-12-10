@@ -15,6 +15,7 @@ import { dispatchGridAction } from '../canvas/gridActionBus';
 import type { TouchSelectMode } from '../canvas/touchGestureController';
 import type { AuxSym } from '../editor/auxTransaction';
 import { getActiveTimeSeg } from '../editor/beatNavigation';
+import { parseChordToMidi } from '../editor/chordCatalog';
 import { selectionStats } from '../editor/selectionModel';
 import { diatonicChordsForKey } from '../intellisense/providers';
 import { hapticTap } from '../platform/mobileBridge';
@@ -35,7 +36,9 @@ export const DYN_PRESETS = [
 ] as const;
 
 export const CHORD_SUFFIXES = [
-  'maj7', 'm7', '7', 'sus4', 'sus2', 'dim7', 'add9', '_3', '_5', 'N.C.',
+  'maj7', 'm7', '7', 'mM7', 'dim7', 'm7b5', 'aug7', 'sus4', 'sus2', '7sus4',
+  'add9', 'madd9', '6', 'm6', '6/9', '9', 'maj9', 'm9', '11', 'm11', '13',
+  '7b9', '7#9', 'maj7#11', '5', '/', '_6', '_46', '_56', 'N.C.',
 ] as const;
 
 const SEMI_SHARP = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
@@ -630,6 +633,7 @@ export const MobileNotationKeypad: React.FC<Props> = ({
           <div className="mk-row mk-row-chords">
             {chordPad.map((ch) => {
               const tok = chordUse7th ? ch.seventh : ch.triad;
+              const audMidi = chordUse7th ? parseChordToMidi(tok) : ch.midi;
               return (
                 <div key={ch.roman} className="mk-chord-cell">
                   <button
@@ -637,7 +641,7 @@ export const MobileNotationKeypad: React.FC<Props> = ({
                     className="mk-key mk-chord-btn"
                     onClick={() => {
                       hapticTap('light');
-                      audioEngine.auditionChord(ch.midi);
+                      audioEngine.auditionChord(audMidi);
                       dispatchGridAction({ kind: 'insert_chord', token: tok });
                     }}
                   >
@@ -648,7 +652,7 @@ export const MobileNotationKeypad: React.FC<Props> = ({
                     type="button"
                     className="mk-chord-aud"
                     aria-label={`试听 ${tok}`}
-                    onClick={() => audioEngine.auditionChord(ch.midi)}
+                    onClick={() => audioEngine.auditionChord(audMidi)}
                   >
                     <Volume2 size={11} />
                   </button>

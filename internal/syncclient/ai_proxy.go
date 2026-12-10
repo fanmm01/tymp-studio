@@ -181,6 +181,10 @@ func (m *Manager) AIChat(ctx context.Context, req ai.ChatRequest) (string, error
 	}
 	// Remote server cannot reach user's local desktop SV2 instance.
 	req.Sv2AutoPush = false
+	// Never forward an explicit effort tier when the target model already embeds a fixed tier suffix.
+	if ai.ModelHasEffortSuffix(req.Model) {
+		req.Effort = ""
+	}
 	var resp struct {
 		TurnID string `json:"turnId"`
 	}

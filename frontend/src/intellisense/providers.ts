@@ -1,4 +1,15 @@
 import type { AstResponse, InstrumentCatalog } from '../api/types';
+import {
+  CHORD_CATALOG,
+  CHORD_INVERSIONS,
+  CHORD_ROOTS_FLAT,
+  CHORD_ROOTS_SHARP,
+  COMMON_GUITAR_VOICINGS,
+  SEMI_FLAT,
+  SEMI_SHARP,
+  parseChordToken,
+  parsePitchClassPrefix,
+} from '../editor/chordCatalog';
 
 export interface CompletionItem {
   id: string;
@@ -12,51 +23,6 @@ export interface CompletionItem {
   fretboard?: string;       // 6-char guitar voicing string e.g. "xx0232"
   replaceLen: number;
 }
-
-const NOTE_SEMI: Record<string, number> = {
-  C: 0, 'C#': 1, Db: 1, bD: 1, D: 2, 'D#': 3, Eb: 3, bE: 3, E: 4,
-  F: 5, 'F#': 6, Gb: 6, bG: 6, G: 7, 'G#': 8, Ab: 8, bA: 8, A: 9,
-  'A#': 10, Bb: 10, bB: 10, B: 11,
-};
-
-const SEMI_SHARP = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
-const SEMI_FLAT  = ['C', 'Db', 'D', 'Eb', 'E', 'F', 'Gb', 'G', 'Ab', 'A', 'Bb', 'B'];
-
-const CHORD_QUALITIES: { suffix: string; label: string; intervals: number[]; desc: string }[] = [
-  { suffix: '',      label: '大三',   intervals: [0, 4, 7],     desc: 'Major triad' },
-  { suffix: 'm',     label: '小三',   intervals: [0, 3, 7],     desc: 'Minor triad' },
-  { suffix: '7',     label: '属七',   intervals: [0, 4, 7, 10], desc: 'Dominant 7th' },
-  { suffix: 'maj7',  label: '大七',   intervals: [0, 4, 7, 11], desc: 'Major 7th' },
-  { suffix: 'm7',    label: '小七',   intervals: [0, 3, 7, 10], desc: 'Minor 7th' },
-  { suffix: 'min',   label: '减三',   intervals: [0, 3, 6],     desc: 'Diminished (min=dim)' },
-  { suffix: 'min7',  label: '半减七', intervals: [0, 3, 6, 10], desc: 'Half-diminished ø7 (A6)' },
-  { suffix: 'dim7',  label: '半减七', intervals: [0, 3, 6, 10], desc: 'Half-diminished ø7 (A6)' },
-  { suffix: 'maj',   label: '增三',   intervals: [0, 4, 8],     desc: 'Augmented (rule §7)' },
-  { suffix: 'sus2',  label: '挂二',   intervals: [0, 2, 7],     desc: 'Suspended 2nd' },
-  { suffix: 'sus4',  label: '挂四',   intervals: [0, 5, 7],     desc: 'Suspended 4th' },
-  { suffix: 'add9',  label: '加九',   intervals: [0, 4, 7, 14], desc: 'Add 9' },
-  { suffix: '6',     label: '大六',   intervals: [0, 4, 7, 9],  desc: 'Major 6th' },
-  { suffix: '9',     label: '属九',   intervals: [0, 4, 7, 10, 14], desc: 'Dominant 9th' },
-  { suffix: 'm7b5',  label: '半减七', intervals: [0, 3, 6, 10], desc: 'Half-diminished' },
-];
-
-const INVERSIONS = [
-  { s: '_6',  d: '第一转位（三音作低音）' },
-  { s: '_46', d: '第二转位（五音作低音）' },
-  { s: '_56', d: '七和弦一转（三音低音）' },
-  { s: '_34', d: '七和弦二转（五音低音）' },
-  { s: '_2',  d: '七和弦三转（七音低音）' },
-];
-
-const COMMON_VOICINGS: { name: string; frets: string }[] = [
-  { name: 'C', frets: 'x32010' }, { name: 'G', frets: '320003' },
-  { name: 'D', frets: 'xx0232' }, { name: 'A', frets: 'x02220' },
-  { name: 'E', frets: '022100' }, { name: 'F', frets: '133211' },
-  { name: 'Am', frets: 'x02210' }, { name: 'Em', frets: '022000' },
-  { name: 'Dm', frets: 'xx0231' }, { name: 'Bm', frets: 'x24432' },
-  { name: 'F#m', frets: '244222' }, { name: 'Bb', frets: 'x13331' },
-  { name: 'G7', frets: '320001' }, { name: 'Am7', frets: 'x02010' },
-];
 
 const DIRECTIVES: { tok: string; detail: string; badge: string }[] = [
   { tok: '|4/4', detail: '4/4 拍（每小节 16 列，中途改拍号）', badge: '拍号' },
@@ -229,7 +195,7 @@ export function getCompletions(params: {
   // 3) Guitar voicing `{D/xx0232}` in group_head / aux
   if (tok.startsWith('{') && (role === 'group_head' || role === 'group_tail' || role === 'aux')) {
     const q = tok.slice(1).toLowerCase();
-    for (const v of COMMON_VOICINGS) {
+    for (const v of COMMON_GUITAR_VOICINGS) {
       if (v.name.toLowerCase().startsWith(q)) {
         const s = `{${v.name}/${v.frets}}`;
         items.push({
@@ -248,29 +214,33 @@ export function getCompletions(params: {
     return items;
   }
 
-  // 4) Chord line completion (with diatonic sorting & instant audition MIDI!)
+  // 4) Chord line completion (52+ chord qualities, /Bass slash chords, _inversions, diatonic sorting & live MIDI audition!)
   if (role === 'chord') {
     const seg = ast?.timeSegs?.[0];
     const fifths = seg?.fifths ?? 0;
     const isMinor = seg?.isMinor ?? false;
+    const preferFlat = fifths < 0;
     const diatonic = diatonicChordsForKey(fifths, isMinor);
-    const noteNames = fifths < 0 ? SEMI_FLAT : SEMI_SHARP;
+    const noteNames = preferFlat ? SEMI_FLAT : SEMI_SHARP;
+    const roots = preferFlat ? CHORD_ROOTS_FLAT : CHORD_ROOTS_SHARP;
 
-    // Inversion suffix mode (e.g. "Dm_")
+    // 4a) Inversion suffix mode (e.g. "Dm_")
     const invIdx = tok.indexOf('_');
     if (invIdx > 0) {
       const base = tok.slice(0, invIdx);
-      for (const inv of INVERSIONS) {
+      for (const inv of CHORD_INVERSIONS) {
         const full = base + inv.s;
         if (full.startsWith(tok)) {
+          const parsed = parseChordToken(full, preferFlat);
           items.push({
             id: 'inv-' + full,
             label: full,
             insertText: full,
-            detail: inv.d,
+            detail: parsed ? `${inv.d} · ${parsed.toneNames.join(' - ')}` : inv.d,
             badge: '转位',
             kind: 'chord',
             priority: 95,
+            previewMidi: parsed?.midi,
             replaceLen: tok.length,
           });
         }
@@ -278,33 +248,98 @@ export function getCompletions(params: {
       return items;
     }
 
-    const roots = fifths < 0
-      ? ['C', 'Db', 'D', 'Eb', 'E', 'F', 'Gb', 'G', 'Ab', 'A', 'Bb', 'B']
-      : ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'Bb', 'B'];
+    // 4b) Slash bass completion mode (e.g. "C/", "Am7/G", "D/F#", "C6/9/")
+    const slashIdx = tok.lastIndexOf('/');
+    const looksLikeSixNinePartial = slashIdx > 0 && tok[slashIdx - 1] === '6' && (tok.slice(slashIdx) === '/' || tok.slice(slashIdx) === '/9');
+    if (slashIdx > 0) {
+      const base = tok.slice(0, slashIdx);
+      const bassQuery = tok.slice(slashIdx + 1).toLowerCase();
+      const baseParsed = parseChordToken(base, preferFlat);
+      if (baseParsed) {
+        if (looksLikeSixNinePartial && (baseParsed.quality === '6' || baseParsed.quality === 'm6')) {
+          const sixNine = parseChordToken(`${base}/9`, preferFlat);
+          if (sixNine) {
+            items.push({
+              id: 'chd-' + sixNine.raw,
+              label: sixNine.raw,
+              insertText: sixNine.raw,
+              detail: `${sixNine.spec.label} · ${sixNine.toneNames.join(' - ')}`,
+              badge: '六九',
+              kind: 'chord',
+              priority: 140,
+              previewMidi: sixNine.midi,
+              replaceLen: tok.length,
+            });
+          }
+        }
+        const chordToneSemis = new Set(baseParsed.spec.intervals.map((iv) => (baseParsed.rootSemi + iv) % 12));
+        for (const br of roots) {
+          if (bassQuery && !br.toLowerCase().startsWith(bassQuery)) continue;
+          const full = `${base}/${br}`;
+          const parsed = parseChordToken(full, preferFlat);
+          if (!parsed) continue;
+          const isChordTone = parsed.slashBassSemi !== undefined && chordToneSemis.has(parsed.slashBassSemi) && parsed.slashBassSemi !== baseParsed.rootSemi;
+          items.push({
+            id: 'slash-' + full,
+            label: full,
+            insertText: full,
+            detail: `斜杠低音 ${br} · ${parsed.toneNames.join(' - ')}`,
+            badge: isChordTone ? '转位低音' : '斜杠',
+            kind: 'chord',
+            priority: isChordTone ? 115 : 85,
+            previewMidi: parsed.midi,
+            replaceLen: tok.length,
+          });
+        }
+        if (items.length > 0) {
+          items.sort((a, b) => b.priority - a.priority || a.label.localeCompare(b.label));
+          return items.slice(0, 20);
+        }
+      }
+    }
+
+    // 4c) Root + comprehensive quality & alias completion
     const low = tok.toLowerCase();
-    for (const r of roots) {
-      const semi = NOTE_SEMI[r] ?? 0;
-      for (const q of CHORD_QUALITIES) {
-        const label = r + q.suffix;
-        if (low && !label.toLowerCase().startsWith(low)) continue;
-        const isDiat = diatonic.has(label);
-        const tones = q.intervals.map((iv) => noteNames[(semi + iv) % 12]).join(' - ');
-        const midi = q.intervals.map((iv) => 48 + semi + iv);
-        items.push({
-          id: 'chd-' + label,
-          label,
-          insertText: label,
-          detail: `${q.label} · ${tones}`,
-          badge: isDiat ? '顺阶' : undefined,
-          kind: 'chord',
-          priority: (isDiat ? 120 : 60) - q.suffix.length,
-          previewMidi: midi,
-          replaceLen: tok.length,
-        });
+    const typedRoot = parsePitchClassPrefix(tok);
+    const candidateRoots: string[] = typedRoot ? [tok.slice(0, typedRoot.len)] : [...roots];
+    const seen = new Set<string>();
+
+    for (const r of candidateRoots) {
+      const rp = parsePitchClassPrefix(r);
+      if (!rp) continue;
+      for (const spec of CHORD_CATALOG) {
+        const variants = [spec.suffix, ...(spec.aliases ?? [])];
+        for (let vi = 0; vi < variants.length; vi++) {
+          const sfx = variants[vi];
+          const isAlias = vi > 0;
+          const label = r + sfx;
+          if (seen.has(label)) continue;
+          // Only surface aliases when the user explicitly typed a prefix matching them
+          if (isAlias && (!low || !label.toLowerCase().startsWith(low))) continue;
+          if (low && !label.toLowerCase().startsWith(low)) continue;
+          seen.add(label);
+          const isDiat = diatonic.has(label);
+          const tones = spec.intervals.map((iv) => noteNames[(rp.semi + iv) % 12]).join(' - ');
+          const midi = spec.intervals.map((iv) => 48 + rp.semi + iv);
+          const commonBoost = spec.common ? 24 : 0;
+          const aliasPenalty = isAlias ? -12 : 0;
+          const exactBoost = label.toLowerCase() === low ? 40 : 0;
+          items.push({
+            id: 'chd-' + label,
+            label,
+            insertText: label,
+            detail: `${spec.label} · ${tones}`,
+            badge: isDiat ? '顺阶' : isAlias ? '别名' : undefined,
+            kind: 'chord',
+            priority: (isDiat ? 120 : 60) + commonBoost + aliasPenalty + exactBoost - sfx.length,
+            previewMidi: midi,
+            replaceLen: tok.length,
+          });
+        }
       }
     }
     items.sort((a, b) => b.priority - a.priority || a.label.localeCompare(b.label));
-    return items.slice(0, 20);
+    return items.slice(0, 24);
   }
 
   // 5) Group head: mark definition snippet templates

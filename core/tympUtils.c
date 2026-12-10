@@ -670,24 +670,30 @@ void parse_tuning(const char *tok, GroupState *g) {
  * 未命中时按 E/A 型横按自动移调覆盖全部 12 根音×常用品质 */
 static const char *kDefaultVoicings[][2] = {
     {"C",     "x32010"}, {"Cm",    "x35543"}, {"C7",    "x32310"}, {"Cm7",   "x35343"},
-    {"Cmaj7", "x32000"}, {"Cdim",  "x3454x"}, {"Cdim7", "x3434x"}, {"Caug",  "x32110"},
-    {"Csus2", "x30013"}, {"Csus4", "x33011"}, {"C6",    "x32210"}, {"C9",    "x32333"},
+    {"Cmaj7", "x32000"}, {"Cdim",  "x3454x"}, {"Cdim7", "x3424x"}, {"Cm7b5", "x3434x"},
+    {"Caug",  "x32110"}, {"Csus2", "x30013"}, {"Csus4", "x33011"}, {"C6",    "x32210"},
+    {"C9",    "x32333"}, {"C5",    "x355xx"}, {"CmM7",  "x35443"},
     {"D",     "xx0232"}, {"Dm",    "xx0231"}, {"D7",    "xx0212"}, {"Dm7",   "xx0211"},
-    {"Dmaj7", "xx0222"}, {"Ddim",  "xx0131"}, {"Ddim7", "xx0111"}, {"Daug",  "xx0332"},
-    {"Dsus2", "xx0230"}, {"Dsus4", "xx0233"}, {"D6",    "xx0202"},
+    {"Dmaj7", "xx0222"}, {"Ddim",  "xx0131"}, {"Ddim7", "xx0101"}, {"Dm7b5", "xx0111"},
+    {"Daug",  "xx0332"}, {"Dsus2", "xx0230"}, {"Dsus4", "xx0233"}, {"D6",    "xx0202"},
+    {"D5",    "xx023x"}, {"DmM7",  "xx0221"},
     {"E",     "022100"}, {"Em",    "022000"}, {"E7",    "020100"}, {"Em7",   "020000"},
-    {"Emaj7", "021100"}, {"Edim",  "0120xx"}, {"Edim7", "012030"}, {"Eaug",  "032110"},
-    {"Esus4", "022200"}, {"E6",    "022120"},
+    {"Emaj7", "021100"}, {"Edim",  "0120xx"}, {"Edim7", "012020"}, {"Em7b5", "012030"},
+    {"Eaug",  "032110"}, {"Esus4", "022200"}, {"E6",    "022120"}, {"E5",    "022xxx"},
+    {"EmM7",  "021000"},
     {"F",     "133211"}, {"Fm",    "133111"}, {"F7",    "131211"}, {"Fm7",   "131111"},
     {"Fmaj7", "xx3210"}, {"Fdim",  "xx3464"}, {"Faug",  "xx3221"}, {"Fsus4", "133311"},
+    {"F5",    "133xxx"},
     {"G",     "320003"}, {"Gm",    "355333"}, {"G7",    "320001"}, {"Gm7",   "353333"},
     {"Gmaj7", "320002"}, {"Gdim",  "3453xx"}, {"Gaug",  "321003"}, {"Gsus4", "330013"},
-    {"G6",    "320000"},
+    {"G6",    "320000"}, {"G5",    "355xxx"},
     {"A",     "x02220"}, {"Am",    "x02210"}, {"A7",    "x02020"}, {"Am7",   "x02010"},
-    {"Amaj7", "x02120"}, {"Adim",  "x0121x"}, {"Adim7", "x0101x"}, {"Aaug",  "x03221"},
-    {"Asus2", "x02200"}, {"Asus4", "x02230"}, {"A6",    "x02222"},
+    {"Amaj7", "x02120"}, {"Adim",  "x0121x"}, {"Adim7", "x01212"}, {"Am7b5", "x0101x"},
+    {"Aaug",  "x03221"}, {"Asus2", "x02200"}, {"Asus4", "x02230"}, {"A6",    "x02222"},
+    {"A5",    "x022xx"}, {"AmM7",  "x02110"},
     {"B",     "x24442"}, {"Bm",    "x24432"}, {"B7",    "x21202"}, {"Bm7",   "x24232"},
-    {"Bmaj7", "x24342"}, {"Bdim",  "x2343x"}, {"Bdim7", "x2323x"}, {"Baug",  "x21003"},
+    {"Bmaj7", "x24342"}, {"Bdim",  "x2343x"}, {"Bdim7", "x2313x"}, {"Bm7b5", "x2323x"},
+    {"Baug",  "x21003"}, {"B5",    "x244xx"},
     {"Bb",    "x13331"}, {"Bbm",   "x13321"}, {"Bb7",   "x13131"}, {"Bbm7",  "x13121"},
     {"Bbmaj7","x13231"}, {"Eb",    "xx5343"}, {"Ebm",   "xx4342"}, {"Ab",    "466544"},
     {"F#",    "244322"}, {"F#m",   "244222"}, {"F#7",   "242322"}, {"F#m7",  "242222"},
@@ -739,11 +745,14 @@ static void chord_voicing_name(const Chord *c, char *out, int sz, int prefix_acc
     if (!prefix_acc && c->root_alter != 0 && n < sz - 1)
         out[n++] = (c->root_alter > 0) ? '#' : 'b';
     const char *suf = "";
-    if (c->is_dim && c->has_seventh) suf = "dim7";
+    if (c->is_power) suf = "5";
+    else if (c->is_dim && c->has_seventh && c->is_full_dim7) suf = "dim7";
+    else if (c->is_dim && c->has_seventh) suf = "m7b5";
     else if (c->is_dim) suf = "dim";
     else if (c->is_aug) suf = "aug";
     else if (c->is_sus2) suf = "sus2";
     else if (c->is_sus4) suf = "sus4";
+    else if (c->is_minor && c->is_maj7) suf = "mM7";
     else if (c->is_minor && c->has_seventh) suf = "m7";
     else if (c->is_minor) suf = "m";
     else if (c->is_maj7) suf = "maj7";
@@ -761,30 +770,36 @@ static void build_barre_voicing(const Chord *c, char out[16]) {
     int fret = (pc - 4 + 12) % 12; /* 相对低音 E 弦(4) */
     static const int kEMaj[6]  = {0,2,2,1,0,0};
     static const int kEMin[6]  = {0,2,2,0,0,0};
+    static const int kE5[6]    = {0,2,2,-1,-1,-1};
     static const int kE7[6]    = {0,2,0,1,0,0};
     static const int kEM7[6]   = {0,2,0,0,0,0};
     static const int kEMaj7[6] = {0,2,1,1,0,0};
+    static const int kEmM7[6]  = {0,2,1,0,0,0};
     static const int kEDim[6]  = {0,1,2,0,-1,-1};
-    static const int kEHalf[6] = {0,-1,0,0,-1,-1}; /* 半减七(含b3,b5,b7) */
     static const int kEAug[6]  = {0,3,2,1,1,0};
     static const int kESus4[6] = {0,2,2,2,0,0};
     static const int kASus2[6] = {-1,0,2,2,0,0};
+    static const int kADim7[6] = {-1,0,1,2,1,2};
+    static const int kAHalf[6] = {-1,0,1,0,1,-1};
     const int *sh = kEMaj;
-    if (c->is_sus2) {
+    if (c->is_power) sh = kE5;
+    else if (c->is_sus2) {
         fret = (pc - 9 + 12) % 12; /* 相对 A 弦(9) */
         sh = kASus2;
+    } else if (c->is_dim && c->has_seventh && c->is_full_dim7) {
+        fret = (pc - 9 + 12) % 12; /* A 型全减七: x 0 1 2 1 2 */
+        sh = kADim7;
     } else if (c->is_dim && c->has_seventh) {
         fret = (pc - 9 + 12) % 12; /* A 型半减七: x 0 1 0 1 x */
-        static const int kAHalf[6] = {-1,0,1,0,1,-1};
         sh = kAHalf;
     } else if (c->is_dim) sh = kEDim;
     else if (c->is_aug) sh = kEAug;
     else if (c->is_sus4) sh = kESus4;
+    else if (c->is_minor && c->is_maj7) sh = kEmM7;
     else if (c->is_minor && c->has_seventh) sh = kEM7;
     else if (c->is_minor) sh = kEMin;
     else if (c->is_maj7) sh = kEMaj7;
     else if (c->has_seventh) sh = kE7;
-    (void)kEHalf;
     for (int i = 0; i < 6; i++)
         out[i] = (sh[i] < 0) ? 'x' : val_to_fret_char(fret + sh[i]);
     out[6] = '\0';
@@ -1000,78 +1015,554 @@ int parse_mark_def(const char *s, int *end_col, MarkDef *out) {
 
 /* ---------------------------------------------------------------- 和弦 */
 
+/* 解析独立音名 token([#|b]?[A-G][#|b]?); 成功返回消耗字节数(>0), 失败返回 0 */
+static int parse_pitch_class_prefix(const char *s, char *out_step, int *out_alter) {
+    if (!s || !*s) return 0;
+    const char *p = s;
+    int pre_al = 0;
+    if (*p == '#') { pre_al = 1; p++; }
+    else if (*p == 'b') { pre_al = -1; p++; }
+    if (!(*p >= 'A' && *p <= 'G')) return 0;
+    char st = *p++;
+    int al = pre_al;
+    if (pre_al == 0 && (*p == '#' || *p == 'b')) {
+        al = (*p == '#') ? 1 : -1;
+        p++;
+    }
+    if (out_step) *out_step = st;
+    if (out_alter) *out_alter = al;
+    return (int)(p - s);
+}
+
+/* 拆分和弦品质与可选的 /Bass 斜杠低音或 _转位数字:
+ * 注意正确保留 6/9 与 m6/9 内部的 '/' 不被误判为斜杠低音! */
+static int split_chord_suffix(const char *s, char qual_out[24],
+                              int *has_slash, char *slash_step, int *slash_alter,
+                              int *bass_n, int bass_digits[8]) {
+    if (has_slash) *has_slash = 0;
+    if (slash_step) *slash_step = 0;
+    if (slash_alter) *slash_alter = 0;
+    if (bass_n) *bass_n = 0;
+    int qi = 0;
+    const char *p = s;
+    while (*p && *p != '_' && qi < 23) {
+        if (*p == '/') {
+            /* 6/9 或 m6/9: '/' 属于品质本身 */
+            if (qi > 0 && qual_out[qi - 1] == '6' && p[1] == '9' &&
+                (p[2] == '\0' || p[2] == '/' || p[2] == '_')) {
+                qual_out[qi++] = *p++;
+                continue;
+            }
+            break;
+        }
+        qual_out[qi++] = *p++;
+    }
+    qual_out[qi] = '\0';
+    if (*p == '/') {
+        p++;
+        char bs = 0; int ba = 0;
+        int used = parse_pitch_class_prefix(p, &bs, &ba);
+        if (used <= 0 || p[used] != '\0') return 0;
+        if (has_slash) *has_slash = 1;
+        if (slash_step) *slash_step = bs;
+        if (slash_alter) *slash_alter = ba;
+        return 1;
+    }
+    if (*p == '_') {
+        p++;
+        if (!isdigit((unsigned char)*p)) return 0;
+        int bn = 0;
+        while (*p && isdigit((unsigned char)*p)) {
+            if (bass_digits && bn < 8) bass_digits[bn] = *p - '0';
+            bn++;
+            p++;
+        }
+        if (*p != '\0') return 0;
+        if (bass_n) *bass_n = bn < 8 ? bn : 8;
+        return 1;
+    }
+    return (*p == '\0') ? 1 : 0;
+}
+
+/* 权威和弦品质表解析(覆盖三和弦、强力、挂留、加音、六/六九、全系列七和弦、九/十一/十三、变化属和弦):
+ * 兼容历史规范: maj=增三, min=减三, min7=半减七; v1.3 升级 dim7/o7/°7=全减七(0,3,6,9)。
+ * 返回 1=合法品质, 0=未识别品质。 */
+static int chord_apply_quality(const char *q, Chord *out) {
+    if (!q) return 0;
+    /* --- 1. 三和弦 / 强力 --- */
+    if (q[0] == '\0' || !strcmp(q, "M") || !strcmp(q, "maj3")) {
+        return 1;
+    }
+    if (!strcmp(q, "m")) {
+        if (out) out->is_minor = 1;
+        return 1;
+    }
+    if (!strcmp(q, "-64")) {
+        if (out) { out->is_minor = 1; out->bass[0] = 4; out->bass[1] = 6; out->bass_n = 2; }
+        return 1;
+    }
+    if (!strcmp(q, "dim") || !strcmp(q, "min") || !strcmp(q, "o") || !strcmp(q, "\xC2\xB0")) {
+        if (out) { out->is_dim = 1; out->fifth_alter = -1; }
+        return 1;
+    }
+    if (!strcmp(q, "aug") || !strcmp(q, "maj") || !strcmp(q, "+")) {
+        if (out) { out->is_aug = 1; out->fifth_alter = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "5") || !strcmp(q, "omit3")) {
+        if (out) out->is_power = 1;
+        return 1;
+    }
+    if (!strcmp(q, "b5") || !strcmp(q, "(b5)")) {
+        if (out) out->fifth_alter = -1;
+        return 1;
+    }
+
+    /* --- 2. 挂留 / 加音 --- */
+    if (!strcmp(q, "sus2")) {
+        if (out) out->is_sus2 = 1;
+        return 1;
+    }
+    if (!strcmp(q, "sus4") || !strcmp(q, "sus")) {
+        if (out) out->is_sus4 = 1;
+        return 1;
+    }
+    if (!strcmp(q, "sus2sus4") || !strcmp(q, "sus4sus2")) {
+        if (out) { out->is_sus4 = 1; out->has_add2 = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "add2")) {
+        if (out) out->has_add2 = 1;
+        return 1;
+    }
+    if (!strcmp(q, "madd2")) {
+        if (out) { out->is_minor = 1; out->has_add2 = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "add4")) {
+        if (out) out->has_add4 = 1;
+        return 1;
+    }
+    if (!strcmp(q, "madd4")) {
+        if (out) { out->is_minor = 1; out->has_add4 = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "add9")) {
+        if (out) out->is_add9 = 1;
+        return 1;
+    }
+    if (!strcmp(q, "madd9")) {
+        if (out) { out->is_minor = 1; out->is_add9 = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "add11")) {
+        if (out) out->has_add11 = 1;
+        return 1;
+    }
+    if (!strcmp(q, "madd11")) {
+        if (out) { out->is_minor = 1; out->has_add11 = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "add#11")) {
+        if (out) { out->has_add11 = 1; out->add11_alter = 1; }
+        return 1;
+    }
+
+    /* --- 3. 六和弦 / 六九 --- */
+    if (!strcmp(q, "6")) {
+        if (out) out->has_sixth = 1;
+        return 1;
+    }
+    if (!strcmp(q, "m6")) {
+        if (out) { out->is_minor = 1; out->has_sixth = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "6/9") || !strcmp(q, "69")) {
+        if (out) { out->has_sixth = 1; out->is_add9 = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "m6/9") || !strcmp(q, "m69")) {
+        if (out) { out->is_minor = 1; out->has_sixth = 1; out->is_add9 = 1; }
+        return 1;
+    }
+
+    /* --- 4. 七和弦全系 --- */
+    if (!strcmp(q, "7")) {
+        if (out) out->has_seventh = 1;
+        return 1;
+    }
+    if (!strcmp(q, "maj7") || !strcmp(q, "M7") || !strcmp(q, "\xCE\x94") || !strcmp(q, "\xCE\x94""7")) {
+        if (out) { out->has_seventh = 1; out->is_maj7 = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "m7")) {
+        if (out) { out->is_minor = 1; out->has_seventh = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "mM7") || !strcmp(q, "mmaj7") || !strcmp(q, "m(maj7)") || !strcmp(q, "m\xCE\x94""7")) {
+        if (out) { out->is_minor = 1; out->has_seventh = 1; out->is_maj7 = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "dim7") || !strcmp(q, "o7") || !strcmp(q, "\xC2\xB0""7")) {
+        if (out) { out->is_dim = 1; out->has_seventh = 1; out->is_full_dim7 = 1; out->fifth_alter = -1; }
+        return 1;
+    }
+    if (!strcmp(q, "m7b5") || !strcmp(q, "min7") || !strcmp(q, "m7(b5)") ||
+        !strcmp(q, "\xC3\xB8") || !strcmp(q, "\xC3\xB8""7")) {
+        if (out) { out->is_dim = 1; out->has_seventh = 1; out->fifth_alter = -1; }
+        return 1;
+    }
+    if (!strcmp(q, "dimmaj7") || !strcmp(q, "dimM7")) {
+        if (out) { out->is_dim = 1; out->has_seventh = 1; out->is_maj7 = 1; out->fifth_alter = -1; }
+        return 1;
+    }
+    if (!strcmp(q, "aug7") || !strcmp(q, "7#5") || !strcmp(q, "+7") || !strcmp(q, "7+")) {
+        if (out) { out->is_aug = 1; out->has_seventh = 1; out->fifth_alter = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "augmaj7") || !strcmp(q, "maj7#5") || !strcmp(q, "M7#5") ||
+        !strcmp(q, "+maj7") || !strcmp(q, "maj7+")) {
+        if (out) { out->is_aug = 1; out->has_seventh = 1; out->is_maj7 = 1; out->fifth_alter = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "7sus4") || !strcmp(q, "7sus")) {
+        if (out) { out->is_sus4 = 1; out->has_seventh = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "7sus2")) {
+        if (out) { out->is_sus2 = 1; out->has_seventh = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "7b5")) {
+        if (out) { out->has_seventh = 1; out->fifth_alter = -1; }
+        return 1;
+    }
+    if (!strcmp(q, "maj7b5") || !strcmp(q, "M7b5")) {
+        if (out) { out->has_seventh = 1; out->is_maj7 = 1; out->fifth_alter = -1; }
+        return 1;
+    }
+
+    /* --- 5. 九 / 十一 / 十三延伸 --- */
+    if (!strcmp(q, "9")) {
+        if (out) { out->has_seventh = 1; out->has_ninth = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "maj9") || !strcmp(q, "M9") || !strcmp(q, "\xCE\x94""9")) {
+        if (out) { out->has_seventh = 1; out->is_maj7 = 1; out->has_ninth = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "m9")) {
+        if (out) { out->is_minor = 1; out->has_seventh = 1; out->has_ninth = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "mM9") || !strcmp(q, "mmaj9")) {
+        if (out) { out->is_minor = 1; out->has_seventh = 1; out->is_maj7 = 1; out->has_ninth = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "9sus4") || !strcmp(q, "9sus")) {
+        if (out) { out->is_sus4 = 1; out->has_seventh = 1; out->has_ninth = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "9#5") || !strcmp(q, "aug9")) {
+        if (out) { out->is_aug = 1; out->has_seventh = 1; out->has_ninth = 1; out->fifth_alter = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "9b5")) {
+        if (out) { out->has_seventh = 1; out->has_ninth = 1; out->fifth_alter = -1; }
+        return 1;
+    }
+    if (!strcmp(q, "9#11")) {
+        if (out) { out->has_seventh = 1; out->has_ninth = 1; out->has_eleventh = 1; out->eleventh_alter = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "maj7#11") || !strcmp(q, "M7#11")) {
+        if (out) { out->has_seventh = 1; out->is_maj7 = 1; out->has_eleventh = 1; out->eleventh_alter = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "maj9#11") || !strcmp(q, "M9#11")) {
+        if (out) { out->has_seventh = 1; out->is_maj7 = 1; out->has_ninth = 1; out->has_eleventh = 1; out->eleventh_alter = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "11")) {
+        if (out) { out->has_seventh = 1; out->has_ninth = 1; out->has_eleventh = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "maj11") || !strcmp(q, "M11")) {
+        if (out) { out->has_seventh = 1; out->is_maj7 = 1; out->has_ninth = 1; out->has_eleventh = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "m11")) {
+        if (out) { out->is_minor = 1; out->has_seventh = 1; out->has_ninth = 1; out->has_eleventh = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "m11b5")) {
+        if (out) { out->is_minor = 1; out->is_dim = 1; out->has_seventh = 1; out->has_ninth = 1; out->has_eleventh = 1; out->fifth_alter = -1; }
+        return 1;
+    }
+    if (!strcmp(q, "7#11")) {
+        if (out) { out->has_seventh = 1; out->has_eleventh = 1; out->eleventh_alter = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "13")) {
+        if (out) { out->has_seventh = 1; out->has_ninth = 1; out->has_thirteenth = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "maj13") || !strcmp(q, "M13")) {
+        if (out) { out->has_seventh = 1; out->is_maj7 = 1; out->has_ninth = 1; out->has_thirteenth = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "m13")) {
+        if (out) { out->is_minor = 1; out->has_seventh = 1; out->has_ninth = 1; out->has_thirteenth = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "13sus4") || !strcmp(q, "13sus")) {
+        if (out) { out->is_sus4 = 1; out->has_seventh = 1; out->has_ninth = 1; out->has_thirteenth = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "13#11")) {
+        if (out) { out->has_seventh = 1; out->has_ninth = 1; out->has_eleventh = 1; out->eleventh_alter = 1; out->has_thirteenth = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "7b13") || !strcmp(q, "7(b13)")) {
+        if (out) { out->has_seventh = 1; out->has_thirteenth = 1; out->thirteenth_alter = -1; }
+        return 1;
+    }
+
+    /* --- 6. 变化属和弦 (Altered Dominants) --- */
+    if (!strcmp(q, "7b9")) {
+        if (out) { out->has_seventh = 1; out->has_ninth = 1; out->ninth_alter = -1; }
+        return 1;
+    }
+    if (!strcmp(q, "7#9")) {
+        if (out) { out->has_seventh = 1; out->has_ninth = 1; out->ninth_alter = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "7b9b5") || !strcmp(q, "7b5b9")) {
+        if (out) { out->has_seventh = 1; out->fifth_alter = -1; out->has_ninth = 1; out->ninth_alter = -1; }
+        return 1;
+    }
+    if (!strcmp(q, "7b9#5") || !strcmp(q, "7#5b9")) {
+        if (out) { out->is_aug = 1; out->has_seventh = 1; out->fifth_alter = 1; out->has_ninth = 1; out->ninth_alter = -1; }
+        return 1;
+    }
+    if (!strcmp(q, "7#9b5") || !strcmp(q, "7b5#9")) {
+        if (out) { out->has_seventh = 1; out->fifth_alter = -1; out->has_ninth = 1; out->ninth_alter = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "7#9#5") || !strcmp(q, "7#5#9")) {
+        if (out) { out->is_aug = 1; out->has_seventh = 1; out->fifth_alter = 1; out->has_ninth = 1; out->ninth_alter = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "7b9#11")) {
+        if (out) { out->has_seventh = 1; out->has_ninth = 1; out->ninth_alter = -1; out->has_eleventh = 1; out->eleventh_alter = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "7b9b13")) {
+        if (out) { out->has_seventh = 1; out->has_ninth = 1; out->ninth_alter = -1; out->has_thirteenth = 1; out->thirteenth_alter = -1; }
+        return 1;
+    }
+    if (!strcmp(q, "7alt") || !strcmp(q, "alt")) {
+        if (out) { out->has_seventh = 1; out->is_alt = 1; out->fifth_alter = -1; out->has_ninth = 1; out->ninth_alter = -1; }
+        return 1;
+    }
+    if (!strcmp(q, "11b9")) {
+        if (out) { out->has_seventh = 1; out->has_ninth = 1; out->ninth_alter = -1; out->has_eleventh = 1; }
+        return 1;
+    }
+    if (!strcmp(q, "13b9")) {
+        if (out) { out->has_seventh = 1; out->has_ninth = 1; out->ninth_alter = -1; out->has_thirteenth = 1; }
+        return 1;
+    }
+    return 0;
+}
+
+int is_valid_chord_token(const char *s, int *is_real_chord) {
+    if (is_real_chord) *is_real_chord = 0;
+    if (!s || !*s) return 0;
+    if (!strcmp(s, "-")) return 1;
+    char rstep = 0; int ralter = 0;
+    int used = parse_pitch_class_prefix(s, &rstep, &ralter);
+    if (used <= 0) return 0;
+    char q[24];
+    int has_slash = 0, slash_al = 0, bn = 0;
+    char slash_st = 0;
+    if (!split_chord_suffix(s + used, q, &has_slash, &slash_st, &slash_al, &bn, NULL)) return 0;
+    if (!chord_apply_quality(q, NULL)) return 0;
+    if (is_real_chord) *is_real_chord = 1;
+    return 1;
+}
+
 void parse_chord_token(const char *s, int col, Chord *out) {
     memset(out, 0, sizeof(*out));
     out->col = col;
     out->src_line = g_diag_line;
-    if (s) {
-        int rl = 0;
-        while (s[rl] && s[rl] != ' ' && s[rl] != '\t' && rl < 31) { out->raw[rl] = s[rl]; rl++; }
-        out->raw[rl] = '\0';
+    if (!s) return;
+    int rl = 0;
+    while (s[rl] && s[rl] != ' ' && s[rl] != '\t' && rl < 47) { out->raw[rl] = s[rl]; rl++; }
+    out->raw[rl] = '\0';
+    if (out->raw[0] == '-') { out->is_none = 1; return; }
+    char rstep = 'C'; int ralter = 0;
+    int used = parse_pitch_class_prefix(out->raw, &rstep, &ralter);
+    if (used <= 0) {
+        /* 宽松兜底:支持小写根音或异常输入 */
+        const char *p = out->raw;
+        if (*p == '#') { ralter = 1; p++; }
+        else if (*p == 'b') { ralter = -1; p++; }
+        rstep = *p ? (char)toupper((unsigned char)*p++) : 'C';
+        if (ralter == 0 && (*p == '#' || *p == 'b')) { ralter = (*p == '#') ? 1 : -1; p++; }
+        used = (int)(p - out->raw);
     }
-    if (*s == '-') { out->is_none = 1; return; }
-    if (*s == '#') { out->root_alter = 1; s++; }
-    else if (*s == 'b') { out->root_alter = -1; s++; }
-    out->root = *s ? (char)toupper((unsigned char)*s) : 'C';
-    if (*s) s++;
-    /* 同时支持后置 #/b (如 F#m / Bb7 / C#maj7) */
-    if (out->root_alter == 0 && (*s == '#' || *s == 'b')) {
-        out->root_alter = (*s == '#') ? 1 : -1;
-        s++;
-    }
-    int qi = 0;
-    while (*s && *s != '_' && qi < 15)
-        out->quality[qi++] = *s++;
-    out->quality[qi] = '\0';
-    if (!strcmp(out->quality, "-64")) {
-        out->is_minor = 1;
-        out->bass[0] = 4; out->bass[1] = 6; out->bass_n = 2;
-    } else {
-        if (strstr(out->quality, "maj7")) { out->is_maj7 = 1; out->has_seventh = 1; }
-        else if (strstr(out->quality, "7")) { out->has_seventh = 1; }
-        if (strstr(out->quality, "add9")) { out->is_add9 = 1; }
-        else if (strstr(out->quality, "9")) { out->has_ninth = 1; out->has_seventh = 1; }
+    out->root = rstep;
+    out->root_alter = ralter;
+
+    char q[24];
+    int has_slash = 0, slash_al = 0, bn = 0;
+    char slash_st = 0;
+    int bdig[8] = {0};
+    split_chord_suffix(out->raw + used, q, &has_slash, &slash_st, &slash_al, &bn, bdig);
+    strncpy(out->quality, q, sizeof(out->quality) - 1);
+    out->quality[sizeof(out->quality) - 1] = '\0';
+
+    if (!chord_apply_quality(out->quality, out)) {
+        /* 未知后缀保守兜底(按常见标记提取主品质) */
+        if (strstr(out->quality, "maj7") || strstr(out->quality, "M7")) { out->is_maj7 = 1; out->has_seventh = 1; }
+        else if (strstr(out->quality, "7")) out->has_seventh = 1;
         if (strstr(out->quality, "sus2")) out->is_sus2 = 1;
-        else if (strstr(out->quality, "sus4") || strstr(out->quality, "sus")) out->is_sus4 = 1;
-        if (strstr(out->quality, "m7b5")) { out->is_dim = 1; out->has_seventh = 1; }
-        /* min 是 dim 的别名(用户确认 A6);min7/dim7 统一为半减七(10半音);m 才是小三 */
-        if (strstr(out->quality, "dim") || strstr(out->quality, "min")) out->is_dim = 1;
-        if (strstr(out->quality, "aug") || (!strcmp(out->quality, "maj"))) out->is_aug = 1;
-        if (strstr(out->quality, "m") && !strstr(out->quality, "maj")
-            && !strstr(out->quality, "min") && !out->is_dim)
+        else if (strstr(out->quality, "sus")) out->is_sus4 = 1;
+        if (strstr(out->quality, "dim") || strstr(out->quality, "min")) { out->is_dim = 1; out->fifth_alter = -1; }
+        if (strstr(out->quality, "aug")) { out->is_aug = 1; out->fifth_alter = 1; }
+        if (out->quality[0] == 'm' && strncmp(out->quality, "maj", 3) != 0 && strncmp(out->quality, "min", 3) != 0)
             out->is_minor = 1;
-        if (strstr(out->quality, "6") && !strstr(out->quality, "64"))
-            out->has_sixth = 1;
     }
 
-    if (*s == '_') {
-        s++;
-        out->bass_n = 0;
-        while (*s && isdigit((unsigned char)*s) && out->bass_n < 8)
-            out->bass[out->bass_n++] = *s++ - '0';
+    if (has_slash) {
+        out->has_slash_bass = 1;
+        out->slash_root = slash_st;
+        out->slash_alter = slash_al;
+        out->bass_step = slash_st;
+        out->bass_alter = slash_al;
+    } else if (bn > 0) {
+        out->bass_n = bn;
+        for (int k = 0; k < bn; k++) out->bass[k] = bdig[k];
+    }
+}
+
+const char *chord_musicxml_kind(const Chord *c) {
+    if (!c || c->is_none) return "none";
+    if (c->is_power) return "power";
+    if (c->is_dim && c->has_seventh && c->is_full_dim7) return "diminished-seventh";
+    if (c->is_dim && c->has_seventh && c->is_maj7) return "diminished";
+    if (c->is_dim && c->has_seventh && c->has_eleventh) return "minor-11th";
+    if (c->is_dim && c->has_seventh) return "half-diminished";
+    if (c->is_dim) return "diminished";
+    if (c->is_aug && c->has_seventh && !c->is_maj7 && !c->has_ninth && !c->has_eleventh && !c->has_thirteenth)
+        return "augmented-seventh";
+    if (c->is_aug && !c->has_seventh && !c->has_sixth && !c->has_ninth && !c->has_eleventh && !c->has_thirteenth)
+        return "augmented";
+    if (c->is_sus2 && !c->has_seventh && !c->has_ninth && !c->has_eleventh && !c->has_thirteenth)
+        return "suspended-second";
+    if (c->is_sus4 && !c->has_seventh && !c->has_ninth && !c->has_eleventh && !c->has_thirteenth)
+        return "suspended-fourth";
+    if (c->is_minor && c->is_maj7) return "major-minor";
+    if (c->has_thirteenth && c->thirteenth_alter == 0) {
+        if (c->is_maj7) return "major-13th";
+        if (c->is_minor) return "minor-13th";
+        return "dominant-13th";
+    }
+    if (c->has_eleventh && c->eleventh_alter == 0) {
+        if (c->is_maj7) return "major-11th";
+        if (c->is_minor) return "minor-11th";
+        return "dominant-11th";
+    }
+    if (c->has_ninth && c->ninth_alter == 0) {
+        if (c->is_maj7) return "major-ninth";
+        if (c->is_minor) return "minor-ninth";
+        return "dominant-ninth";
+    }
+    if (c->is_maj7) return "major-seventh";
+    if (c->is_minor && c->has_seventh) return "minor-seventh";
+    if (c->has_seventh) return "dominant";
+    if (c->is_minor && c->has_sixth) return "minor-sixth";
+    if (c->has_sixth) return "major-sixth";
+    if (c->is_minor) return "minor";
+    return "major";
+}
+
+static void write_xml_degree(FILE *fp, int val, int alt, const char *dtype) {
+    fprintf(fp, "        <degree><degree-value>%d</degree-value><degree-alter>%d</degree-alter><degree-type>%s</degree-type></degree>\n",
+            val, alt, dtype);
+}
+
+void chord_write_musicxml_degrees(FILE *fp, const Chord *c) {
+    if (!fp || !c || c->is_none) return;
+    const char *kind = chord_musicxml_kind(c);
+    if (c->is_alt) {
+        write_xml_degree(fp, 5, -1, "alter");
+        write_xml_degree(fp, 9, -1, "add");
+        write_xml_degree(fp, 9, 1, "add");
+        return;
+    }
+    if (c->has_seventh && (c->is_sus4 || c->is_sus2)) {
+        write_xml_degree(fp, c->is_sus4 ? 4 : 2, 0, "add");
+        write_xml_degree(fp, 3, 0, "subtract");
+    }
+    int fifth_encoded = (!strcmp(kind, "diminished") || !strcmp(kind, "diminished-seventh") ||
+                         !strcmp(kind, "half-diminished") || !strcmp(kind, "augmented") ||
+                         !strcmp(kind, "augmented-seventh"));
+    if (c->fifth_alter != 0 && !fifth_encoded) {
+        write_xml_degree(fp, 5, c->fifth_alter, "alter");
+    }
+    if (c->is_dim && c->is_maj7 && c->has_seventh) {
+        write_xml_degree(fp, 7, 0, "add");
+    }
+    if (c->has_add2) write_xml_degree(fp, 2, 0, "add");
+    if (c->has_add4) write_xml_degree(fp, 4, 0, "add");
+    if (c->is_add9) write_xml_degree(fp, 9, 0, "add");
+    if (c->has_add11) write_xml_degree(fp, 11, c->add11_alter, "add");
+
+    if (c->has_ninth && c->ninth_alter != 0) {
+        int kind_has_9 = (!strcmp(kind, "dominant-11th") || !strcmp(kind, "major-11th") ||
+                          !strcmp(kind, "minor-11th") || !strcmp(kind, "dominant-13th") ||
+                          !strcmp(kind, "major-13th") || !strcmp(kind, "minor-13th"));
+        write_xml_degree(fp, 9, c->ninth_alter, kind_has_9 ? "alter" : "add");
+    } else if (c->has_ninth && c->is_minor && c->is_maj7) {
+        write_xml_degree(fp, 9, 0, "add");
+    }
+    if (c->has_eleventh && c->eleventh_alter != 0) {
+        write_xml_degree(fp, 11, c->eleventh_alter, "add");
+    }
+    if (c->has_thirteenth && c->thirteenth_alter != 0) {
+        write_xml_degree(fp, 13, c->thirteenth_alter, "add");
     }
 }
 
 /* ---------------------------------------------------------------- 标记展开 */
 
-/* 和弦内音的半音偏移(相对和弦根音;dim7/min7 按 A6 取 10 半音半减七) */
+/* 和弦内音的半音偏移(相对和弦根音;v1.3: dim7/o7=9全减七, m7b5/min7/ø7=10半减七) */
 static int chord_tone_semitone(const Chord *c, int degree, int *is_chord_tone) {
     *is_chord_tone = 1;
     if (!c || c->is_none) { *is_chord_tone = 0; return 0; }
     switch (degree) {
         case 1: return 0;
         case 3:
+            if (c->is_power) return 7;
             if (c->is_sus2) return 2;
             if (c->is_sus4) return 5;
             return (c->is_minor || c->is_dim) ? 3 : 4;
-        case 5: return c->is_dim ? 6 : (c->is_aug ? 8 : 7);
+        case 5:
+            if (c->fifth_alter < 0 || c->is_dim) return 6;
+            if (c->fifth_alter > 0 || c->is_aug) return 8;
+            return 7;
         case 7:
-            if (c->has_seventh) return c->is_maj7 ? 11 : 10;
+            if (c->has_seventh) {
+                if (c->is_full_dim7) return 9;
+                return c->is_maj7 ? 11 : 10;
+            }
             if (c->has_sixth) return 9;
             *is_chord_tone = 0; return 0;
         case 8: return 12;
         case 9:
-            if (c->has_seventh || c->has_ninth || c->is_add9) return 14;
+            if (c->has_seventh || c->has_ninth || c->is_add9) return 14 + c->ninth_alter;
             *is_chord_tone = 0; return 0;
         default: *is_chord_tone = 0; return 0;
     }
@@ -1123,13 +1614,34 @@ int chord_build_tones(const Chord *c, const GroupState *gs, char steps[4], int a
     int ra = c->root_alter;
     char bs[4]; int ba[4]; int nt = 3, isct = 0;
     bs[0] = kStepNames[ri]; ba[0] = ra;
-    int off3 = c->is_sus2 ? 1 : (c->is_sus4 ? 3 : 2);
+    int off3 = c->is_power ? 4 : (c->is_sus2 ? 1 : (c->is_sus4 ? 3 : 2));
     chord_spell_offset(ri, ra, off3, chord_tone_semitone(c, 3, &isct), &bs[1], &ba[1]);
     chord_spell_offset(ri, ra, 4, chord_tone_semitone(c, 5, &isct), &bs[2], &ba[2]);
     if (c->has_seventh || c->has_sixth) {
         int off7 = c->has_seventh ? 6 : 5;
         chord_spell_offset(ri, ra, off7, chord_tone_semitone(c, 7, &isct), &bs[3], &ba[3]);
         nt = 4;
+    }
+    if (c->has_slash_bass && c->bass_step >= 'A' && c->bass_step <= 'G') {
+        int bpc = (kStepSemis[chord_root_step_index(c->bass_step)] + c->bass_alter + 120) % 12;
+        int match = -1;
+        for (int i = 0; i < nt; i++) {
+            int pc = (kStepSemis[chord_root_step_index(bs[i])] + ba[i] + 120) % 12;
+            if (pc == bpc) { match = i; break; }
+        }
+        if (match >= 0) {
+            for (int i = 0; i < nt; i++) {
+                steps[i] = bs[(match + i) % nt];
+                alters[i] = ba[(match + i) % nt];
+            }
+            return nt;
+        }
+        /* 非和弦内音斜杠低音(如 F/G, Am/G): 置底于 slot 1, 其余和弦音紧随其后 */
+        steps[0] = c->bass_step; alters[0] = c->bass_alter;
+        steps[1] = bs[0]; alters[1] = ba[0];
+        steps[2] = bs[1]; alters[2] = ba[1];
+        steps[3] = bs[2]; alters[3] = ba[2];
+        return 4;
     }
     int rot = chord_inversion_rot(c);
     if (rot == 3 && nt == 3 && gs) {
@@ -1176,7 +1688,7 @@ static void chord_slot_pitch(const Chord *c, const GroupState *gs, int dg,
     if (dg == 9) {
         if (c && (c->has_seventh || c->has_ninth || c->is_add9)) {
             int ri = chord_root_step_index(ts[0]);
-            chord_spell_offset(ri, ta[0], 1, 2, st, alo);
+            chord_spell_offset(ri, ta[0], 1, 2 + c->ninth_alter, st, alo);
             *o8 = 1;
             return;
         }
@@ -1314,7 +1826,13 @@ int chord_parallel_tone(const Chord *c, const GroupState *gs, const int fixed_al
  * `_6`/`_56` = 三音为低音;`_46`/`_34` = 五音为低音;`_2` = 七音为低音。
  * 返回 0 = 无低音标注;否则写入低音 (step, alter)。 */
 int chord_bass_resolve(const Chord *c, const GroupState *gs, char *step, int *alter) {
-    if (!c || c->bass_n <= 0 || c->is_none) return 0;
+    if (!c || c->is_none) return 0;
+    if (c->has_slash_bass && c->bass_step >= 'A' && c->bass_step <= 'G') {
+        *step = c->bass_step;
+        *alter = c->bass_alter;
+        return 1;
+    }
+    if (c->bass_n <= 0) return 0;
     char ts[4]; int ta[4];
     chord_build_tones(c, gs, ts, ta);
     *step = ts[0];

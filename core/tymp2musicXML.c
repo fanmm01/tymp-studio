@@ -1945,7 +1945,8 @@ static void write_direction_words(FILE *fp, const TimeSeg *segs, int nsegs,
 }
 
 /* 和弦行 → <harmony>(按时间轴段 measure_of/off_of 归入小节,支持变拍;
- * maj=增三和弦;min7/dim7=half-diminished 半减七(用户确认 A6)) */
+ * v1.3: 全和弦品质 + <degree> 延伸/变化音 + /Bass 斜杠低音;
+ * 兼容历史规则: maj=增三, min=减三, min7=半减七; dim7/o7=全减七 diminished-seventh) */
 static void write_harmonies(FILE *fp, const Chord *cs, int cn,
                             const TimeSeg *segs, int nsegs, int m, int is_first_part) {
     if (!is_first_part || !cs) return;
@@ -1955,21 +1956,7 @@ static void write_harmonies(FILE *fp, const Chord *cs, int cn,
         const Chord *c = &cs[i];
         if (measure_of(segs, nsegs, c->col) != m) continue;
         if (c->is_none) continue;
-        const char *kind = "major";
-        if (c->is_dim && c->has_seventh) kind = "half-diminished";
-        else if (c->is_dim) kind = "diminished";
-        else if (c->is_aug) kind = "augmented";
-        else if (c->is_sus2) kind = "suspended-second";
-        else if (c->is_sus4) kind = "suspended-fourth";
-        else if (c->is_maj7 && c->has_ninth) kind = "major-ninth";
-        else if (c->is_maj7) kind = "major-seventh";
-        else if (c->is_minor && c->has_ninth) kind = "minor-ninth";
-        else if (c->is_minor && c->has_seventh) kind = "minor-seventh";
-        else if (c->is_minor && c->has_sixth) kind = "minor-sixth";
-        else if (c->is_minor) kind = "minor";
-        else if (c->has_ninth) kind = "dominant-ninth";
-        else if (c->has_seventh) kind = "dominant";
-        else if (c->has_sixth) kind = "major-sixth";
+        const char *kind = chord_musicxml_kind(c);
         int off = off_of(segs, nsegs, c->col);
         fprintf(fp, "      <harmony>\n");
         if (off > cursor)
@@ -1978,11 +1965,12 @@ static void write_harmonies(FILE *fp, const Chord *cs, int cn,
         fprintf(fp, "        <root><root-step>%c</root-step>", c->root);
         if (c->root_alter) fprintf(fp, "<root-alter>%d</root-alter>", c->root_alter);
         fprintf(fp, "</root>\n        <kind>%s</kind>\n", kind);
-        if (c->bass_n > 0) {
+        if ((c->bass_n > 0 || c->has_slash_bass) && c->bass_step >= 'A' && c->bass_step <= 'G') {
             fprintf(fp, "        <bass><bass-step>%c</bass-step>", c->bass_step);
             if (c->bass_alter) fprintf(fp, "<bass-alter>%d</bass-alter>", c->bass_alter);
             fprintf(fp, "</bass>\n");
         }
+        chord_write_musicxml_degrees(fp, c);
         fprintf(fp, "      </harmony>\n");
     }
 }
@@ -2956,37 +2944,9 @@ static const char *next_lyric_token(const char *p, char *out, int outsz, int *is
     return p + n;
 }
 
-/* 严格和弦 token 判定:支持纯大三和弦(C/F/G)、升降根音(C#/bB/F#m/Bb7)、
- * 常见品质与 _转位(按作者批注 code-review-findings.md:60,C# D E bB 均为和弦行) */
+/* 严格和弦 token 判定:委托 tympUtils.c 的权威品质表 + _转位 + /Bass 斜杠低音解析 */
 static int is_strict_chord_token(const char *s, int *is_real_chord) {
-    if (is_real_chord) *is_real_chord = 0;
-    if (!s || !*s) return 0;
-    if (!strcmp(s, "-")) return 1;
-    int pre_acc = 0;
-    if (*s == '#' || *s == 'b') { pre_acc = 1; s++; }
-    if (!(*s >= 'A' && *s <= 'G')) return 0;
-    s++;
-    if (!pre_acc && (*s == '#' || *s == 'b')) s++;
-    char q[24]; int qi = 0;
-    while (*s && *s != '_' && qi < 23) q[qi++] = *s++;
-    q[qi] = '\0';
-    static const char *kValidQuals[] = {
-        "", "m", "min", "maj", "dim", "aug", "7", "m7", "min7", "maj7",
-        "dim7", "aug7", "m7b5", "sus", "sus2", "sus4", "7sus4", "6", "m6",
-        "9", "m9", "maj9", "add9", "madd9", "-64", "5", "11", "13", "M", "M7",
-        NULL
-    };
-    int qok = 0;
-    for (int i = 0; kValidQuals[i]; i++) if (!strcmp(q, kValidQuals[i])) { qok = 1; break; }
-    if (!qok) return 0;
-    if (*s == '_') {
-        s++;
-        if (!isdigit((unsigned char)*s)) return 0;
-        while (isdigit((unsigned char)*s)) s++;
-    }
-    if (*s != '\0') return 0;
-    if (is_real_chord) *is_real_chord = 1;
-    return 1;
+    return is_valid_chord_token(s, is_real_chord);
 }
 
 static int row_looks_like_chords(const char *music) {
@@ -3180,8 +3140,21 @@ static void parse_chords_row(const char *music, int len, GroupState *gs) {
                 degree_to_step_oct(gs, ri + 1, c.root_alter, &st, &al, NULL);
                 c.root = st; c.root_alter = al;
             }
-            if (c.bass_n > 0)   /* 根音位置标注按 §7.7 消解为低音(解析时固化) */
+            if (c.has_slash_bass) {
+                if (gs->chord_follow) {
+                    int sri = 0;
+                    for (int k = 0; k < 7; k++)
+                        if ("CDEFGAB"[k] == toupper((unsigned char)c.slash_root)) sri = k;
+                    char sst; int sal;
+                    degree_to_step_oct(gs, sri + 1, c.slash_alter, &sst, &sal, NULL);
+                    c.bass_step = sst; c.bass_alter = sal;
+                } else {
+                    c.bass_step = c.slash_root;
+                    c.bass_alter = c.slash_alter;
+                }
+            } else if (c.bass_n > 0) {  /* 根音位置标注按 §7.7 消解为低音(解析时固化) */
                 chord_bass_resolve(&c, gs, &c.bass_step, &c.bass_alter);
+            }
         }
         if (gs->nchords >= gs->chordcap) {
             gs->chordcap = gs->chordcap ? gs->chordcap * 2 : 16;
@@ -6058,28 +6031,18 @@ int tymp_emit_json_ast_stream(const TympParsedView *view, FILE *out) {
     for (int i = 0; i < ctx->gs.nchords; i++) {
         const Chord *c = &ctx->gs.chords[i];
         if (i) fputc(',', out);
-        if (c->is_none) kChordKind = "none";
-        else if (c->is_dim && c->has_seventh) kChordKind = "half-diminished";
-        else if (c->is_dim) kChordKind = "diminished";
-        else if (c->is_aug) kChordKind = "augmented";
-        else if (c->is_sus2) kChordKind = "suspended-second";
-        else if (c->is_sus4) kChordKind = "suspended-fourth";
-        else if (c->is_minor && c->has_seventh) kChordKind = "minor-seventh";
-        else if (c->is_minor) kChordKind = "minor";
-        else if (c->is_maj7) kChordKind = "major-seventh";
-        else if (c->has_seventh) kChordKind = "dominant";
-        else if (c->has_ninth) kChordKind = "dominant-ninth";
-        else if (c->has_sixth) kChordKind = "major-sixth";
-        else kChordKind = "major";
+        kChordKind = chord_musicxml_kind(c);
         int wk = 0;
         for (int w = 0; w < view->nworks; w++)
             if (i >= view->work_ch_start[w] && i < view->work_ch_end[w]) { wk = w; break; }
         fprintf(out, "{\"work\":%d,\"group\":%d,\"line\":%d,\"col\":%d,\"raw\":",
                 wk, c->group_idx, c->src_line, c->col);
         tymp_write_json_str(out, c->raw);
-        fprintf(out, ",\"root\":\"%c\",\"alter\":%d,\"kind\":\"%s\",\"isNone\":%s,\"bassStep\":",
+        fprintf(out, ",\"root\":\"%c\",\"alter\":%d,\"kind\":\"%s\",\"quality\":",
                 (c->root >= 'A' && c->root <= 'G') ? c->root : 'C',
-                c->root_alter, kChordKind, c->is_none ? "true" : "false");
+                c->root_alter, kChordKind);
+        tymp_write_json_str(out, c->quality);
+        fprintf(out, ",\"isNone\":%s,\"bassStep\":", c->is_none ? "true" : "false");
         if (c->bass_step >= 'A' && c->bass_step <= 'G') fprintf(out, "\"%c\"", c->bass_step);
         else fputs("null", out);
         fprintf(out, ",\"bassAlter\":%d}", c->bass_alter);

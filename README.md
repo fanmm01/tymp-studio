@@ -15,7 +15,8 @@ Tymp Studio 将类 TXT 文本记谱规范（详见 [`docs_rule.md`](docs_rule.md
   - **十二半音轮廓（`chromatic-roll`）**：按 MIDI 半音精确定位，左侧固定槽附带迷你黑白钢琴键刻度。
 - **丝滑物理动效与高性能**：音符升降八度时触发 **`120 ms` 弹簧垂直过渡动画**（空闲时自动停止 `rAF`，0% CPU 占用）；行列虚拟滚动，万音符级总谱保持流畅（原生 C 核心 `-daemon` 增量解析约 7–9 ms）。
 - **无损源码分屏对照（`Ctrl+\`）**：可随时展开右侧等宽 `.tymp` 原始文本编辑框，与画布光标双向联动。
-- **双主题设计**：内置 **Dark Studio（深色录音室）** 与 **Light Engraving（暖纸制谱）** 主题。
+- **6 套精美主题设计**：内置 3 套深色与 3 套日间主题，支持深浅色一键切换、跟随系统深浅色与 Android 系统状态栏/导航栏联动。
+- **节拍指示自动补全与退出守护**：新建、编辑、工具执行与保存时自动依据中途换拍原地补全 `#timestamp:` 节拍指示（零行号偏移，`Ctrl+K` 支持为旧文件补插）；桌面端与 Android 返回键均具备未保存退出提醒弹窗。
 
 ### 2. 虚拟空白直达与智能节拍导航
 - **任意空白格点击即达**：即使行尾之后全为空格，也可直接点按落光标，**不产生脏状态**；仅在真正键入字符时按需补齐 ASCII 空格。
@@ -45,7 +46,7 @@ Tymp Studio 将类 TXT 文本记谱规范（详见 [`docs_rule.md`](docs_rule.md
 ### 5. 双引擎实时试听与混音台
 - 支持点击顶栏 **`加载SF3`**，流式加载并由浏览器 `CacheStorage` 自动缓存本机 `MS Basic.sf3`（`spessasynth_lib` v4 `WorkletSynthesizer`）。
 - 同时内置**零等待 WebAudio 多复音 GM 音色合成器**（钢琴/弦乐/铜管/木管/吉他包络 + 通道 10 打击乐），开箱即响。
-- 走带控制支持播放/暂停/停止、区间循环（右键网格设置）、`0.5×–1.5×` 倍速、节拍器、键入即时发声、分轨 `Volume / Pan / Mute / Solo` 混音台，以及 **AI 补丁 A/B 对比试听**。
+- 走带控制支持播放/暂停/停止、区间循环（右键网格设置）、`0.5×–1.5×` 倍速、节拍器、键入即时发声、分轨 `Volume / Pan / Mute / Solo` 混音台、**纯静默 `-87 dB` 微弱 TPDF 保活防丢音**（防 WASAPI / USB DAC / 蓝牙耳机休眠吞首音）、**停止播放同步移动播放光标与编辑光标（默认开启，二次停止归零）**，以及 **AI 补丁 A/B 对比试听**。
 
 ### 6. 11 种格式转换 + 纯 C99 SV2 `.svp` 导出核心
 - **纯 ISO C99 `.svp` 核心（[`core/tymp2svp.c`](core/tymp2svp.c)）**：零外部依赖，直接生成 **Synthesizer V Studio 2 Pro（`version: 196`）** 工程文件（纯 UTF-8 JSON，无尾部 NUL 字节）：
@@ -61,6 +62,7 @@ Tymp Studio 将类 TXT 文本记谱规范（详见 [`docs_rule.md`](docs_rule.md
 通过服务端调用宿主机 `agy` CLI（`stream-json` 流式输出）并自动挂载内置 `--mcp` 工具（**`tymp_get_rule`** 内置 `docs_rule.md` 按节/关键词查询、**`tymp_validate`** 纯 C99 预检、**`tymp_patch_lines`** 局部行区间精确补丁含 `expectedOldText` 防错位与 `@lN` 偏移告警、`tymp_get_score_summary`、`tymp_read_region`、`tymp_list_instruments`、`tymp_propose_patch`、`tymp_apply_patch_direct`、`tymp_apply_maintenance`、`tymp_export_artifact`）。
 - **专用 `.tymp` 编曲 Skill 与未保存草稿一致**：每轮自动注入精简嵌入式 `.tymp` 语法铁律与编曲护栏（[`internal/ai/arranging_prompt.md`](internal/ai/arranging_prompt.md)，另提供独立可复用 Skill 文档 [`docs/tymp-arranging-skill/SKILL.md`](docs/tymp-arranging-skill/SKILL.md)）；并通过内部环回 `GET /internal/ai/draft`（`X-Tymp-Internal-Token` 鉴权）让沙箱内的 `--mcp` 工具直接读取并修补编辑器当前**未保存草稿**，而非陈旧磁盘文件。
 - **真实可用模型与运行时回显**：通过 `GET /api/v1/ai/models` 动态调用宿主机 `agy models`（5 分钟缓存，支持手动刷新 `↻`）列出真实模型 ID 与显示名；默认留空（省略 `--model` 交由 `agy` CLI 真实默认决定）。界面与审计日志 `.tymp-audit.jsonl` 严格区分 **`RequestedModel`（已选择）**、**默认配置（未运行）**、**运行时已确认模型**（仅在 `stream-json` 明确回传时写入 `model` 与 `lastUsedModel`）与**运行时未报告**，绝不将请求模型伪装为实际运行模型。
+- **桌面本机 / 云端 `agy` 双源切换与 Plan 方案预览窗**：桌面端默认直连本机 `agy`（无需云端登录与邀请码，仅以检测到本机 `agy` 为前提），也可一键切换使用已登录云端服务器的 `agy`（令牌严格留存 Go 进程内）；服务端通过临时 `session_settings.json` 最小权限白名单放行 `tymp-studio-mcp_tymp` 并自动为内置思考档位后缀的模型省略 `--effort`；生成的 `implementation_plan.md` 等方案文档可直接在内置安全 Markdown 预览窗中打开（支持桌面本机外部打开与一键切至「审批确认」按方案执行）。
 - 支持 **审批确认** 与 **全权限直写** 4 档随时切换：
 
 | 级别 | 标识 | 底层 `agy` 参数 | 行为说明 |
@@ -240,10 +242,10 @@ tymp-studio/
 │   ├── sv2/               # tymp2svp.exe 薄封装 & sv2-realtime-bridge v2.0 客户端
 │   └── workspace/         # 路径沙箱、原子写入、.tympproj.json 与历史快照
 ├── frontend/              # React 18 + TypeScript + Zustand + Canvas 2D + PWA 前端
-│   ├── public/wasm/       # 预编译纯 C99 tymp-core.wasm (262 KB) 与加载器
+│   ├── public/wasm/       # 预编译纯 C99 tymp-core.wasm (277 KB) 与加载器
 │   ├── src/api/           # 三模式 Backend 路由 (localWasm / hybridSync / remoteDirect)
 │   ├── src/canvas/        # OctaveGridEditor.tsx 与触控手势状态机
-│   ├── src/editor/        # 无损文本模型、节拍导航、机动行与歌词事务（59 项 Vitest 单测）
+│   ├── src/editor/        # 无损文本模型、节拍导航、机动行、歌词事务、和弦目录与空格事务（141 项 Vitest 单测）
 │   ├── src/export/        # 纯 TS 离线简谱 SVG 与 SMF MIDI 写入器
 │   ├── src/storage/       # Capacitor Documents / OPFS / IndexedDB 持久化与同步队列
 │   └── src/components/    # TopBar / MobileNotationKeypad / ServerPairModal / AiDrawer 等
@@ -395,7 +397,8 @@ Linux / macOS 用户可直接使用根目录 [`Makefile`](Makefile)：`make all`
 | `Ctrl + A` | 三段渐进全选：当前行 → 当前组 → 当前作品全部展开声部 |
 | `Esc` | 优先清空选区；无选区时退出 `AUX-INS` 模式 |
 | `Space`（空格） | `EDIT` 下插入空格将右侧字符右推 1 列并前进 1 个记谱单位；`AUX-INS` 下前进 1 格 |
-| `Shift + Space` / `Ctrl+Alt+Space` / `F5` | 播放 / 暂停实时试听（自动按当前光标所在作品播放） |
+| `Space`（空格） | 可在「编辑器设置」或 `Ctrl+K` 切三档：当前行插空右推（默认）/ 整组连同速度·力度·和弦等行目同步右移 / 控制播放暂停（此时 `Shift+Space` 插入空格） |
+| `Shift + Space` / `Ctrl+Alt+Space` / `F5` | 播放 / 暂停实时试听（若空格已设为控播，则 `Shift+Space` 改为插入空格） |
 | `Tab` | 跳到下一整拍（`4/4` = 四分音符 4 列；`3/8`·`6/8`·`7/8`·`9/8`·`12/8` = 八分音符 2 列） |
 | `Shift + Tab` | 默认跳拍组（二/四/不规则拍 = 2 拍；`3n` 拍 = 3 拍，不规则小节末截齐至小节线；可在工具栏切为半拍或退一拍） |
 | `\|7/8`（组头/和弦/组尾/无 `=` 机动行） | 中途改拍号（组头行亦兼容省略 `\|` 的裸 `3/4`；自动同步小节线、标尺徽章、MusicXML、简谱、MIDI 与 `.svp`） |
@@ -415,6 +418,53 @@ Linux / macOS 用户可直接使用根目录 [`Makefile`](Makefile)：`make all`
 | `Ctrl + \` | 打开/关闭 `.tymp` 原始源码分屏对照 |
 | `Ctrl + K` | 打开命令面板 |
 | `Ctrl + S / Z / Y` | 无损保存 / 原子撤销 / 重做 |
+
+---
+
+## 版本更新日志（Changelog）
+
+### v1.3.0（2026-12-10）
+- **空格键默认行为三档配置 (`spacebarBehavior`)**：
+  - 在「编辑器设置」与 `Ctrl+K` 命令面板中新增三档空格键默认行为：`当前行插入空格并右推`（既有默认）、`整组同步右移`（连同组头、和弦、同组全声部与附加行中的 `|vb`/`|sN`/`|7/8` 等指示一并右移 1 列，自动保护指令与和弦词不被劈断，跳过歌词行与自动对齐的 `#timestamp:`）、以及 `控制播放 / 暂停`（此时 `Shift+Space` 切换为插入空格，歌词/弹窗输入区内仍正常打空格）。
+- **全栈丰富和弦种类与 `/Bass` 斜杠低音支持**：
+  - C99 核心（`tympImpl.h` / `tympUtils.c` / `tymp2musicXML.c`）与 WASM 同步升级为结构化权威和弦解析器，支持 **60+ 常用与进阶和弦品质**（强力 `5`、`sus2/sus4/sus2sus4`、`add2/add4/add9/madd9/add11/add#11`、`6/m6/6/9/m6/9`、`mM7/mmaj7`、`aug7/7#5`、`augmaj7/maj7#5`、`7sus4/7sus2/7b5/maj7b5`、`9/maj9/m9/mM9/9sus4/maj7#11/11/m11/m11b5/13/maj13/m13/13sus4/7b13`、变化属和弦 `7b9/7#9/7b9b5/7b9#5/7#9b5/7#9#5/7alt` 等），并将 `dim7`/`o7` 升级为标准全减七和弦（`diminished-seventh`, `0,3,6,9`），同时保持 `maj`=增三、`min`=减三、`min7`/`m7b5`/`ø7`=半减七的存量谱兼容。
+  - 新增 **斜杠低音 `/Bass`**（如 `C/E`、`Am7/G`、`D/F#`、`C6/9/G`），支持 `|=K` 首调同步移调、MusicXML 4.0 `<harmony>` + `<degree>` + `<bass>` 精确输出与 `&r"..."` 织体置底消解。
+  - 抽离前端唯一和弦引擎 [chordCatalog.ts](frontend/src/editor/chordCatalog.ts)，同步升级 `Ctrl+Space` 智能补全（含 `/Bass` 补全与真实音高试听）、左侧分类和弦词库与低音选择器、移动端扩展和弦后缀盘与 [docs_rule.md](docs_rule.md) §7 规范。
+- **云端 AI `--effort` 纵深加固、版本号统一与 Linux 无头 MuseScore 4 优化**：
+  - 前端 `studioStore` 与桌面云端代理 `syncclient` 对带思考强度后缀的模型彻底不发送 `effort`；统一全栈版本号为 `1.3.0` 并在 `tymp-server` 启动日志与 `/api/v1/ping` 透出；`pipeline.go` 在 Linux 无头环境优先通过 `xvfb-run -a` 驱动 MuseScore 4.7.8（已在 `154.8.155.71` 实测 `.pdf`/`.mscz`/`.mp3` 通过）。
+
+### v1.2.0（2026-12-10）
+- **Antigravity CLI (`agy 1.5`) 协议升级与 MCP 白名单**：
+  - 适配 `agy 1.5+` `--input-format stream-json --output-format stream-json` NDJSON 协议（`event: init | step_update | result`），改用工作区插件 `.agents/plugins/tymp-studio-mcp/{plugin.json, mcp_config.json}` 与最小权限 `session_settings.json` 精确放行 `mcp(tymp-studio-mcp_tymp/*)`。
+  - 带固定思考档位后缀的模型（如 `gemini-4-neon-xhigh`、`claude-sonnet-5-5-high`）自动省略 `--effort` 防止参数冲突，并在前端灰显思考档位下拉；展开 `call_mcp_tool` 为具体 MCP 工具名并透传工具报错，彻底杜绝静默空白气泡。
+- **桌面端本机 / 云端 `agy` 双源切换 & 安全 Plan 方案预览窗**：
+  - 桌面端新增「本机 agy / 云端 agy」切换（本机免登录/免邀请码，仅以检测到本地 `agy` 为前提；云端通过 Go 回环代理与按需 WebSocket 桥接保持令牌零泄漏，补丁审批/回滚双端落盘）。
+  - 服务端按不透明 `artifactId` 白名单安全捕获 `brain/<convId>/*.md`（严格防目录穿越、跨账号隔离与 512 KiB 上限），全端内置零依赖安全 `MarkdownView` 与 `PlanArtifactModal`（支持复制、桌面本机外部打开与一键切至「审批确认」按方案执行）。
+- **未保存退出警告与认证加固**：
+  - 桌面端（Wails `beforeClose` 钩子 + 自动还原最小化窗口）与 Android 返回键均增加未保存退出三选弹窗（取消 / 放弃并退出 / 保存并退出）。
+  - 桌面端（OS 凭据存储 / DPAPI）与移动端新增可选「记住密码」，并完善会话过期自动退出假登录、保护未保存草稿自动恢复。
+- **播放、音频与节拍指示体验升级**：
+  - 修复 `|vb` 速度记号在经过中途换拍后失效的跨层 Bug（C99 核心、WASM、AudioEngine、SMF、MusicXML、SVP 与 HUD 全栈同步）。
+  - 修复 `/*lyrics*/` 歌词行输入连字符 `-` 后触发误判清空的恶性 Bug（`lyric_row_has_text`）。
+  - 新增纯静默区间 `-87 dB` 微弱 TPDF 保活抖动（防声卡/蓝牙休眠丢音，默认开启）与「停止播放时同步将播放光标与编辑光标移至停止位置」（默认开启，两段式停止归零）。
+  - 新增 `#timestamp:` 节拍指示自动补全（新建模板、编辑、工具执行与保存时原地按中途换拍重绘，零行号偏移、排除歌词行宽度；`Ctrl+K` 支持为旧文件补插并重编号 `@lN`）。
+- **远端服务器增强**：在 Linux 无头 `tymp-server` 上支持自动探测与无头运行 MuseScore 4（含 Linux C99 核心与 `MS Basic.sf3` 音色库托管）。
+
+### v1.1.0（2026-12-09 ~ 2026-12-10）
+- **连音与记谱规则增强**：
+  - 优化三连音与多连音视觉弧线/比例排布；确立单 `%` 最多 8 音序、双 `%%` 最多 4 音序的严格连音组截断规范；修复首调变音显示（如附加行 `-` 正确呈现 `♭6`）。
+  - 改变默认后缀输入逻辑：始终优先写入附加行，绝不溢写至音符右侧；满行时按需新增下附加行或追加上附加行（并预留多上附加行扩展接口）。
+  - 彻底将专属下附加行与歌词行解耦，旧有文件打开编辑时按需自动补下附加行。
+- **编辑器高效操作**：
+  - 新增 `Shift+Backspace` 退格前移（删除并使后续前移，同步前移裸附加符并锁定保护 `|vb` / `|sN` 指令段）。
+  - 新增设置项「删音联动清除从属附加行与歌词」（默认开启，自动保留速度/力度/换拍等非单音指令）。
+  - 新增音符持续长度浅色延音条显示，并确立单音最长延音 2 个完整小节上限。
+  - 支持多个 `|` 开头记号无空格连续并排书写（如 `|4/4|=C|vb120`）。
+
+### v1.0.0（2026-12-08 ~ 2026-12-09）
+- **核心工作站发布**：推出基于 Wails v2 + React 18 + Canvas 2D + C99 解析核的跨平台 `.tymp` 文本记谱 IDE，涵盖绝对八度三视图、`Insert` 机动行插入、`LyricPill` 歌词气泡、智能补全（含吉他指板图）、双引擎试听与混音台、11 种格式导出、纯 C99 `tymp2svp.c` v196 与 SV2 实时推轨桥接、以及 4 级权限 Antigravity AI 编曲。
+- **移动端混合架构与轻量无头服务端**：编译纯 C99 `tymp-core.wasm`（262 KB）并打包 Capacitor 7 正式签名 Android APK / iOS 模板 / PWA，提供在线同步（Hybrid）、远端直连（Remote）与离线单机（Offline）三模式；推出轻量高稳定无头 `tymp-server`（API v1，默认监听 `0.0.0.0:27865`，预置默认服务器 `154.8.155.71:27865`）。
+- **多账号、桌面云同步、主题与审查加固**：完成 16 项同步与安全审查加固（节点/工作区隔离、原子仅创建、单调补传确认、离线侧车/删改队列、PWA 完整预缓存）；新增多账号注册/登录、30 天记住账号、独立用户工作区与永久 AI 邀请码解锁；新增桌面端可选原生 Go 云同步、6 套日夜间主题与小分辨率 DPI 自适应窗口（最小 `480×360`）。
 
 ---
 

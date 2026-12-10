@@ -19,40 +19,20 @@ import {
 import { api, isWailsDesktop } from '../api/client';
 import type { SnapshotInfo } from '../api/types';
 import { audioEngine } from '../audio/AudioEngine';
+import {
+  CHORD_CATALOG,
+  CHORD_CATEGORY_META,
+  CHORD_ROOTS_FLAT,
+  CHORD_ROOTS_SHARP,
+  COMMON_GUITAR_VOICINGS,
+  parseChordToMidi,
+  type ChordCategory,
+} from '../editor/chordCatalog';
 import { detectHeadWidth, splitDocLines } from '../editor/documentModel';
 import { diatonicChordsForKey } from '../intellisense/providers';
 import { getPresetMeta, themeModeLabel } from '../themes/themeCatalog';
 import { useStudioStore } from '../store/studioStore';
 import { FretboardSvg } from './AutocompletePopup';
-
-const NOTE_SEMI: Record<string, number> = {
-  C: 0, 'C#': 1, Db: 1, D: 2, 'D#': 3, Eb: 3, E: 4, F: 5, 'F#': 6, Gb: 6, G: 7, 'G#': 8, Ab: 8, A: 9, 'A#': 10, Bb: 10, B: 11,
-};
-
-const QUICK_VOICINGS = [
-  { name: 'C', frets: 'x32010' },
-  { name: 'G', frets: '320003' },
-  { name: 'D', frets: 'xx0232' },
-  { name: 'Am', frets: 'x02210' },
-  { name: 'Em', frets: '022000' },
-  { name: 'F', frets: '133211' },
-  { name: 'Dm', frets: 'xx0231' },
-  { name: 'Bm', frets: 'x24432' },
-];
-
-function chordToMidi(tok: string): number[] {
-  const m = tok.match(/^([A-G][#b]?)(.*)$/);
-  if (!m) return [60, 64, 67];
-  const root = 48 + (NOTE_SEMI[m[1]] ?? 0);
-  const q = m[2];
-  if (q === 'm') return [root, root + 3, root + 7];
-  if (q === 'm7') return [root, root + 3, root + 7, root + 10];
-  if (q === 'maj7') return [root, root + 4, root + 7, root + 11];
-  if (q === '7') return [root, root + 4, root + 7, root + 10];
-  if (q === 'min') return [root, root + 3, root + 6];
-  if (q === 'min7') return [root, root + 3, root + 6, root + 10];
-  return [root, root + 4, root + 7];
-}
 
 export const LeftSidebar: React.FC<{ onPickImport: () => void; width?: number }> = ({
   onPickImport,
@@ -85,6 +65,9 @@ export const LeftSidebar: React.FC<{ onPickImport: () => void; width?: number }>
 
   const [snaps, setSnaps] = useState<SnapshotInfo[]>([]);
   const [showSnaps, setShowSnaps] = useState(false);
+  const [chordRoot, setChordRoot] = useState('C');
+  const [chordCat, setChordCat] = useState<ChordCategory>('seventh');
+  const [chordSlashBass, setChordSlashBass] = useState('');
 
   useEffect(() => {
     if (!showSnaps || !filePath) return;
@@ -315,11 +298,11 @@ export const LeftSidebar: React.FC<{ onPickImport: () => void; width?: number }>
         {leftTab === 'chords' && (
           <div>
             <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 6 }}>
-              当前调顺阶和弦（点击写入和弦行，喇叭试听）
+              当前调顺阶和弦（点击写入和弦行并试听）
             </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 5, marginBottom: 14 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 5, marginBottom: 12 }}>
               {diatList.map((ch) => {
-                const midi = chordToMidi(ch);
+                const midi = parseChordToMidi(ch);
                 return (
                   <div
                     key={ch}
@@ -338,9 +321,77 @@ export const LeftSidebar: React.FC<{ onPickImport: () => void; width?: number }>
               })}
             </div>
 
+            <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 5 }}>
+              完整和弦词库（{CHORD_CATALOG.length} 品质 + 斜杠低音）
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', gap: 3, marginBottom: 6 }}>
+              {((seg0?.fifths ?? 0) < 0 ? CHORD_ROOTS_FLAT : CHORD_ROOTS_SHARP).map((r) => (
+                <button
+                  key={r}
+                  type="button"
+                  className={`btn btn-sm ${chordRoot === r ? 'btn-primary' : 'btn-ghost-border'}`}
+                  style={{ justifyContent: 'center', padding: '2px 0', fontSize: 11, fontFamily: 'var(--font-mono)' }}
+                  onClick={() => setChordRoot(r)}
+                >
+                  {r}
+                </button>
+              ))}
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3, marginBottom: 6 }}>
+              {CHORD_CATEGORY_META.map((cat) => (
+                <button
+                  key={cat.id}
+                  type="button"
+                  className={`btn btn-sm ${chordCat === cat.id ? 'btn-primary' : 'btn-ghost-border'}`}
+                  style={{ padding: '2px 6px', fontSize: 10.5 }}
+                  onClick={() => setChordCat(cat.id)}
+                >
+                  {cat.label}
+                </button>
+              ))}
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginBottom: 6 }}>
+              <span style={{ fontSize: 10.5, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>低音:</span>
+              <select
+                value={chordSlashBass}
+                onChange={(e) => setChordSlashBass(e.target.value)}
+                style={{ flex: 1, fontSize: 11, padding: '2px 4px', height: 24 }}
+                aria-label="斜杠低音"
+              >
+                <option value="">原位（无斜杠低音）</option>
+                {((seg0?.fifths ?? 0) < 0 ? CHORD_ROOTS_FLAT : CHORD_ROOTS_SHARP).map((b) => (
+                  <option key={b} value={b}>/{b}（{b} 作低音）</option>
+                ))}
+              </select>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 4, marginBottom: 14 }}>
+              {CHORD_CATALOG.filter((spec) => spec.category === chordCat).map((spec) => {
+                const tok = `${chordRoot}${spec.suffix}${chordSlashBass ? `/${chordSlashBass}` : ''}`;
+                const midi = parseChordToMidi(tok);
+                return (
+                  <div
+                    key={spec.suffix || 'maj-triad'}
+                    className="btn btn-ghost-border btn-sm"
+                    style={{ justifyContent: 'space-between', padding: '0 6px', fontFamily: 'var(--font-mono)', minHeight: 26 }}
+                    title={`${spec.label} · ${spec.desc}`}
+                    onClick={() => {
+                      audioEngine.auditionChord(midi);
+                      if (chordLine) void insertAtCaret(tok + ' ', chordLine);
+                      else showToast('当前段落未检测到和弦行', 'warn');
+                    }}
+                  >
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{tok}</span>
+                    <span style={{ fontSize: 9.5, color: 'var(--text-muted)', fontFamily: 'var(--font-sans)', flexShrink: 0 }}>
+                      {spec.label}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+
             <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 6 }}>常用吉他把位（点击插入）</div>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-              {QUICK_VOICINGS.map((v) => (
+              {COMMON_GUITAR_VOICINGS.slice(0, 12).map((v) => (
                 <div
                   key={v.name}
                   style={{

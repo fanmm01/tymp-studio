@@ -37,6 +37,7 @@ import { DesktopCloudSyncModal } from './DesktopCloudSyncModal';
 import { MarkdownView } from './MarkdownView';
 import { ServerPairModal } from './ServerPairModal';
 import { ThemeModal } from './ThemeSwitcher';
+import { SPACEBAR_BEHAVIOR_META, type SpacebarBehavior } from '../editor/spaceTransaction';
 import { useStudioStore } from '../store/studioStore';
 
 const VALID_BEAT_TYPES = new Set([1, 2, 4, 8, 16, 32]);
@@ -1532,6 +1533,15 @@ const CommandPalette: React.FC<{ onClose: () => void }> = ({ onClose }) => {
       { label: '新增声部 / 段落 (tympTools)', kbd: '', run: () => st.setModal('add-track') },
       { label: '重排拍号与标尺 (tympTools remeter)', kbd: '', run: () => st.setModal('remeter') },
       { label: '补全 / 对齐节拍指示 (#timestamp:)', kbd: '', run: () => void st.syncTimestampRulersNow() },
+      {
+        label: `切换空格键默认行为（当前：${SPACEBAR_BEHAVIOR_META[st.spacebarBehavior].shortLabel}）`,
+        kbd: '',
+        run: () => {
+          st.cycleSpacebarBehavior();
+          const next = useStudioStore.getState().spacebarBehavior;
+          st.showToast(`空格键默认行为已切至：${SPACEBAR_BEHAVIOR_META[next].shortLabel}`, 'info');
+        },
+      },
       { label: '打开混音台 Mixer', kbd: '', run: () => st.setBottomTab('mixer') },
       { label: '打开简谱矢量预览', kbd: '', run: () => st.setBottomTab('jianpu') },
       { label: '打开诊断面板 Problems', kbd: '', run: () => st.setBottomTab('problems') },
@@ -1600,8 +1610,8 @@ const KeymapHelpModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
     ['Shift + 单击 / 拖拽 / 方向键', '从锚点创建单行或跨行矩形块选区（Ctrl+Shift 追加块选）'],
     ['Ctrl + A', '三段渐进全选：当前行 → 当前组 → 当前作品全部展开声部'],
     ['Esc', '优先清空选区；无选区时退出 AUX-INS 模式'],
-    ['Space（空格）', 'EDIT 下插入空格将右侧字符右推 1 列并前进 1 记谱单位；AUX-INS 下前进 1 格'],
-    ['Shift + Space / Ctrl+Alt+Space / F5', '播放 / 暂停实时试听（自动按当前光标所在作品播放）'],
+    ['Space（空格）', '可在「编辑器设置」切三档：当前行插空右推（默认）/ 整组连同速度力度等指示同步右移 / 播放与暂停（此时 Shift+Space 插空）'],
+    ['Shift + Space / Ctrl+Alt+Space / F5', '播放 / 暂停实时试听（若空格已设为控播，则 Shift+Space 改为插入空格）'],
     ['Tab', '跳到下一整拍（4/4 = 四分音符 4 列；3/8·6/8·7/8·9/8·12/8 = 八分音符 2 列）'],
     ['Shift + Tab', '默认跳拍组（二/四/不规则拍 = 2 拍；3n 拍 = 3 拍，不规则小节末自动截齐）'],
     ['|7/8（组头/和弦/组尾/无=机动行）', '中途改拍号（自动更新小节线、标尺徽章、MusicXML 与 .svp）'],
@@ -1766,6 +1776,8 @@ const EditorSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose }) => 
   const setMoveCursorOnStop = useStudioStore((s) => s.setMoveCursorOnStop);
   const autoSyncTimestamp = useStudioStore((s) => s.autoSyncTimestamp);
   const setAutoSyncTimestamp = useStudioStore((s) => s.setAutoSyncTimestamp);
+  const spacebarBehavior = useStudioStore((s) => s.spacebarBehavior);
+  const setSpacebarBehavior = useStudioStore((s) => s.setSpacebarBehavior);
   const shiftTabPreset = useStudioStore((s) => s.shiftTabPreset);
   const setShiftTabPreset = useStudioStore((s) => s.setShiftTabPreset);
   const lyricGapStrategy = useStudioStore((s) => s.lyricGapStrategy);
@@ -1815,6 +1827,22 @@ const EditorSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose }) => 
             </span>
           </div>
         </label>
+
+        <div className="field">
+          <label>空格键默认行为</label>
+          <select
+            value={spacebarBehavior}
+            onChange={(e) => setSpacebarBehavior(e.target.value as SpacebarBehavior)}
+            data-testid="setting-spacebar-behavior"
+          >
+            <option value="insert-space">{SPACEBAR_BEHAVIOR_META['insert-space'].label}</option>
+            <option value="shift-group-all">{SPACEBAR_BEHAVIOR_META['shift-group-all'].label}</option>
+            <option value="play-pause">{SPACEBAR_BEHAVIOR_META['play-pause'].label}</option>
+          </select>
+          <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4, lineHeight: 1.45 }}>
+            {SPACEBAR_BEHAVIOR_META[spacebarBehavior].desc}
+          </div>
+        </div>
 
         <div className="grid-2">
           <div className="field">

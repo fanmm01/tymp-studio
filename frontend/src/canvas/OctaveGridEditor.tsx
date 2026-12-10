@@ -43,6 +43,7 @@ import {
   TYMP_BUNDLE_MIME,
 } from '../editor/clipboardPaste';
 import { buildGridDeleteTx } from '../editor/deleteTransaction';
+import { buildSpaceTransaction } from '../editor/spaceTransaction';
 import {
   detectHeadWidth,
   musicOfLine,
@@ -3018,14 +3019,10 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         if (ch.length !== 1 || code < 32 || code >= 127) continue;
 
         if (ch === ' ') {
-          // User-approved Notepad-style Space: INSERT ' ' pushing subsequent chars right by 1 column, advance 1 grid unit!
+          // Configurable Space insert: single-row Notepad push or full-group ripple including directives.
           lastTypedNoteRef.current = null;
-          const tx: Transaction = {
-            label: '插入空格',
-            ops: [{ kind: 'splice_music', line: curCaret.line, start: curCaret.col, deleteCount: 0, insert: ' ', headWidth: hw }],
-            prevCaret: curCaret,
-            nextCaret: { line: curCaret.line, col: curCaret.col + 1 },
-          };
+          const spaceMode = st.spacebarBehavior === 'shift-group-all' ? 'shift-group-all' : 'insert-space';
+          const tx = buildSpaceTransaction(st.content, curAst, curCaret, spaceMode, hw);
           await commitTransaction(tx);
           ensureCaretVisible(curCaret.line, curCaret.col + 1);
           setAcState(null);
@@ -3120,15 +3117,24 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     const curSel = st.selection;
     const curLines = splitDocLines(curContent).lines;
 
-    // Play / Pause combo (Shift+Space / Ctrl+Alt+Space / F5) — stopPropagation so window listener doesn't double-toggle
-    if (
-      e.key === 'F5' ||
-      (e.code === 'Space' && e.shiftKey && !e.ctrlKey && !e.altKey) ||
-      (e.code === 'Space' && e.ctrlKey && e.altKey)
-    ) {
+    // Play / Pause combo (F5 / Ctrl+Alt+Space always play-pause; Shift+Space toggles play-pause
+    // unless Spacebar itself is configured to play-pause, in which case Shift+Space inserts space).
+    if (e.key === 'F5' || (e.code === 'Space' && e.ctrlKey && e.altKey)) {
       e.preventDefault();
       e.stopPropagation();
       togglePlay();
+      return;
+    }
+    if (e.code === 'Space' && e.shiftKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (st.spacebarBehavior === 'play-pause') {
+        keydownDedupRef.current = { ch: ' ', ts: performance.now() };
+        if (imeInputRef.current) imeInputRef.current.value = '';
+        await commitTypedText(' ');
+      } else {
+        togglePlay();
+      }
       return;
     }
 
@@ -3677,12 +3683,17 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
       return;
     }
 
-    // 6) Bare Space (both EDIT Notepad-insert and AUX-INS advance — NEVER hijacked by togglePlay!)
+    // 6) Bare Space: respects user-configured spacebarBehavior (play-pause vs insert-space / shift-group-all)
     if (!ctrl && !e.altKey && !e.shiftKey && (e.key === ' ' || e.code === 'Space')) {
       e.preventDefault();
+      e.stopPropagation();
       keydownDedupRef.current = { ch: ' ', ts: performance.now() };
       if (imeInputRef.current) imeInputRef.current.value = '';
-      await commitTypedText(' ');
+      if (st.spacebarBehavior === 'play-pause') {
+        togglePlay();
+      } else {
+        await commitTypedText(' ');
+      }
       return;
     }
 

@@ -14,6 +14,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"unicode/utf16"
@@ -43,6 +44,9 @@ func FindMuseScore4(hint string) string {
 		`D:\Program Files\MuseScore 4\bin\MuseScore4.exe`,
 		`C:\Program Files\MuseScore 4\bin\MuseScore4.exe`,
 		`/Applications/MuseScore 4.app/Contents/MacOS/mscore`,
+		`/opt/musescore4/mscore4-headless`,
+		`/usr/local/bin/mscore4`,
+		`/opt/musescore4/squashfs-root/AppRun`,
 	}
 	for _, c := range candidates {
 		if c != "" {
@@ -51,7 +55,7 @@ func FindMuseScore4(hint string) string {
 			}
 		}
 	}
-	for _, n := range []string{"MuseScore4", "musescore4", "mscore4", "mscore"} {
+	for _, n := range []string{"MuseScore4", "musescore4", "mscore4", "mscore4portable", "mscore"} {
 		if p, err := exec.LookPath(n); err == nil {
 			return p
 		}
@@ -85,7 +89,20 @@ func (p *Pipeline) runMS4(ctx context.Context, src, dst string) error {
 	if p.ms4Exe == "" {
 		return fmt.Errorf("未检测到 MuseScore 4，请在设置中配置 MuseScore4.exe 路径")
 	}
-	cmd := exec.CommandContext(ctx, p.ms4Exe, "-o", dst, src)
+	var cmd *exec.Cmd
+	headlessLinux := runtime.GOOS == "linux" && os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == ""
+	isWrapper := strings.Contains(strings.ToLower(filepath.Base(p.ms4Exe)), "headless")
+	if headlessLinux && !isWrapper {
+		if xvfb, err := exec.LookPath("xvfb-run"); err == nil {
+			cmd = exec.CommandContext(ctx, xvfb, "-a", "-s", "-screen 0 1280x800x24", p.ms4Exe, "-o", dst, src)
+		}
+	}
+	if cmd == nil {
+		cmd = exec.CommandContext(ctx, p.ms4Exe, "-o", dst, src)
+		if headlessLinux && os.Getenv("QT_QPA_PLATFORM") == "" {
+			cmd.Env = append(os.Environ(), "QT_QPA_PLATFORM=offscreen")
+		}
+	}
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out

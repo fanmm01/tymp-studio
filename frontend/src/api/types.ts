@@ -116,6 +116,7 @@ export interface AstChord {
   root: string;
   alter: number;
   kind: string;
+  quality?: string;
   isNone: boolean;
   bassStep: string | null;
   bassAlter: number;

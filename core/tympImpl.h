@@ -53,17 +53,29 @@ typedef struct {
     int  col;
     int  group_idx;       /* 所属组，用于按组输出和弦状态 */
     int  src_line;        /* 和弦行 1-based 文档行号 */
-    char raw[32];         /* 原文 token */
+    char raw[48];         /* 原文 token */
     char root;
     int  root_alter;
-    char quality[16];
-    int  bass_n;
+    char quality[24];
+    int  bass_n;          /* >0: _转位数字低音 */
     int  bass[8];
-    char bass_step;       /* 低音级数按调号消解后的字母(解析时固化) */
+    int  has_slash_bass;  /* >0: /Bass 斜杠低音(如 C/E, Am7/G, D/F#) */
+    char slash_root;      /* 解析前原始斜杠低音字母 */
+    int  slash_alter;     /* 解析前原始斜杠低音升降 */
+    char bass_step;       /* 最终低音字母(含 _转位 或 /Bass 按调号消解后固化) */
     int  bass_alter;
     int  is_none;         /* "-" */
     int  is_minor, has_seventh, is_maj7, is_dim, is_aug;
+    int  is_full_dim7;    /* dim7/o7 = 全减七(0,3,6,9); m7b5/ø7/min7 = 半减七(0,3,6,10) */
+    int  is_power;        /* 5 / omit3 */
     int  is_sus2, is_sus4, is_add9, has_sixth, has_ninth;
+    int  has_eleventh, has_thirteenth;
+    int  fifth_alter;     /* -1=b5, 0=P5, +1=#5 */
+    int  ninth_alter;     /* -1=b9, 0=nat9, +1=#9 */
+    int  eleventh_alter;  /* 0=P11, +1=#11 */
+    int  thirteenth_alter;/* -1=b13, 0=nat13 */
+    int  has_add2, has_add4, has_add11, add11_alter;
+    int  is_alt;          /* 7alt / alt */
 } Chord;
 
 /* ---------------- 音符 ---------------- */
@@ -299,6 +311,9 @@ int    find_mark_def_scoped(const GroupState *gs, const char *name, int namelen,
                             int want_param, const char *scope_id);
 
 void   parse_chord_token(const char *s, int col, Chord *out);
+int    is_valid_chord_token(const char *s, int *is_real_chord);
+const char *chord_musicxml_kind(const Chord *c);
+void   chord_write_musicxml_degrees(FILE *fp, const Chord *c);
 int    chord_bass_resolve(const Chord *c, const GroupState *gs, char *step, int *alter);
 /* 构造和弦按转位旋转后的内音列(返回内音数 3..4;供标记展开与 @lN^±M 平行和声共用) */
 int    chord_build_tones(const Chord *c, const GroupState *gs, char steps[4], int alters[4]);

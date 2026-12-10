@@ -28,7 +28,7 @@ import (
 	"tymp-studio/internal/server"
 )
 
-const serverVersion = "1.0.0"
+const serverVersion = app.Version
 
 var defaultMobileOrigins = []string{
 	"https://localhost",

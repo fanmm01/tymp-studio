@@ -35,6 +35,7 @@ import {
   type Transaction,
 } from '../editor/documentModel';
 import { syncTimestampRulers } from '../editor/timestampRuler';
+import type { SpacebarBehavior } from '../editor/spaceTransaction';
 import { audioEngine } from '../audio/AudioEngine';
 import {
   applyThemeToDocument,
@@ -54,6 +55,12 @@ import {
 export interface ChatToolError {
   toolName: string;
   error: string;
+}
+
+export function modelHasEffortSuffix(modelId: string): boolean {
+  const m = modelId.trim().toLowerCase();
+  if (!m) return false;
+  return ['-none', '-low', '-medium', '-high', '-xhigh', '-max'].some((s) => m.endsWith(s));
 }
 
 export interface ChatMessage {
@@ -158,6 +165,7 @@ interface StudioState {
   audioKeepAliveDither: boolean;
   moveCursorOnStop: boolean;
   autoSyncTimestamp: boolean;
+  spacebarBehavior: SpacebarBehavior;
   cascadeDeleteNoteAttachments: boolean;
   colWidth: number;
   theme: ResolvedTheme;
@@ -266,6 +274,8 @@ interface StudioState {
   toggleMoveCursorOnStop: () => void;
   setAutoSyncTimestamp: (v: boolean) => void;
   toggleAutoSyncTimestamp: () => void;
+  setSpacebarBehavior: (b: SpacebarBehavior) => void;
+  cycleSpacebarBehavior: () => void;
   syncTimestampRulersNow: () => Promise<void>;
   setCascadeDeleteNoteAttachments: (v: boolean) => void;
   toggleCascadeDeleteNoteAttachments: () => void;
@@ -420,6 +430,25 @@ const CASCADE_DELETE_STORAGE_KEY = 'tymp-cascade-delete-attachments';
 const AUDIO_KEEP_ALIVE_STORAGE_KEY = 'tymp_audio_keep_alive_dither';
 const MOVE_CURSOR_ON_STOP_STORAGE_KEY = 'tymp_move_cursor_on_stop';
 const AUTO_SYNC_TIMESTAMP_STORAGE_KEY = 'tymp_auto_sync_timestamp';
+const SPACEBAR_BEHAVIOR_STORAGE_KEY = 'tymp_spacebar_behavior';
+
+function loadSpacebarBehaviorPref(): SpacebarBehavior {
+  if (typeof localStorage === 'undefined') return 'insert-space';
+  try {
+    const raw = (localStorage.getItem(SPACEBAR_BEHAVIOR_STORAGE_KEY) || '').trim();
+    if (raw === 'insert-space' || raw === 'shift-group-all' || raw === 'play-pause') {
+      return raw;
+    }
+  } catch { /* ignore */ }
+  return 'insert-space';
+}
+
+function saveSpacebarBehaviorPref(v: SpacebarBehavior) {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(SPACEBAR_BEHAVIOR_STORAGE_KEY, v);
+  } catch { /* ignore */ }
+}
 
 function loadBoolPref(key: string, defaultVal: boolean): boolean {
   if (typeof localStorage === 'undefined') return defaultVal;
@@ -450,6 +479,7 @@ function saveCascadeDeletePref(v: boolean) {
 const initialAudioKeepAliveDither = loadBoolPref(AUDIO_KEEP_ALIVE_STORAGE_KEY, true);
 const initialMoveCursorOnStop = loadBoolPref(MOVE_CURSOR_ON_STOP_STORAGE_KEY, true);
 const initialAutoSyncTimestamp = loadBoolPref(AUTO_SYNC_TIMESTAMP_STORAGE_KEY, true);
+const initialSpacebarBehavior = loadSpacebarBehaviorPref();
 audioEngine.setOptions?.({ keepAliveDither: initialAudioKeepAliveDither });
 const AI_SOURCE_STORAGE_KEY = 'tymp-desktop-ai-source';
 
@@ -629,6 +659,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
     audioKeepAliveDither: initialAudioKeepAliveDither,
     moveCursorOnStop: initialMoveCursorOnStop,
     autoSyncTimestamp: initialAutoSyncTimestamp,
+    spacebarBehavior: initialSpacebarBehavior,
     cascadeDeleteNoteAttachments: loadCascadeDeletePref(),
     colWidth: 18,
     theme: initialResolvedTheme.resolved,
@@ -1524,6 +1555,16 @@ export const useStudioStore = create<StudioState>((set, get) => {
       const next = !get().autoSyncTimestamp;
       get().setAutoSyncTimestamp(next);
     },
+    setSpacebarBehavior: (b) => {
+      saveSpacebarBehaviorPref(b);
+      set({ spacebarBehavior: b });
+    },
+    cycleSpacebarBehavior: () => {
+      const order: SpacebarBehavior[] = ['insert-space', 'shift-group-all', 'play-pause'];
+      const cur = get().spacebarBehavior;
+      const next = order[(order.indexOf(cur) + 1) % order.length];
+      get().setSpacebarBehavior(next);
+    },
     syncTimestampRulersNow: async () => {
       const st = get();
       if (!st.content || !st.ast) {
@@ -2070,13 +2111,14 @@ export const useStudioStore = create<StudioState>((set, get) => {
       };
       set((s) => ({ messages: [...s.messages, userMsg], rightTab: 'ai' }));
       try {
+        const effectiveModelForEffort = st.aiModel || st.aiDefaultModel || '';
         const chatPayload = {
           filePath: st.filePath,
           currentText: st.content,
           prompt,
           conversationId: useDesktopCloud ? st.meta.cloudConversationId : st.meta.conversationId,
           model: st.aiModel,
-          effort: st.aiEffort,
+          effort: modelHasEffortSuffix(effectiveModelForEffort) ? '' : st.aiEffort,
           permission: st.permissionMode,
           sv2AutoPush: useDesktopCloud ? false : st.sv2AutoPush,
           selectionNote,

@@ -21,14 +21,8 @@ import {
 import { desktopCloud, engineController, isWailsDesktop } from '../api/client';
 import type { PermissionMode } from '../api/types';
 import { selectionSummary } from '../editor/selectionModel';
-import { useStudioStore } from '../store/studioStore';
+import { modelHasEffortSuffix, useStudioStore } from '../store/studioStore';
 import { MarkdownView } from './MarkdownView';
-
-function modelHasEffortSuffix(modelId: string): boolean {
-  const m = modelId.trim().toLowerCase();
-  if (!m) return false;
-  return ['-none', '-low', '-medium', '-high', '-xhigh', '-max'].some((s) => m.endsWith(s));
-}
 
 const QUICK_CHIPS = [
   { label: '配三度和声', prompt: '请为主唱声部设计一条自然贴合当前和弦进行的下方三度/六度和声声部，保持每小节总时值严格守恒。' },

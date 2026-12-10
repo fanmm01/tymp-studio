@@ -231,6 +231,7 @@ const StudioInner: React.FC = () => {
   const filePath = useStudioStore((s) => s.filePath);
   const dirty = useStudioStore((s) => s.dirty);
   const editMode = useStudioStore((s) => s.editMode);
+  const spacebarBehavior = useStudioStore((s) => s.spacebarBehavior);
   const pitchMode = useStudioStore((s) => s.pitchMode);
   const auxMode = useStudioStore((s) => s.auxMode);
   const shiftTabPreset = useStudioStore((s) => s.shiftTabPreset);
@@ -514,13 +515,28 @@ const StudioInner: React.FC = () => {
       const inTextInput = !isProxy && (tag === 'input' || tag === 'textarea' || tag === 'select');
       if (inTextInput) return;
 
+      const stNow = useStudioStore.getState();
+      const spaceIsPlay = stNow.spacebarBehavior === 'play-pause';
+      const modalBlocking = Boolean(
+        stNow.modal || stNow.activeArtifact || stNow.unsavedPrompt || stNow.saveConflict
+      );
+      const isInteractiveBtn = !isProxy && (tag === 'button' || tag === 'a');
       const isPlayCombo =
         e.key === 'F5' ||
-        (e.code === 'Space' && e.shiftKey && !e.ctrlKey && !e.altKey) ||
-        (e.code === 'Space' && e.ctrlKey && e.altKey);
+        (e.code === 'Space' && e.ctrlKey && e.altKey) ||
+        (!spaceIsPlay && e.code === 'Space' && e.shiftKey && !e.ctrlKey && !e.altKey) ||
+        (spaceIsPlay &&
+          !modalBlocking &&
+          !isInteractiveBtn &&
+          e.code === 'Space' &&
+          !e.shiftKey &&
+          !e.ctrlKey &&
+          !e.altKey &&
+          !e.metaKey);
       if (isPlayCombo) {
         e.preventDefault();
-        useStudioStore.getState().togglePlay();
+        audioEngine.unlockFromGesture();
+        stNow.togglePlay();
       }
     };
     window.addEventListener('keydown', onKey);
@@ -887,11 +903,15 @@ const StudioInner: React.FC = () => {
           )}
           {editMode === 'aux-ins' ? (
             <span className="status-hint-wide" style={{ color: 'var(--mode-aux)' }}>
-              键入 . &apos; * + - ~ 改机动行 | &quot; / L / 中文 填单音歌词 | Backspace 弹出 | Shift+Space 播放
+              键入 . &apos; * + - ~ 改机动行 | &quot; / L / 中文 填单音歌词 | Backspace 弹出 | {spacebarBehavior === 'play-pause' ? 'Space 播放' : 'Shift+Space 播放'}
             </span>
           ) : (
             <span className="status-hint-wide" style={{ color: 'var(--text-muted)' }}>
-              Space 插入空格 | Tab 1拍 | Shift+Tab 拍组 | 单击歌词逐字编辑 | Shift+Space 播放
+              {spacebarBehavior === 'play-pause'
+                ? 'Space 播放/暂停 | Shift+Space 插空'
+                : spacebarBehavior === 'shift-group-all'
+                ? 'Space 整组含指示右移 | Shift+Space 播放'
+                : 'Space 插入空格 | Shift+Space 播放'} | Tab 1拍 | Shift+Tab 拍组 | 单击歌词逐字编辑
             </span>
           )}
         </div>

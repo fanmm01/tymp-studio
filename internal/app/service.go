@@ -22,6 +22,9 @@ import (
 	"tymp-studio/internal/workspace"
 )
 
+// Version identifies the Tymp Studio / tymp-server application release version.
+const Version = "1.3.0"
+
 type Options struct {
 	WorkspaceDir      string
 	CoreDir           string
@@ -404,7 +407,7 @@ func (s *Service) GetSystemInfo() SystemInfo {
 		mode = "desktop"
 	}
 	return SystemInfo{
-		Version:           "1.0.0",
+		Version:           Version,
 		Mode:              mode,
 		WorkspaceRoot:     s.Store.Root(),
 		AuthEnabled:       s.Auth.Enabled(),
