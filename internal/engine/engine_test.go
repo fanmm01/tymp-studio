@@ -1207,3 +1207,52 @@ func TestBareLyricRowWithDashPreservesAllSyllablesAndLegacyAux(t *testing.T) {
 		t.Fatalf("legacy FINALE.txt-style /*lyrics*/ aux row compatibility broken: %+v", ast4.Voices)
 	}
 }
+
+func TestV14VbrAndVsTempoResolution(t *testing.T) {
+	eng := engine.New("../../core")
+	defer eng.Close()
+	ctx := context.Background()
+
+	// Group 1: 6/8 |vbr100 (qBPM=150, dotted-quarter=100) + C12 |4/4|vs6-4 (qBPM=100)
+	// Group 2: { |6/8 |vs2-3 }|| (qBPM=150, still in vbr mode -> dotted-quarter=100)
+	score := strings.Join([]string{
+		"V14 Tempo Go Test by Tester",
+		"{ |6/8 |=C |vbr100 }||            |4/4|vs6-4",
+		">4                  ||1   2   3   4   5   6   7   ",
+		"}||",
+		"{ |6/8 |vs2-3 }     ||",
+		">4                  ||                            1   2   3   ",
+		"}||",
+		"",
+	}, "\n")
+
+	raw, err := eng.ParseAST(ctx, score, false)
+	if err != nil {
+		t.Fatalf("ParseAST v1.4 failed: %v", err)
+	}
+	var ast struct {
+		TimeSegs []struct {
+			StartCol     int     `json:"startCol"`
+			Beats        int     `json:"beats"`
+			BeatType     int     `json:"beatType"`
+			Tempo        float64 `json:"tempo"`
+			DisplayTempo float64 `json:"displayTempo"`
+			TempoUnit    string  `json:"tempoUnit"`
+		} `json:"timeSegs"`
+	}
+	if err := json.Unmarshal(raw, &ast); err != nil {
+		t.Fatalf("unmarshal v1.4 ast: %v", err)
+	}
+	if len(ast.TimeSegs) != 3 {
+		t.Fatalf("expected 3 timeSegs, got %d: %+v", len(ast.TimeSegs), ast.TimeSegs)
+	}
+	if ast.TimeSegs[0].Tempo != 150 || ast.TimeSegs[0].DisplayTempo != 100 || ast.TimeSegs[0].TempoUnit != "dotted-quarter" {
+		t.Fatalf("seg0 mismatch: %+v", ast.TimeSegs[0])
+	}
+	if ast.TimeSegs[1].StartCol != 12 || ast.TimeSegs[1].Tempo != 100 || ast.TimeSegs[1].TempoUnit != "quarter" {
+		t.Fatalf("seg1 mismatch: %+v", ast.TimeSegs[1])
+	}
+	if ast.TimeSegs[2].StartCol != 28 || ast.TimeSegs[2].Tempo != 150 || ast.TimeSegs[2].DisplayTempo != 100 || ast.TimeSegs[2].TempoUnit != "dotted-quarter" {
+		t.Fatalf("seg2 mismatch: %+v", ast.TimeSegs[2])
+	}
+}

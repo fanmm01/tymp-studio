@@ -148,6 +148,23 @@ typedef struct {
     int   n_lyric_lines;
 } Voice;
 
+/* ---------------- 速度模式与方向速度种类 (v1.4) ---------------- */
+enum {
+    TYMP_TEMPO_MODE_QUARTER  = 0, /* |vb: 恒为四分音符 */
+    TYMP_TEMPO_MODE_RELATIVE = 1  /* |vbr: 3/8倍数拍为附点四分，其余为四分 */
+};
+enum {
+    TYMP_DIR_TEMPO_NONE = 0,
+    TYMP_DIR_TEMPO_VB   = 1,      /* |vbX */
+    TYMP_DIR_TEMPO_VBR  = 2,      /* |vbrX */
+    TYMP_DIR_TEMPO_VS   = 3,      /* |vsA-B */
+    TYMP_DIR_TEMPO_VR   = 4       /* |vr / A tempo */
+};
+
+static inline int tymp_is_compound_3_8(int beats, int beat_type) {
+    return beat_type == 8 && beats >= 3 && (beats % 3) == 0;
+}
+
 /* ---------------- 组状态 ---------------- */
 typedef struct {
     int   beats, beat_type;
@@ -159,6 +176,11 @@ typedef struct {
     int   chord_follow;
     double tempo;
     int   tempo_valid;
+    int   tempo_mode;       /* TYMP_TEMPO_MODE_* */
+    int   head_tempo_kind;  /* 当前组头显式速度记号类型 TYMP_DIR_TEMPO_* (每次解析组头前清零) */
+    double head_raw_tempo;  /* 组头 |vbX / |vbrX 原始数值 */
+    double head_ratio_a;    /* 组头 |vsA-B 分子 A */
+    double head_ratio_b;    /* 组头 |vsA-B 分母 B */
     char  tuning[6][4];
     int   tuning_valid;
     MarkDef *defs; int ndefs, defcap;
@@ -208,6 +230,13 @@ typedef struct {
     int start_col;          /* 段起始列(段内首音符列) */
     int mcols, beats, beat_type, fifths, is_minor;
     double tempo; int tempo_valid;
+    double raw_tempo;       /* 组头显式 |vbX / |vbrX 原始数值 */
+    double display_tempo;   /* 展示节拍器数值 (3/8倍数拍 |vbr 为附点四分 BPM，其余为四分 BPM) */
+    int tempo_dotted;       /* 1 = 附点四分 (♩.), 0 = 四分 (♩) */
+    int tempo_mode;         /* TYMP_TEMPO_MODE_* */
+    int head_tempo_kind;    /* TYMP_DIR_TEMPO_* */
+    double ratio_a;         /* 组头 |vsA-B 的 A */
+    double ratio_b;         /* 组头 |vsA-B 的 B */
     int measure_base;       /* 段起始作品内小节号(0 基) */
     int seg_group;
     int work;               /* 所属作品(隔离多作品时间轴) */
@@ -218,7 +247,13 @@ typedef struct {
     int col;
     int kind;        /* 1=tempo 2=words 3=dynamics 4=wedge 5=fermata */
     char text[32];
-    double tempo;
+    double tempo;           /* 规范四分音符 BPM */
+    double raw_tempo;       /* |vbX / |vbrX 原始数值 */
+    double display_tempo;   /* 展示节拍器数值 */
+    int tempo_dotted;       /* 1 = 附点四分 (♩.), 0 = 四分 (♩) */
+    int tempo_kind;         /* TYMP_DIR_TEMPO_* */
+    double ratio_a;         /* |vsA-B 的 A */
+    double ratio_b;         /* |vsA-B 的 B */
     int level;
     int work;        /* 所属作品(隔离多作品方向记号) */
     int scope;       /* 0=全局(组尾/速度/延音) 1=仅旋律/和声(组头力度) 2=指定声部行 */
@@ -299,7 +334,8 @@ int    parse_timesig_strict(const char *tok, int *out_n, int *out_d);
 int    parse_timesig_is_frac(const char *tok, int *out_n, int *out_d);
 void   parse_timesig(const char *tok, GroupState *g);
 void   parse_keyspec(const char *tok, GroupState *g);
-void   parse_tempo_mark(const char *tok, GroupState *g);
+int    parse_tempo_mark(const char *tok, GroupState *g);
+int    parse_tempo_ratio_mark(const char *tok, double *out_a, double *out_b);
 void   parse_tuning(const char *tok, GroupState *g);
 void   parse_fixed_acc(const char *tok, GroupState *g);
 int    parse_dynamic_level(const char *tok);     /* |sN / |ppp → 级别;0 = 非力度 */

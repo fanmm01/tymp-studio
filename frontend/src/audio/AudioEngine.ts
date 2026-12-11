@@ -220,17 +220,49 @@ export function computeVoiceNoteSpans(notes: readonly AstNote[]): NoteTickSpan[]
   return out;
 }
 
+export interface ActiveTempoInfo {
+  quarterBpm: number;
+  displayBpm: number;
+  tempoUnit: 'quarter' | 'dotted-quarter';
+  glyph: '♩' | '♩.';
+  label: string;
+}
+
+export function isCompoundThreeEighth(beats: number, beatType: number): boolean {
+  return beatType === 8 && beats >= 3 && beats % 3 === 0;
+}
+
+export function formatTempoNumber(bpm: number): string {
+  if (!Number.isFinite(bpm) || bpm <= 0) return '120';
+  const rounded = Math.round(bpm * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
 /**
- * Resolves the active BPM at a given column for a work using the exact same
- * explicit-segment + `|vbN` direction precedence as `buildTimeline` (including
- * backward compatibility with older servers that omit `tempoValid`).
+ * Resolves the active quarter-note BPM and display metronome unit (`♩` vs `♩.`)
+ * at a given column using the exact same precedence as `buildTimeline`.
  */
-export function getActiveTempoAt(ast: AstResponse | null | undefined, workIdx = 0, col = 0): number {
-  if (!ast) return 120;
+export function getActiveTempoInfoAt(
+  ast: AstResponse | null | undefined,
+  workIdx = 0,
+  col = 0
+): ActiveTempoInfo {
+  if (!ast) {
+    return { quarterBpm: 120, displayBpm: 120, tempoUnit: 'quarter', glyph: '♩', label: '♩=120' };
+  }
   const workSegs = (ast.timeSegs ?? []).filter((s) => s.work === workIdx);
   const segs = [...(workSegs.length ? workSegs : (ast.timeSegs ?? []))].sort((a, b) => a.startCol - b.startCol);
 
-  let bpm = segs[0]?.tempo > 0 ? segs[0].tempo : 120;
+  let quarterBpm = segs[0]?.tempo > 0 ? segs[0].tempo : 120;
+  let tempoUnit: 'quarter' | 'dotted-quarter' =
+    segs[0]?.tempoUnit === 'dotted-quarter' ? 'dotted-quarter' : 'quarter';
+  let displayBpm =
+    segs[0]?.displayTempo && segs[0].displayTempo > 0
+      ? segs[0].displayTempo
+      : tempoUnit === 'dotted-quarter'
+      ? quarterBpm / 1.5
+      : quarterBpm;
+
   let bestCol = 0;
   let prevSegTempo = -1;
   for (let idx = 0; idx < segs.length; idx++) {
@@ -241,7 +273,14 @@ export function getActiveTempoAt(ast: AstResponse | null | undefined, workIdx = 
       (s.tempoValid === undefined && s.tempo !== prevSegTempo);
     if (s.tempo > 0 && explicitTempo && s.startCol <= col && s.startCol >= bestCol) {
       bestCol = s.startCol;
-      bpm = s.tempo;
+      quarterBpm = s.tempo;
+      tempoUnit = s.tempoUnit === 'dotted-quarter' ? 'dotted-quarter' : 'quarter';
+      displayBpm =
+        s.displayTempo && s.displayTempo > 0
+          ? s.displayTempo
+          : tempoUnit === 'dotted-quarter'
+          ? quarterBpm / 1.5
+          : quarterBpm;
     }
     if (s.tempo > 0) prevSegTempo = s.tempo;
   }
@@ -250,10 +289,32 @@ export function getActiveTempoAt(ast: AstResponse | null | undefined, workIdx = 
     if (d.work !== workIdx || d.kind !== 'tempo' || !(d.tempo > 0)) continue;
     if (d.col <= col && d.col >= bestCol) {
       bestCol = d.col;
-      bpm = d.tempo;
+      quarterBpm = d.tempo;
+      tempoUnit = d.tempoUnit === 'dotted-quarter' ? 'dotted-quarter' : 'quarter';
+      displayBpm =
+        d.displayTempo && d.displayTempo > 0
+          ? d.displayTempo
+          : tempoUnit === 'dotted-quarter'
+          ? quarterBpm / 1.5
+          : quarterBpm;
     }
   }
-  return bpm;
+
+  const glyph = tempoUnit === 'dotted-quarter' ? '♩.' : '♩';
+  return {
+    quarterBpm,
+    displayBpm,
+    tempoUnit,
+    glyph,
+    label: `${glyph}=${formatTempoNumber(displayBpm)}`,
+  };
+}
+
+/**
+ * Resolves the active canonical quarter-note BPM at a given column for a work.
+ */
+export function getActiveTempoAt(ast: AstResponse | null | undefined, workIdx = 0, col = 0): number {
+  return getActiveTempoInfoAt(ast, workIdx, col).quarterBpm;
 }
 
 /**
@@ -304,7 +365,7 @@ export function buildTimeline(ast: AstResponse, workIdx = 0): {
   const cols = [...changeMap.keys()].sort((a, b) => a - b);
   const points: TempoPoint[] = [];
   let curSec = 0;
-  let curBpm = Math.max(20, Math.min(400, defaultBpm));
+  let curBpm = Math.max(5, Math.min(960, defaultBpm));
   let prevCol = 0;
 
   for (const c of cols) {
@@ -313,7 +374,7 @@ export function buildTimeline(ast: AstResponse, workIdx = 0): {
       curSec += (c - prevCol) * secPerCol;
     }
     const ch = changeMap.get(c)!;
-    if (ch.bpm && ch.bpm > 0) curBpm = Math.max(20, Math.min(400, ch.bpm));
+    if (ch.bpm && ch.bpm > 0) curBpm = Math.max(5, Math.min(960, ch.bpm));
     points.push({ col: c, sec: curSec, bpm: curBpm, accu: COLS_PER_QUARTER });
     prevCol = c;
   }

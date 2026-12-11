@@ -18,6 +18,9 @@ export interface AstTimeSeg {
   fifths: number;
   isMinor: boolean;
   tempo: number;
+  displayTempo?: number;
+  tempoUnit?: 'quarter' | 'dotted-quarter';
+  tempoMode?: 'quarter' | 'relative';
   tempoValid?: boolean;
 }
 
@@ -140,6 +143,10 @@ export interface AstDirection {
   kind: 'tempo' | 'words' | 'dynamic' | 'wedge' | 'fermata';
   level: number;
   tempo: number;
+  displayTempo?: number;
+  tempoUnit?: 'quarter' | 'dotted-quarter';
+  ratioFrom?: number;
+  ratioTo?: number;
   scope: number;
   partRow: number;
   text: string;

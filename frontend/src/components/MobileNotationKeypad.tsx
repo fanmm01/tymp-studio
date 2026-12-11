@@ -35,6 +35,14 @@ export const DYN_PRESETS = [
   '|s1', '|s3', '|s5', '|s6', '|s7', '|s8', '|s10', '|si+', '|si-', '|sr',
 ] as const;
 
+export const VS_PRESETS = [
+  '|vs1-2', '|vs2-1', '|vs2-3', '|vs3-2',
+] as const;
+
+export const TEMPO_EXPR_PRESETS = [
+  '|rit.', '|accel.', '|ve', '|vr',
+] as const;
+
 export const CHORD_SUFFIXES = [
   'maj7', 'm7', '7', 'mM7', 'dim7', 'm7b5', 'aug7', 'sus4', 'sus2', '7sus4',
   'add9', 'madd9', '6', 'm6', '6/9', '9', 'maj9', 'm9', '11', 'm11', '13',
@@ -257,6 +265,9 @@ export const MobileNotationKeypad: React.FC<Props> = ({
     if (editMode === 'aux-ins') dispatchGridAction({ kind: 'aux_pop' });
     else dispatchGridAction({ kind: 'backspace' });
   });
+  const shiftBsHold = useHoldRepeat(() => {
+    dispatchGridAction({ kind: 'backspace', shift: true });
+  });
 
   if (collapsed) {
     return (
@@ -271,6 +282,18 @@ export const MobileNotationKeypad: React.FC<Props> = ({
           <span>简谱键盘 ({editMode === 'aux-ins' ? 'AUX' : 'EDIT'})</span>
           <ChevronUp size={15} />
         </button>
+        <button
+          type="button"
+          className="mk-pill-btn"
+          data-testid="mk-collapsed-syskb-btn"
+          onClick={() => {
+            hapticTap('light');
+            dispatchGridAction({ kind: 'open_text_edit' });
+          }}
+        >
+          <Keyboard size={14} />
+          <span>唤起键盘</span>
+        </button>
       </div>
     );
   }
@@ -284,13 +307,15 @@ export const MobileNotationKeypad: React.FC<Props> = ({
     { sym: '~', label: '~', sub: '还原号' },
   ];
 
-  const panelKind: 'aux' | 'chord' | 'group_head' | 'edit' =
+  const panelKind: 'aux' | 'aux_row' | 'chord' | 'group_head' | 'edit' =
     editMode === 'aux-ins'
       ? 'aux'
       : curRowRole === 'chord'
       ? 'chord'
       : curRowRole === 'group_head'
       ? 'group_head'
+      : curRowRole === 'aux'
+      ? 'aux_row'
       : 'edit';
 
   return (
@@ -403,6 +428,16 @@ export const MobileNotationKeypad: React.FC<Props> = ({
         </button>
         <button
           type="button"
+          className="mk-util-btn mk-hold-key"
+          {...shiftBsHold}
+          aria-label="退格前移 (Shift+Backspace)"
+          title="退格前移 (Shift+Backspace)：删除左侧列并使后续前移"
+          data-testid="mk-shift-backspace"
+        >
+          ⇧⌫
+        </button>
+        <button
+          type="button"
           className="mk-util-btn"
           data-testid="mk-del"
           onClick={() => {
@@ -411,6 +446,19 @@ export const MobileNotationKeypad: React.FC<Props> = ({
           }}
         >
           Del
+        </button>
+        <button
+          type="button"
+          className="mk-util-btn mk-icon"
+          data-testid="mk-syskb-btn"
+          aria-label="唤起系统键盘自定义编辑"
+          title="唤起系统键盘，自由编辑当前行/附加行/指令"
+          onClick={() => {
+            hapticTap('light');
+            dispatchGridAction({ kind: 'open_text_edit' });
+          }}
+        >
+          <Keyboard size={16} />
         </button>
         <button
           type="button"
@@ -500,7 +548,18 @@ export const MobileNotationKeypad: React.FC<Props> = ({
               data-testid="mk-meter-btn"
               onClick={() => setShowMeterTray((v) => !v)}
             >
-              |7/8 改拍号
+              |7/8 拍号
+            </button>
+            <button
+              type="button"
+              className="mk-key mk-act"
+              data-testid="mk-tempo-btn"
+              onClick={() => {
+                hapticTap('light');
+                dispatchGridAction({ kind: 'open_text_edit', initial: '|vb', preferAux: true, title: '插入变速 (|vb / |vbr / |vs)' });
+              }}
+            >
+              |vb 变速
             </button>
             <button
               type="button"
@@ -685,8 +744,125 @@ export const MobileNotationKeypad: React.FC<Props> = ({
         </div>
       )}
 
+      {panelKind === 'aux_row' && (
+        <div className="mk-body" data-testid="mk-aux-row-panel">
+          <div className="mk-row mk-row-scroll">
+            <button
+              type="button"
+              className="mk-tray-chip highlight"
+              data-testid="mk-aux-vb-btn"
+              onClick={() => {
+                hapticTap('light');
+                dispatchGridAction({ kind: 'open_text_edit', initial: '|vb', title: '附加行速度 (|vb四分)' });
+              }}
+            >
+              |vb…
+            </button>
+            <button
+              type="button"
+              className="mk-tray-chip highlight"
+              data-testid="mk-aux-vbr-btn"
+              onClick={() => {
+                hapticTap('light');
+                dispatchGridAction({ kind: 'open_text_edit', initial: '|vbr', title: '附加行联动速度 (|vbr)' });
+              }}
+            >
+              |vbr…
+            </button>
+            {VS_PRESETS.map((vs) => (
+              <button
+                key={vs}
+                type="button"
+                className="mk-tray-chip"
+                onClick={() => {
+                  hapticTap('light');
+                  dispatchGridAction({ kind: 'insert_directive', token: vs });
+                }}
+              >
+                {vs}
+              </button>
+            ))}
+            <button
+              type="button"
+              className="mk-tray-chip"
+              onClick={() => {
+                hapticTap('light');
+                dispatchGridAction({ kind: 'open_text_edit', initial: '|vs6-4', title: '比例变速 (|vsA-B)' });
+              }}
+            >
+              |vs…
+            </button>
+            {TEMPO_EXPR_PRESETS.map((t) => (
+              <button
+                key={t}
+                type="button"
+                className="mk-tray-chip"
+                onClick={() => {
+                  hapticTap('light');
+                  dispatchGridAction({ kind: 'insert_directive', token: t });
+                }}
+              >
+                {t}
+              </button>
+            ))}
+          </div>
+          <div className="mk-row mk-row-scroll">
+            {DYN_PRESETS.map((d) => (
+              <button
+                key={d}
+                type="button"
+                className="mk-tray-chip"
+                onClick={() => {
+                  hapticTap('light');
+                  dispatchGridAction({ kind: 'insert_directive', token: d });
+                }}
+              >
+                {d}
+              </button>
+            ))}
+            <button
+              type="button"
+              className="mk-tray-chip"
+              onClick={() => dispatchGridAction({ kind: 'open_text_edit', initial: '|@[]', title: '固定变音段' })}
+            >
+              |@[…]
+            </button>
+            <button
+              type="button"
+              className="mk-tray-chip"
+              onClick={() => dispatchGridAction({ kind: 'open_text_edit', initial: '|>', title: '音区段' })}
+            >
+              |&gt;…|
+            </button>
+            <button
+              type="button"
+              className="mk-tray-chip"
+              onClick={() => dispatchGridAction({ kind: 'insert_directive', token: '|vt' })}
+            >
+              |vt
+            </button>
+          </div>
+          <div className="mk-row mk-row-aux">
+            {auxSyms.map((it) => (
+              <button
+                key={it.sym}
+                type="button"
+                className="mk-key mk-aux-key"
+                onClick={() => {
+                  hapticTap('light');
+                  dispatchGridAction({ kind: 'type', text: it.sym });
+                }}
+              >
+                <span className="mk-aux-sym">{it.label}</span>
+                <small>{it.sub}</small>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {panelKind === 'group_head' && (
-        <div className="mk-body">
+        <div className="mk-body" data-testid="mk-group-head-panel">
           <div className="mk-row mk-row-scroll">
             {METER_PRESETS.map((m) => (
               <button
@@ -699,6 +875,68 @@ export const MobileNotationKeypad: React.FC<Props> = ({
                 }}
               >
                 |{m}
+              </button>
+            ))}
+          </div>
+          <div className="mk-row mk-row-scroll">
+            {VS_PRESETS.map((vs) => (
+              <button
+                key={vs}
+                type="button"
+                className="mk-tray-chip highlight"
+                data-testid={`mk-gh-${vs.slice(1)}`}
+                onClick={() => {
+                  hapticTap('medium');
+                  dispatchGridAction({ kind: 'insert_directive', token: vs });
+                }}
+              >
+                {vs}
+              </button>
+            ))}
+            <button
+              type="button"
+              className="mk-tray-chip highlight"
+              data-testid="mk-gh-vb-custom"
+              onClick={() => {
+                hapticTap('light');
+                dispatchGridAction({ kind: 'open_text_edit', initial: '|vb', title: '组头速度 (|vb四分)' });
+              }}
+            >
+              |vb…
+            </button>
+            <button
+              type="button"
+              className="mk-tray-chip highlight"
+              data-testid="mk-gh-vbr-custom"
+              onClick={() => {
+                hapticTap('light');
+                dispatchGridAction({ kind: 'open_text_edit', initial: '|vbr', title: '组头联动速度 (|vbr)' });
+              }}
+            >
+              |vbr…
+            </button>
+            <button
+              type="button"
+              className="mk-tray-chip"
+              data-testid="mk-gh-vs-custom"
+              onClick={() => {
+                hapticTap('light');
+                dispatchGridAction({ kind: 'open_text_edit', initial: '|vs6-4', title: '比例变速 (|vsA-B)' });
+              }}
+            >
+              |vs…
+            </button>
+            {TEMPO_EXPR_PRESETS.map((t) => (
+              <button
+                key={t}
+                type="button"
+                className="mk-tray-chip"
+                onClick={() => {
+                  hapticTap('light');
+                  dispatchGridAction({ kind: 'insert_directive', token: t });
+                }}
+              >
+                {t}
               </button>
             ))}
           </div>
@@ -716,15 +954,6 @@ export const MobileNotationKeypad: React.FC<Props> = ({
                 {k}
               </button>
             ))}
-            <button
-              type="button"
-              className="mk-tray-chip highlight"
-              onClick={() => dispatchGridAction({ kind: 'insert_directive', token: '|vb120' })}
-            >
-              |vb120
-            </button>
-          </div>
-          <div className="mk-row mk-row-scroll">
             {DYN_PRESETS.map((d) => (
               <button
                 key={d}

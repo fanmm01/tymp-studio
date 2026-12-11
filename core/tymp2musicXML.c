@@ -1767,16 +1767,58 @@ static int record_direction_ex(int col, const char *tok, GroupState *gs,
         DirEv de; memset(&de, 0, sizeof(de));
         de.col = col; de.kind = 2; strcpy(de.text, "A tempo");
         de.tempo = guse->tempo > 0 ? guse->tempo : 120;
+        de.tempo_kind = TYMP_DIR_TEMPO_VR;
         de.work = work; de.scope = 0;
         dir_push(de); return 1;
     }
-    if (!strncmp(w, "vb", 2) && isdigit((unsigned char)w[2])) {
-        double b = atof(w + 2);
-        if (b > 0) {
-            if (gs && col == 0) { gs->tempo = b; gs->tempo_valid = 1; }
+    if (!strncmp(w, "vbr", 3) && isdigit((unsigned char)w[3])) {
+        char *ep = NULL;
+        double b = strtod(w + 3, &ep);
+        if (ep != w + 3 && *ep == '\0' && b > 0) {
             DirEv de; memset(&de, 0, sizeof(de));
-            de.col = col; de.kind = 1; de.tempo = b; de.work = work; de.scope = 0;
+            de.col = col; de.kind = 1;
+            de.tempo = b; de.raw_tempo = b; de.display_tempo = b;
+            de.tempo_kind = TYMP_DIR_TEMPO_VBR;
+            strncpy(de.text, w, 31);
+            de.work = work; de.scope = 0;
             dir_push(de);
+            return 1;
+        }
+    }
+    if (!strncmp(w, "vb", 2) && isdigit((unsigned char)w[2])) {
+        char *ep = NULL;
+        double b = strtod(w + 2, &ep);
+        if (ep != w + 2 && *ep == '\0' && b > 0) {
+            DirEv de; memset(&de, 0, sizeof(de));
+            de.col = col; de.kind = 1;
+            de.tempo = b; de.raw_tempo = b; de.display_tempo = b;
+            de.tempo_kind = TYMP_DIR_TEMPO_VB;
+            strncpy(de.text, w, 31);
+            de.work = work; de.scope = 0;
+            dir_push(de);
+            return 1;
+        }
+    }
+    if (w[0] == 'v' && w[1] == 's' && w[2] != '\0') {
+        double ra = 0, rb = 0;
+        int rc = parse_tempo_ratio_mark(w, &ra, &rb);
+        if (rc == 1) {
+            DirEv de; memset(&de, 0, sizeof(de));
+            de.col = col; de.kind = 1;
+            de.tempo = 0; /* 由统一时间轴演进 Pass 按前一拍规范四分 BPM 计算 */
+            de.tempo_kind = TYMP_DIR_TEMPO_VS;
+            de.ratio_a = ra; de.ratio_b = rb;
+            strncpy(de.text, w, 31);
+            de.work = work; de.scope = 0;
+            dir_push(de);
+            return 1;
+        }
+        if (rc == -1) {
+            if (g_collect_diag) {
+                char msg[160];
+                snprintf(msg, sizeof(msg), "比例变速记号 |%s 格式非法（应为 |vsA-B 且 A、B 均为正数，如 |vs6-4），已忽略", w);
+                tymp_diag_push(1, g_diag_line, col, "TEMPO_RATIO_INVALID", msg);
+            }
             return 1;
         }
     }
@@ -1903,6 +1945,29 @@ static void scan_defs_in_text(const char *s, int col_base, GroupState *gs, const
     }
 }
 
+static double round_bpm2(double v) {
+    if (!(v > 0.0)) return 120.0;
+    if (v > 100000.0) v = 100000.0;
+    return (double)((long long)(v * 100.0 + 0.5)) / 100.0;
+}
+
+static void write_metronome_direction(FILE *fp, double qbpm, double display_bpm,
+                                      int dotted, const char *ratio_text, int off_ticks) {
+    double qb = round_bpm2(qbpm > 0 ? qbpm : 120.0);
+    double db = round_bpm2(display_bpm > 0 ? display_bpm : qb);
+    fprintf(fp, "      <direction>\n        <direction-type>"
+                "<metronome><beat-unit>quarter</beat-unit>%s<per-minute>%.6g</per-minute></metronome>"
+                "</direction-type>\n",
+            dotted ? "<beat-unit-dot/>" : "", db);
+    if (ratio_text && ratio_text[0]) {
+        fprintf(fp, "        <direction-type><words>");
+        write_xml_escaped(fp, ratio_text, 0);
+        fprintf(fp, "</words></direction-type>\n");
+    }
+    if (off_ticks > 0) fprintf(fp, "        <offset>%d</offset>\n", off_ticks);
+    fprintf(fp, "        <sound tempo=\"%.6g\"/>\n      </direction>\n", qb);
+}
+
 static void write_direction_words(FILE *fp, const TimeSeg *segs, int nsegs,
                                   int m, int work, const Voice *v, int is_first_part) {
     static const char *dyn_names[10] = { "pppp", "ppp", "pp", "p", "mp", "mf", "f", "ff", "fff", "ffff" };
@@ -1917,18 +1982,16 @@ static void write_direction_words(FILE *fp, const TimeSeg *segs, int nsegs,
         if (de->kind == 1) {
             if (!is_first_part) continue;
             if (m == 0 && off == 0) continue; /* 首小节首拍已由段首 metronome 输出 */
-            fprintf(fp, "      <direction>\n        <direction-type>"
-                        "<metronome><beat-unit>quarter</beat-unit><per-minute>%.0f</per-minute></metronome>"
-                        "</direction-type>\n", de->tempo);
-            if (off > 0) fprintf(fp, "        <offset>%d</offset>\n", off * tpc);
-            fprintf(fp, "        <sound tempo=\"%.0f\"/>\n      </direction>\n", de->tempo);
+            write_metronome_direction(fp, de->tempo, de->display_tempo, de->tempo_dotted,
+                                      de->tempo_kind == TYMP_DIR_TEMPO_VS ? de->text : NULL,
+                                      off * tpc);
         } else if (de->kind == 2) {
             fprintf(fp, "      <direction>\n        <direction-type><words>");
             write_xml_escaped(fp, de->text, 0);
             fprintf(fp, "</words></direction-type>\n");
             if (off > 0) fprintf(fp, "        <offset>%d</offset>\n", off * tpc);
             if (de->tempo > 0)
-                fprintf(fp, "        <sound tempo=\"%.0f\"/>\n", de->tempo);
+                fprintf(fp, "        <sound tempo=\"%.6g\"/>\n", round_bpm2(de->tempo));
             fprintf(fp, "      </direction>\n");
         } else if (de->kind == 3 && de->level >= 1 && de->level <= 10) {
             fprintf(fp, "      <direction>\n        <direction-type><dynamics><%s/></dynamics></direction-type>\n",
@@ -3102,15 +3165,21 @@ static void report_frac_meter_diag(int line, int col, int mn, int md) {
 
 static void parse_chords_row(const char *music, int len, GroupState *gs) {
     int i = 0;
+    int meter_anchor = -1, meter_prev_end = -1;
     while (i < len) {
-        while (i < len && (music[i] == ' ' || music[i] == '\t')) i++;
+        if (music[i] == ' ' || music[i] == '\t') {
+            meter_anchor = -1; meter_prev_end = -1;
+            while (i < len && (music[i] == ' ' || music[i] == '\t')) i++;
+            continue;
+        }
         if (i >= len) break;
         int j = i;
         if (music[i] == '|' || music[i] == '\\') {
             j = i + 1;
             while (j < len && music[j] != ' ' && music[j] != '\t' && music[j] != '|' && music[j] != '\\') j++;
-            if (j == i + 1) { i = j; continue; } /* 孤立 | 或双 || */
+            if (j == i + 1) { meter_anchor = -1; meter_prev_end = -1; i = j; continue; } /* 孤立 | 或双 || */
         } else {
+            meter_anchor = -1; meter_prev_end = -1;
             while (j < len && music[j] != ' ' && music[j] != '\t' && music[j] != '|' && music[j] != '\\') j++;
         }
         char buf[64]; int n = j - i; if (n > 63) n = 63;
@@ -3119,10 +3188,17 @@ static void parse_chords_row(const char *music, int len, GroupState *gs) {
             int mn = 0, md = 0;
             if (buf[0] == '|' && parse_timesig_strict(buf + 1, &mn, &md)) {
                 meter_push(g_cur_work_dir, g_cur_group_idx, i, mn, md, g_diag_line);
+                meter_anchor = i; meter_prev_end = j;
             } else if (buf[0] == '|' && parse_timesig_is_frac(buf + 1, &mn, &md)) {
                 report_frac_meter_diag(g_diag_line, i, mn, md);
+                meter_anchor = -1; meter_prev_end = -1;
             } else {
-                record_direction(i, buf, gs);
+                int eff_col = i;
+                if (i == meter_prev_end && meter_anchor >= 0 && buf[1] == 'v' && buf[2] == 's') {
+                    eff_col = meter_anchor;
+                }
+                meter_anchor = -1; meter_prev_end = -1;
+                record_direction(eff_col, buf, gs);
             }
             i = j;
             continue;
@@ -3171,6 +3247,10 @@ static void parse_chords_row(const char *music, int len, GroupState *gs) {
 static void parse_group_head_row(const char *head, const char *music, GroupState *gs, int work,
                                  int *out_head_tempo_explicit) {
     if (out_head_tempo_explicit) *out_head_tempo_explicit = 0;
+    gs->head_tempo_kind = TYMP_DIR_TEMPO_NONE;
+    gs->head_raw_tempo = 0;
+    gs->head_ratio_a = 0;
+    gs->head_ratio_b = 0;
     const char *p = head;
     while (*p == ' ' || *p == '\t') p++;
     if (*p == '{') p++;
@@ -3188,12 +3268,27 @@ static void parse_group_head_row(const char *head, const char *music, GroupState
                 } else {
                     parse_timesig(p + 1, gs);
                 }
-            } else if (p[1] == 'v' && p[2] == 'b' && isdigit((unsigned char)p[3])) {
-                parse_tempo_mark(p, gs);
+            } else if (parse_tempo_mark(p, gs) > 0) {
                 if (out_head_tempo_explicit) *out_head_tempo_explicit = 1;
             } else {
-                /* 组头 || 之前的力度/变速/延音记号不再丢弃(力度 scope=1 仅旋律/和声) */
-                record_direction_ex(0, p, gs, work, 1, -1);
+                double ra = 0, rb = 0;
+                int rrc = parse_tempo_ratio_mark(p, &ra, &rb);
+                if (rrc == 1) {
+                    gs->head_tempo_kind = TYMP_DIR_TEMPO_VS;
+                    gs->head_raw_tempo = 0;
+                    gs->head_ratio_a = ra;
+                    gs->head_ratio_b = rb;
+                    gs->tempo_valid = 1;
+                    if (out_head_tempo_explicit) *out_head_tempo_explicit = 1;
+                } else if (rrc == -1) {
+                    if (g_collect_diag) {
+                        tymp_diag_push(1, g_diag_line, 0, "TEMPO_RATIO_INVALID",
+                                       "组头比例变速记号格式非法（应为 |vsA-B 且 A、B 均为正数，如 |vs6-4），已忽略");
+                    }
+                } else {
+                    /* 组头 || 之前的力度/变速/延音记号不再丢弃(力度 scope=1 仅旋律/和声) */
+                    record_direction_ex(0, p, gs, work, 1, -1);
+                }
             }
             p++;
             while (*p && *p != ' ' && *p != '\t' && *p != '}' && *p != '|' && *p != '\\') p++;
@@ -3225,26 +3320,43 @@ static void parse_group_head_row(const char *head, const char *music, GroupState
     /* 乐曲区(|| 之后):方向记号(力度 scope=1)+ 标记定义 + 按列把位定义 + 尖括号渐强渐弱 */
     if (music) {
         int i = 0, len = (int)strlen(music);
+        int meter_anchor = -1, meter_prev_end = -1;
         while (i < len) {
-            while (i < len && (music[i] == ' ' || music[i] == '\t')) i++;
+            if (music[i] == ' ' || music[i] == '\t') {
+                meter_anchor = -1; meter_prev_end = -1;
+                while (i < len && (music[i] == ' ' || music[i] == '\t')) i++;
+                continue;
+            }
             if (i >= len) break;
             if (music[i] == '|') {
                 if (i + 1 >= len || music[i + 1] == ' ' || music[i + 1] == '\t' || music[i + 1] == '|') {
+                    meter_anchor = -1; meter_prev_end = -1;
                     i++;
                     continue;
                 }
+                int j = i + 1;
+                while (j < len && music[j] != ' ' && music[j] != '\t' && music[j] != '|' && music[j] != '\\') j++;
                 int mn = 0, md = 0;
                 if (parse_timesig_strict(music + i + 1, &mn, &md)) {
                     meter_push(work, g_cur_group_idx, i, mn, md, g_diag_line);
+                    meter_anchor = i; meter_prev_end = j;
                 } else if (parse_timesig_is_frac(music + i + 1, &mn, &md)) {
                     report_frac_meter_diag(g_diag_line, i, mn, md);
+                    meter_anchor = -1; meter_prev_end = -1;
                 } else {
-                    record_direction_ex(i, music + i, gs, work, 1, -1);
+                    int eff_col = i;
+                    /* 紧跟换拍记号无空格连写的 |vsA-B (如 |4/4|vs6-4) 锚定至同列拍号处同步生效 */
+                    if (i == meter_prev_end && meter_anchor >= 0 &&
+                        i + 2 < len && music[i + 1] == 'v' && music[i + 2] == 's') {
+                        eff_col = meter_anchor;
+                    }
+                    meter_anchor = -1; meter_prev_end = -1;
+                    record_direction_ex(eff_col, music + i, gs, work, 1, -1);
                 }
-                i++;
-                while (i < len && music[i] != ' ' && music[i] != '\t' && music[i] != '|' && music[i] != '\\') i++;
+                i = j;
                 continue;
             }
+            meter_anchor = -1; meter_prev_end = -1;
             if (isdigit((unsigned char)music[i])) {
                 /* rule.txt §1.1a: 组头行拍号允许省略 '|' (如 《天堂漫游舞.txt》 第4行 3/4 / 4/4) */
                 int mn = 0, md = 0;
@@ -3667,6 +3779,154 @@ static void apply_harmony_hash_bracket(const char *music, const ItemList *its,
     }
 }
 
+static int cmp_int_asc(const void *a, const void *b) {
+    int ia = *(const int *)a, ib = *(const int *)b;
+    return (ia > ib) - (ia < ib);
+}
+
+/* 统一时间轴速度演进 (v1.4):
+ * - |vbX: 恒为四分音符 BPM (quarterBpm = X, mode = QUARTER)
+ * - |vbrX: 3/8 倍数拍 (3/8, 6/8, 9/8, 12/8...) 为附点四分 BPM (quarterBpm = X*1.5, display = X, dotted = 1)，
+ *          其余拍号为四分音符 BPM (quarterBpm = X, display = X, dotted = 0)，mode = RELATIVE
+ * - 纯换拍段(无 |vb/|vbr/|vs): 仅在 mode == RELATIVE 且跨 3/8 倍数拍边界时沿用原数字按新拍号重解释并置 tempo_valid = 1；
+ *          在 |vb 模式或同侧换拍下物理速度保持不变 (100% 兼容既有乐谱)
+ * - |vsA-B: 固定按四分音符时值比换算 (quarterBpm = prev_quarterBpm * B / A)，同列抑制纯换拍重解释 */
+static void resolve_timeline_tempos(TimeSeg *segs, int nsegs, DirEv *dirs, int ndirs, int nworks) {
+    for (int wk = 0; wk < nworks; wk++) {
+        int colcap = 32, ncols = 0;
+        int *cols = (int *)malloc((size_t)colcap * sizeof(int));
+        int first_seg_idx = -1;
+        for (int s = 0; s < nsegs; s++) {
+            if (segs[s].work != wk) continue;
+            if (first_seg_idx < 0) first_seg_idx = s;
+            if (ncols >= colcap) { colcap *= 2; cols = (int *)realloc(cols, (size_t)colcap * sizeof(int)); }
+            cols[ncols++] = segs[s].start_col;
+        }
+        for (int d = 0; d < ndirs; d++) {
+            if (dirs[d].work != wk) continue;
+            if (dirs[d].kind == 1 || (dirs[d].kind == 2 && dirs[d].tempo_kind == TYMP_DIR_TEMPO_VR)) {
+                if (ncols >= colcap) { colcap *= 2; cols = (int *)realloc(cols, (size_t)colcap * sizeof(int)); }
+                cols[ncols++] = dirs[d].col;
+            }
+        }
+        if (ncols == 0) { free(cols); continue; }
+        qsort(cols, (size_t)ncols, sizeof(int), cmp_int_asc);
+        int uniq = 0;
+        for (int i = 0; i < ncols; i++) {
+            if (uniq == 0 || cols[i] != cols[uniq - 1]) cols[uniq++] = cols[i];
+        }
+
+        int cur_beats = (first_seg_idx >= 0 && segs[first_seg_idx].beats > 0) ? segs[first_seg_idx].beats : 4;
+        int cur_bt = (first_seg_idx >= 0 && segs[first_seg_idx].beat_type > 0) ? segs[first_seg_idx].beat_type : 4;
+        int cur_mode = TYMP_TEMPO_MODE_QUARTER;
+        int cur_dotted = 0;
+        double cur_display = 120.0;
+        double cur_qbpm = 120.0;
+
+        for (int ci = 0; ci < uniq; ci++) {
+            int c = cols[ci];
+            int seg_last = -1;
+            int is_first_seg_col = 0;
+            for (int s = 0; s < nsegs; s++) {
+                if (segs[s].work == wk && segs[s].start_col == c) {
+                    seg_last = s;
+                    if (s == first_seg_idx) is_first_seg_col = 1;
+                }
+            }
+            if (seg_last >= 0) {
+                cur_beats = segs[seg_last].beats > 0 ? segs[seg_last].beats : cur_beats;
+                cur_bt = segs[seg_last].beat_type > 0 ? segs[seg_last].beat_type : cur_bt;
+            }
+            int new_dotted_meter = tymp_is_compound_3_8(cur_beats, cur_bt);
+
+            int has_seg_explicit = (seg_last >= 0 && segs[seg_last].head_tempo_kind != TYMP_DIR_TEMPO_NONE);
+            int has_dir_explicit = 0;
+            for (int d = 0; d < ndirs; d++) {
+                if (dirs[d].work == wk && dirs[d].col == c && dirs[d].kind == 1) {
+                    has_dir_explicit = 1;
+                    break;
+                }
+            }
+
+            if (has_seg_explicit || has_dir_explicit) {
+                if (has_seg_explicit) {
+                    TimeSeg *ts = &segs[seg_last];
+                    if (ts->head_tempo_kind == TYMP_DIR_TEMPO_VB && ts->raw_tempo > 0) {
+                        cur_mode = TYMP_TEMPO_MODE_QUARTER;
+                        cur_dotted = 0;
+                        cur_display = ts->raw_tempo;
+                        cur_qbpm = cur_display;
+                    } else if (ts->head_tempo_kind == TYMP_DIR_TEMPO_VBR && ts->raw_tempo > 0) {
+                        cur_mode = TYMP_TEMPO_MODE_RELATIVE;
+                        cur_dotted = new_dotted_meter;
+                        cur_display = ts->raw_tempo;
+                        cur_qbpm = cur_dotted ? (cur_display * 1.5) : cur_display;
+                    } else if (ts->head_tempo_kind == TYMP_DIR_TEMPO_VS && ts->ratio_a > 0 && ts->ratio_b > 0) {
+                        cur_qbpm = cur_qbpm * (ts->ratio_b / ts->ratio_a);
+                        cur_dotted = (cur_mode == TYMP_TEMPO_MODE_RELATIVE && new_dotted_meter) ? 1 : 0;
+                        cur_display = cur_dotted ? (cur_qbpm / 1.5) : cur_qbpm;
+                    }
+                    ts->tempo_valid = 1;
+                }
+                for (int d = 0; d < ndirs; d++) {
+                    DirEv *de = &dirs[d];
+                    if (de->work != wk || de->col != c || de->kind != 1) continue;
+                    if (de->tempo_kind == TYMP_DIR_TEMPO_VB && de->raw_tempo > 0) {
+                        cur_mode = TYMP_TEMPO_MODE_QUARTER;
+                        cur_dotted = 0;
+                        cur_display = de->raw_tempo;
+                        cur_qbpm = cur_display;
+                    } else if (de->tempo_kind == TYMP_DIR_TEMPO_VBR && de->raw_tempo > 0) {
+                        cur_mode = TYMP_TEMPO_MODE_RELATIVE;
+                        cur_dotted = new_dotted_meter;
+                        cur_display = de->raw_tempo;
+                        cur_qbpm = cur_dotted ? (cur_display * 1.5) : cur_display;
+                    } else if (de->tempo_kind == TYMP_DIR_TEMPO_VS && de->ratio_a > 0 && de->ratio_b > 0) {
+                        cur_qbpm = cur_qbpm * (de->ratio_b / de->ratio_a);
+                        cur_dotted = (cur_mode == TYMP_TEMPO_MODE_RELATIVE && new_dotted_meter) ? 1 : 0;
+                        cur_display = cur_dotted ? (cur_qbpm / 1.5) : cur_qbpm;
+                    } else if (de->tempo > 0) {
+                        cur_mode = TYMP_TEMPO_MODE_QUARTER;
+                        cur_dotted = 0;
+                        cur_display = de->tempo;
+                        cur_qbpm = cur_display;
+                    }
+                    de->tempo = cur_qbpm;
+                    de->display_tempo = cur_display;
+                    de->tempo_dotted = cur_dotted;
+                }
+            } else if (seg_last >= 0 && !is_first_seg_col) {
+                /* 纯换拍段: 仅 |vbr 模式下跨 3/8 倍数拍边界时沿用原数值按新拍单位解释 */
+                if (cur_mode == TYMP_TEMPO_MODE_RELATIVE && new_dotted_meter != cur_dotted) {
+                    cur_dotted = new_dotted_meter;
+                    cur_qbpm = cur_dotted ? (cur_display * 1.5) : cur_display;
+                    segs[seg_last].tempo_valid = 1;
+                }
+            }
+
+            /* 同步同列 |vr (A tempo) 为当前已解析的规范四分 BPM */
+            for (int d = 0; d < ndirs; d++) {
+                DirEv *de = &dirs[d];
+                if (de->work == wk && de->col == c && de->kind == 2 && de->tempo_kind == TYMP_DIR_TEMPO_VR) {
+                    de->tempo = cur_qbpm;
+                    de->display_tempo = cur_display;
+                    de->tempo_dotted = cur_dotted;
+                }
+            }
+            /* 回写同列所有 TimeSeg 的规范四分 BPM 与展示拍单位 */
+            for (int s = 0; s < nsegs; s++) {
+                if (segs[s].work == wk && segs[s].start_col == c) {
+                    segs[s].tempo = cur_qbpm;
+                    segs[s].display_tempo = cur_display;
+                    segs[s].tempo_dotted = cur_dotted;
+                    segs[s].tempo_mode = cur_mode;
+                }
+            }
+        }
+        free(cols);
+    }
+}
+
 static void reset_group_state_for_work(GroupState *gs) {
     for (int i = 0; i < gs->ndefs; i++) free(gs->defs[i].content);
     free(gs->defs);
@@ -3675,6 +3935,9 @@ static void reset_group_state_for_work(GroupState *gs) {
     gs->key_root = 'C'; gs->key_alter = 0; gs->fifths = 0; gs->is_minor = 0;
     gs->chord_follow = 1;
     gs->tempo = 120; gs->tempo_valid = 0;
+    gs->tempo_mode = TYMP_TEMPO_MODE_QUARTER;
+    gs->head_tempo_kind = TYMP_DIR_TEMPO_NONE;
+    gs->head_raw_tempo = 0; gs->head_ratio_a = 0; gs->head_ratio_b = 0;
     gs->tuning_valid = 0;
     gs->nvoic = 0;
     memset(gs->fixed_alter, 0, sizeof(gs->fixed_alter));
@@ -4351,7 +4614,7 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
                     if (below_blk >= 0 && it->text && !row_has_eq_at(&its[below_blk], it->col)) {
                         apply_segment(&ctx, &ctx.voices[vof[below_blk]], it->text, it->col);
                     } else if (below_blk < 0 && it->text && it->text[0]) {
-                        /* 无下方声部时的全局/声部方向记号(如在裸下附加行或末轨直接书写 |vbN / |rit. / |sN) */
+                        /* 无下方声部时的全局/声部方向记号(如在裸下附加行或末轨直接书写 |vbN / |vbrN / |vsA-B / |rit. / |sN) */
                         char bar_tok[40];
                         snprintf(bar_tok, sizeof(bar_tok), "|%.37s", it->text);
                         int dir_row = (above_blk >= 0 && vof[above_blk] >= 0) ? ctx.voices[vof[above_blk]].row_no
@@ -4561,6 +4824,7 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
                 segs = (TimeSeg *)realloc(segs, (size_t)segcap * sizeof(TimeSeg));
             }
             TimeSeg *ts = &segs[nsegs++];
+            memset(ts, 0, sizeof(*ts));
             /* 作品首段强制锚定 start_col=0，防止弱起前导空格令全曲小节线偏移 */
             if (!prev_same_work) {
                 ts->start_col = 0;
@@ -4574,6 +4838,12 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
             ts->mcols = mcols_from_meter(ts->beats, ts->beat_type);
             ts->fifths = ctx.gs.fifths; ts->is_minor = ctx.gs.is_minor;
             ts->tempo = ctx.gs.tempo;
+            ts->raw_tempo = ctx.gs.head_raw_tempo;
+            ts->display_tempo = ctx.gs.tempo;
+            ts->tempo_mode = ctx.gs.tempo_mode;
+            ts->head_tempo_kind = ctx.gs.head_tempo_kind;
+            ts->ratio_a = ctx.gs.head_ratio_a;
+            ts->ratio_b = ctx.gs.head_ratio_b;
             ts->tempo_valid = (!prev_same_work) ? ctx.gs.tempo_valid : head_tempo_explicit;
             ts->seg_group = gi;
             ts->work = g->work;
@@ -4619,6 +4889,7 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
                         segs = (TimeSeg *)realloc(segs, (size_t)segcap * sizeof(TimeSeg));
                     }
                     TimeSeg *ts = &segs[nsegs++];
+                    memset(ts, 0, sizeof(*ts));
                     ts->start_col = gm[mi].col;
                     ts->mcols = mc;
                     ts->beats = nb_m;
@@ -4626,7 +4897,11 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
                     ts->fifths = snapshot.fifths;
                     ts->is_minor = snapshot.is_minor;
                     ts->tempo = snapshot.tempo;
-                    ts->tempo_valid = 0; /* 中途换拍不重复输出冗余 <metronome> */
+                    ts->display_tempo = snapshot.display_tempo;
+                    ts->tempo_dotted = snapshot.tempo_dotted;
+                    ts->tempo_mode = snapshot.tempo_mode;
+                    ts->head_tempo_kind = TYMP_DIR_TEMPO_NONE;
+                    ts->tempo_valid = 0; /* 中途换拍不重复输出冗余 <metronome>(vbr 跨 3/8 边界时由 resolve_timeline_tempos 置 1) */
                     ts->seg_group = gi;
                     ts->work = g->work;
                     ts->accu = ac;
@@ -4654,34 +4929,8 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
             + (len + segs[s2 - 1].mcols - 1) / segs[s2 - 1].mcols;
     }
 
-    /* 同步各 TimeSeg 在 start_col 处的真实生效速度:
-     * 变拍新段(tempo_valid==0)不得把先前 |vbN 改过的速度重置回组头旧速度! */
-    for (int s2 = 0; s2 < nsegs; s2++) {
-        int wk = segs[s2].work;
-        int sc = segs[s2].start_col;
-        double eff_bpm = segs[s2].tempo > 0 ? segs[s2].tempo : 120.0;
-        int best_col = -1;
-        /* 1) 先找 <= sc 的最近一个显式设速的 TimeSeg(含作品首段) */
-        for (int s3 = 0; s3 <= s2; s3++) {
-            if (segs[s3].work != wk || segs[s3].start_col > sc) continue;
-            if ((s3 == 0 || segs[s3 - 1].work != wk || segs[s3].tempo_valid) && segs[s3].tempo > 0) {
-                if (segs[s3].start_col >= best_col) {
-                    best_col = segs[s3].start_col;
-                    eff_bpm = segs[s3].tempo;
-                }
-            }
-        }
-        /* 2) 再叠加 <= sc 的所有 |vbN 方向记号(同列 |vbN 优先于段基础速度) */
-        for (int di = 0; di < g_ndirs; di++) {
-            const DirEv *de = &g_dirs[di];
-            if (de->work != wk || de->kind != 1 || de->tempo <= 0) continue;
-            if (de->col <= sc && de->col >= best_col) {
-                best_col = de->col;
-                eff_bpm = de->tempo;
-            }
-        }
-        segs[s2].tempo = eff_bpm;
-    }
+    /* 统一时间轴速度演进: 解析 |vb / |vbr (3/8 倍数拍附点四分) / |vsA-B (比例变速) / |vbr 纯换拍重解释 */
+    resolve_timeline_tempos(segs, nsegs, g_dirs, g_ndirs, nworks);
 
     if (hook) {
         TympGroupInfo *ginfo = (TympGroupInfo *)calloc((size_t)(ngroups > 0 ? ngroups : 1), sizeof(TympGroupInfo));
@@ -5532,11 +5781,20 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
                     }
                 }
                 if (m == 0 || (is_first_part && tgs.tempo_valid && !has_dir_tempo_at_seg)) {
-                    double bpm = tgs.tempo > 0 ? tgs.tempo : 120.0;
-                    fprintf(wfp, "      <direction>\n        <direction-type>"
-                                "<metronome><beat-unit>quarter</beat-unit><per-minute>%.0f</per-minute></metronome>"
-                                "</direction-type>\n        <sound tempo=\"%.0f\"/>\n      </direction>\n",
-                            bpm, bpm);
+                    const TimeSeg *cur_ts = &wsegs_tmp[seg_idx];
+                    char ratio_lbl[32] = {0};
+                    if (cur_ts->head_tempo_kind == TYMP_DIR_TEMPO_VS && cur_ts->ratio_a > 0 && cur_ts->ratio_b > 0) {
+                        snprintf(ratio_lbl, sizeof(ratio_lbl), "vs%.6g-%.6g", cur_ts->ratio_a, cur_ts->ratio_b);
+                    } else if (m == 0) {
+                        for (int di = 0; di < g_ndirs; di++) {
+                            if (g_dirs[di].work == w && g_dirs[di].kind == 1 &&
+                                g_dirs[di].col == 0 && g_dirs[di].tempo_kind == TYMP_DIR_TEMPO_VS) {
+                                strncpy(ratio_lbl, g_dirs[di].text, sizeof(ratio_lbl) - 1);
+                            }
+                        }
+                    }
+                    write_metronome_direction(wfp, cur_ts->tempo, cur_ts->display_tempo,
+                                              cur_ts->tempo_dotted, ratio_lbl[0] ? ratio_lbl : NULL, 0);
                 }
             }
             write_direction_words(wfp, wsegs_tmp, wnsegs, m, w, v, is_first_part);
@@ -5731,11 +5989,16 @@ int tymp_emit_json_ast_stream(const TympParsedView *view, FILE *out) {
     for (int s = 0; s < view->nsegs; s++) {
         const TimeSeg *ts = &view->segs[s];
         if (s) fputc(',', out);
+        double qbpm_out = ts->tempo > 0 ? ts->tempo : 120.0;
+        double dbpm_out = ts->display_tempo > 0 ? ts->display_tempo : qbpm_out;
         fprintf(out, "{\"work\":%d,\"group\":%d,\"startCol\":%d,\"measureBase\":%d,\"mcols\":%d,"
-                     "\"beats\":%d,\"beatType\":%d,\"accu\":%d,\"fifths\":%d,\"isMinor\":%s,\"tempo\":%.3f,\"tempoValid\":%s}",
+                     "\"beats\":%d,\"beatType\":%d,\"accu\":%d,\"fifths\":%d,\"isMinor\":%s,"
+                     "\"tempo\":%.3f,\"displayTempo\":%.3f,\"tempoUnit\":\"%s\",\"tempoMode\":\"%s\",\"tempoValid\":%s}",
                 ts->work, ts->seg_group, ts->start_col, ts->measure_base, ts->mcols,
                 ts->beats, ts->beat_type, ts->accu > 0 ? ts->accu : 4, ts->fifths,
-                ts->is_minor ? "true" : "false", ts->tempo > 0 ? ts->tempo : 120.0,
+                ts->is_minor ? "true" : "false", qbpm_out, dbpm_out,
+                ts->tempo_dotted ? "dotted-quarter" : "quarter",
+                ts->tempo_mode == TYMP_TEMPO_MODE_RELATIVE ? "relative" : "quarter",
                 ts->tempo_valid ? "true" : "false");
     }
 
@@ -6074,8 +6337,13 @@ int tymp_emit_json_ast_stream(const TympParsedView *view, FILE *out) {
         if (i) fputc(',', out);
         const char *dk = de->kind == 1 ? "tempo" : de->kind == 2 ? "words" :
                          de->kind == 3 ? "dynamic" : de->kind == 4 ? "wedge" : "fermata";
-        fprintf(out, "{\"work\":%d,\"col\":%d,\"kind\":\"%s\",\"level\":%d,\"tempo\":%.3f,\"scope\":%d,\"partRow\":%d,\"text\":",
-                de->work, de->col, dk, de->level, de->tempo, de->scope, de->part_row);
+        double d_disp = de->display_tempo > 0 ? de->display_tempo : de->tempo;
+        fprintf(out, "{\"work\":%d,\"col\":%d,\"kind\":\"%s\",\"level\":%d,\"tempo\":%.3f,"
+                     "\"displayTempo\":%.3f,\"tempoUnit\":\"%s\",\"ratioFrom\":%.6g,\"ratioTo\":%.6g,"
+                     "\"scope\":%d,\"partRow\":%d,\"text\":",
+                de->work, de->col, dk, de->level, de->tempo,
+                d_disp, de->tempo_dotted ? "dotted-quarter" : "quarter",
+                de->ratio_a, de->ratio_b, de->scope, de->part_row);
         tymp_write_json_str(out, de->text);
         fputc('}', out);
     }

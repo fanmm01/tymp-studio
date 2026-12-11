@@ -19,6 +19,7 @@ export type GridAction =
   | { kind: 'open_meter_pop'; preset?: string }
   | { kind: 'insert_meter'; token: string }
   | { kind: 'open_seg_pop'; initial?: string }
+  | { kind: 'open_text_edit'; initial?: string; targetLine?: number; targetCol?: number; preferAux?: boolean; title?: string }
   | { kind: 'insert_chord'; token: string }
   | { kind: 'insert_directive'; token: string }
   | { kind: 'aux_sym'; sym: AuxSym }

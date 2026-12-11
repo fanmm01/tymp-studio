@@ -208,7 +208,11 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
       if ((w.author || '').trim() !== '') {
         parts.push(`<text x="${f1(pageW - marginR)}" y="96" text-anchor="end" class="jp-meta">${escXML(w.author)}</text>`);
       }
-      parts.push(`<text x="${f1(marginL)}" y="98" class="jp-meta" font-weight="600">${escXML(keyLabel(seg.fifths, seg.isMinor))}   ${seg.beats}/${seg.beatType}   ♩=${Math.round(seg.tempo)}</text>`);
+      const tempoGlyph = seg.tempoUnit === 'dotted-quarter' ? '♩.' : '♩';
+      const tempoDisp = seg.displayTempo && seg.displayTempo > 0 ? seg.displayTempo : seg.tempo;
+      const tempoRounded = Math.round(tempoDisp * 10) / 10;
+      const tempoStr = Number.isInteger(tempoRounded) ? String(tempoRounded) : tempoRounded.toFixed(1);
+      parts.push(`<text x="${f1(marginL)}" y="98" class="jp-meta" font-weight="600">${escXML(keyLabel(seg.fifths, seg.isMinor))}   ${seg.beats}/${seg.beatType}   ${tempoGlyph}=${tempoStr}</text>`);
       y = 122.0;
     } else {
       parts.push(`<text x="${f1(pageW / 2)}" y="34" text-anchor="middle" font-size="11" fill="#6b7280">${escXML(w.title || 'Untitled')}</text>`);

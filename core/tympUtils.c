@@ -563,12 +563,68 @@ void parse_keyspec(const char *tok, GroupState *g) {
     for (int i = 0; i < 8; i++) g->fixed_alter[i] = 0;
 }
 
-void parse_tempo_mark(const char *tok, GroupState *g) {
+/* 解析 |vbX (恒为四分音符) 或 |vbrX (3/8倍数拍为附点四分，其余为四分)。
+ * 返回: 1 = |vbX, 2 = |vbrX, 0 = 非速度记号 */
+int parse_tempo_mark(const char *tok, GroupState *g) {
+    if (!tok) return 0;
     while (*tok == '|' || *tok == '\\') tok++;
-    if (tok[0] == 'v' && tok[1] == 'b') {
-        double t = atof(tok + 2);
-        if (t > 0) { g->tempo = t; g->tempo_valid = 1; }
+    int is_rel = 0;
+    const char *nump = NULL;
+    if (tok[0] == 'v' && tok[1] == 'b' && tok[2] == 'r' && isdigit((unsigned char)tok[3])) {
+        is_rel = 1;
+        nump = tok + 3;
+    } else if (tok[0] == 'v' && tok[1] == 'b' && isdigit((unsigned char)tok[2])) {
+        is_rel = 0;
+        nump = tok + 2;
+    } else {
+        return 0;
     }
+    char *ep = NULL;
+    double t = strtod(nump, &ep);
+    if (ep == nump || t <= 0) return 0;
+    if (*ep && *ep != ' ' && *ep != '\t' && *ep != '\r' && *ep != '\n' &&
+        *ep != '|' && *ep != '\\' && *ep != '}') {
+        return 0;
+    }
+    if (g) {
+        g->tempo = t;
+        g->tempo_valid = 1;
+        g->tempo_mode = is_rel ? TYMP_TEMPO_MODE_RELATIVE : TYMP_TEMPO_MODE_QUARTER;
+        g->head_tempo_kind = is_rel ? TYMP_DIR_TEMPO_VBR : TYMP_DIR_TEMPO_VB;
+        g->head_raw_tempo = t;
+        g->head_ratio_a = 0;
+        g->head_ratio_b = 0;
+    }
+    return is_rel ? 2 : 1;
+}
+
+/* 解析 |vsA-B 比例变速记号(支持正整数与正小数，如 |vs6-4 / |vs1.5-1)。
+ * 返回: 1 = 合法, -1 = 以 vs 开头但参数非法, 0 = 非 vs 记号 */
+int parse_tempo_ratio_mark(const char *tok, double *out_a, double *out_b) {
+    if (!tok) return 0;
+    while (*tok == '|' || *tok == '\\') tok++;
+    if (!(tok[0] == 'v' && tok[1] == 's')) return 0;
+    char w[32]; int wn = 0;
+    while (tok[wn] && tok[wn] != ' ' && tok[wn] != '\t' && tok[wn] != '\r' &&
+           tok[wn] != '\n' && tok[wn] != '|' && tok[wn] != '\\' && tok[wn] != '}' && wn < 31) {
+        w[wn] = tok[wn]; wn++;
+    }
+    w[wn] = '\0';
+    if (wn <= 2) return 0;
+    const char *p = w + 2;
+    if (!isdigit((unsigned char)*p) && *p != '-' && *p != '.') return 0;
+    char *ep1 = NULL;
+    double a = strtod(p, &ep1);
+    if (ep1 == p || *ep1 != '-') return -1;
+    const char *p2 = ep1 + 1;
+    if (!*p2) return -1;
+    char *ep2 = NULL;
+    double b = strtod(p2, &ep2);
+    if (ep2 == p2 || *ep2 != '\0') return -1;
+    if (!(a > 0.0) || !(b > 0.0) || a > 1000.0 || b > 1000.0) return -1;
+    if (out_a) *out_a = a;
+    if (out_b) *out_b = b;
+    return 1;
 }
 
 /* |s1..|s10 / |pppp..|ffff / |mp / |mf → 十级力度(1..10);0 = 非力度记号

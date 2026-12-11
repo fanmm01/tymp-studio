@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { isWailsDesktop } from '../api/client';
 import type { AstNote, AstResponse, AstVoice, SparseLyricDraft } from '../api/types';
-import { audioEngine, computeVoiceNoteSpans, getActiveTempoAt, type NoteTickSpan } from '../audio/AudioEngine';
+import { audioEngine, computeVoiceNoteSpans, formatTempoNumber, getActiveTempoInfoAt, type NoteTickSpan } from '../audio/AudioEngine';
+import { buildRowTextEditTx, findTokenSpanAtCol } from '../editor/rowTextEdit';
 import { AutocompletePopup } from '../components/AutocompletePopup';
 import { LyricPill, type LyricPillState } from '../components/LyricPill';
 import {
@@ -48,6 +49,7 @@ import {
   detectHeadWidth,
   musicOfLine,
   splitDocLines,
+  splitHeadMusic,
   type DocOp,
   type Transaction,
 } from '../editor/documentModel';
@@ -313,6 +315,19 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
   const [acState, setAcState] = useState<{ items: CompletionItem[]; idx: number; x: number; y: number } | null>(null);
   const [segPop, setSegPop] = useState<{ voiceLine: number; col: number; x: number; y: number; text: string } | null>(null);
   const [meterPop, setMeterPop] = useState<{ headLine: number; col: number; x: number; y: number; text: string } | null>(null);
+  const [textEditPop, setTextEditPop] = useState<{
+    line: number;
+    col: number;
+    text: string;
+    replaceSpan: [number, number] | null;
+    preferAux: boolean;
+    voiceLine?: number;
+    title: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const textEditInputRef = useRef<HTMLInputElement>(null);
+  const lastTouchTapRef = useRef<{ line: number; col: number; ts: number }>({ line: -1, col: -1, ts: 0 });
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; line: number; col: number; voice?: AstVoice } | null>(null);
 
   const dragSelRef = useRef<{
@@ -1955,10 +1970,16 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
       if (d.col < visStartCol - 4 || d.col > visEndCol) continue;
       if (d.kind === 'tempo' && d.tempo > 0) {
         const dx = GUTTER_W + d.col * colWidth - scrollX;
+        const glyph = d.tempoUnit === 'dotted-quarter' ? '♩.' : '♩';
+        const disp = d.displayTempo && d.displayTempo > 0 ? d.displayTempo : d.tempo;
+        const label =
+          d.ratioFrom && d.ratioTo
+            ? `${d.text || `vs${d.ratioFrom}-${d.ratioTo}`}·${glyph}${formatTempoNumber(disp)}`
+            : `${glyph}=${formatTempoNumber(disp)}`;
         ctx.fillStyle = modeAux;
         ctx.font = `700 9.5px ${fontMono}`;
         ctx.textAlign = 'left';
-        ctx.fillText(`♩=${Math.round(d.tempo)}`, dx + 28, 15);
+        ctx.fillText(label, dx + 28, 15);
       }
     }
 
@@ -2191,7 +2212,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     ctx.stroke();
 
     const curCornerSeg = getActiveTimeSeg(ast, rulerWorkIdx, caret.col);
-    const cornerBpm = getActiveTempoAt(ast, rulerWorkIdx, caret.col);
+    const cornerTempo = getActiveTempoInfoAt(ast, rulerWorkIdx, caret.col);
     ctx.fillStyle = txtSec;
     ctx.font = `700 10.5px ${fontMono}`;
     ctx.textAlign = 'left';
@@ -2199,7 +2220,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     const keyTxt = curCornerSeg
       ? GUTTER_W <= 90
         ? `${curCornerSeg.beats}/${curCornerSeg.beatType}`
-        : `${curCornerSeg.beats}/${curCornerSeg.beatType} · ♩${Math.round(cornerBpm)}`
+        : `${curCornerSeg.beats}/${curCornerSeg.beatType} · ${cornerTempo.glyph}${formatTempoNumber(cornerTempo.displayBpm)}`
       : '4/4';
     ctx.fillText(keyTxt, GUTTER_W <= 90 ? 6 : 10, RULER_H * 0.5);
     ctx.fillStyle = editMode === 'aux-ins' ? modeAux : accent;
@@ -2386,6 +2407,106 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     [caret.line, colWidth, layout.strips, scrollX, scrollY, GUTTER_W]
   );
 
+  const openTextEditAt = useCallback(
+    (opts?: { initial?: string; targetLine?: number; targetCol?: number; preferAux?: boolean; title?: string }) => {
+      const st = useStudioStore.getState();
+      const curAst = st.ast;
+      if (!curAst) return;
+      const line = opts?.targetLine ?? st.caret.line;
+      const col = opts?.targetCol ?? st.caret.col;
+      const rowInfo = curAst.rows.find((r) => r.line === line);
+      const role = rowInfo?.role ?? 'numeric';
+      const activeV =
+        curAst.voices.find(
+          (v) =>
+            v.line === line ||
+            v.auxAboveLines.includes(line) ||
+            v.auxBelowLines.includes(line) ||
+            v.lyricLines.includes(line)
+        ) ?? curAst.voices[0];
+
+      const linesArr = splitDocLines(st.content).lines;
+      const sp = splitHeadMusic(linesArr[line - 1] ?? '');
+      const music = sp.hasBar ? sp.music : '';
+      const preferAux = Boolean(opts?.preferAux && role === 'numeric' && activeV);
+      const existing = !preferAux && opts?.initial === undefined ? findTokenSpanAtCol(music, col) : null;
+      const roleLabel =
+        role === 'aux'
+          ? '附加行'
+          : role === 'group_head'
+          ? '组头'
+          : role === 'group_tail'
+          ? '组尾'
+          : role === 'chord'
+          ? '和弦'
+          : preferAux
+          ? '上方附加行'
+          : '谱面';
+
+      const pos = getCaretScreenPos(line, col, false);
+      setAcState(null);
+      setSegPop(null);
+      setMeterPop(null);
+      setCtxMenu(null);
+      setTextEditPop({
+        line,
+        col: existing ? existing.start : col,
+        text: opts?.initial !== undefined ? opts.initial : existing ? existing.text : '',
+        replaceSpan: existing ? [existing.start, existing.end] : null,
+        preferAux,
+        voiceLine: activeV?.line,
+        title: opts?.title || `${roleLabel} L${line}:C${existing ? existing.start : col}`,
+        x: pos.x,
+        y: pos.y - 44,
+      });
+      window.requestAnimationFrame(() => {
+        const inp = textEditInputRef.current;
+        if (inp) {
+          inp.focus();
+          const len = inp.value.length;
+          try {
+            inp.setSelectionRange(len, len);
+          } catch {
+            /* ignore */
+          }
+        }
+      });
+    },
+    [getCaretScreenPos]
+  );
+
+  const commitTextEditPop = useCallback(async () => {
+    if (!textEditPop || !ast) return;
+    const pop = textEditPop;
+    setTextEditPop(null);
+    const trimmed = pop.text.trim();
+    if (!trimmed && !pop.replaceSpan) {
+      focusGrid();
+      return;
+    }
+    const st = useStudioStore.getState();
+    const curAst = st.ast;
+    if (!curAst) return;
+
+    if (pop.preferAux && pop.voiceLine !== undefined && trimmed) {
+      const tx = buildAuxSegmentTx(st.content, pop.voiceLine, pop.col, trimmed, curAst);
+      await commitTransaction(tx);
+      ensureCaretVisible(pop.voiceLine, pop.col);
+      focusGrid();
+      return;
+    }
+
+    const hw = curAst.headWidth > 0 ? curAst.headWidth : detectHeadWidth(splitDocLines(st.content).lines);
+    const { tx, nextCol } = buildRowTextEditTx(st.content, pop.line, pop.col, pop.text, {
+      replaceSpan: pop.replaceSpan,
+      headWidth: hw,
+      prevCaret: st.caret,
+    });
+    await commitTransaction(tx);
+    ensureCaretVisible(pop.line, nextCol);
+    focusGrid();
+  }, [ast, commitTransaction, ensureCaretVisible, focusGrid, textEditPop]);
+
   // Keep live scroll mirror for momentum & pinch gesture math
   scrollRef.current = { x: scrollX, y: scrollY };
 
@@ -2403,6 +2524,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     hitTest: typeof hitTest;
     commitInlineLyric: typeof commitInlineLyric;
     openInlineLyricAt: typeof openInlineLyricAt;
+    openTextEditAt: typeof openTextEditAt;
     focusGrid: typeof focusGrid;
     navLines: number[];
     layout: typeof layout;
@@ -2415,6 +2537,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     hitTest,
     commitInlineLyric,
     openInlineLyricAt,
+    openTextEditAt,
     focusGrid,
     navLines,
     layout,
@@ -2428,6 +2551,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     hitTest,
     commitInlineLyric,
     openInlineLyricAt,
+    openTextEditAt,
     focusGrid,
     navLines,
     layout,
@@ -2493,9 +2617,25 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           setAcState(null);
           setSegPop(null);
           setMeterPop(null);
+          setTextEditPop(null);
           lastTypedNoteRef.current = null;
           const st = useStudioStore.getState();
           const target = { line: hit.line, col: hit.col };
+
+          // Double-tap on aux / group_head / group_tail / chord opens custom text/directive keyboard editor
+          const nowTs = performance.now();
+          const prevTap = lastTouchTapRef.current;
+          const isEditableTextZone =
+            hit.zone === 'aux' ||
+            hit.zone === 'group_head' ||
+            hit.zone === 'chord';
+          const isDoubleTap =
+            mode === 'normal' &&
+            isEditableTextZone &&
+            prevTap.line === hit.line &&
+            Math.abs(prevTap.col - hit.col) <= 2 &&
+            nowTs - prevTap.ts < 340;
+          lastTouchTapRef.current = { line: hit.line, col: hit.col, ts: nowTs };
 
           if (mode === 'add') {
             hapticTap('light');
@@ -2510,6 +2650,11 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
             setCaret(target);
             clearSelections();
             setSelectionAnchor(target);
+            if (isDoubleTap) {
+              hapticTap('light');
+              cur.openTextEditAt({ targetLine: hit.line, targetCol: hit.col });
+              return;
+            }
           }
 
           if (hit.zone === 'voice' && hit.voice && cur.typingAudition) {
@@ -4093,6 +4238,16 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           setSegPop({ voiceLine: activeV.line, col: curCaret.col, x: pos.x, y: pos.y - 38, text: action.initial ?? '|@[' });
           break;
         }
+        case 'open_text_edit': {
+          openTextEditAt({
+            initial: action.initial,
+            targetLine: action.targetLine,
+            targetCol: action.targetCol,
+            preferAux: action.preferAux,
+            title: action.title,
+          });
+          break;
+        }
         case 'insert_chord':
         case 'insert_directive': {
           const tok = action.token + (action.kind === 'insert_chord' ? ' ' : ' ');
@@ -4133,6 +4288,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     onChangeTouchSelectMode,
     openInlineLyricAt,
     openLyricPillAt,
+    openTextEditAt,
     setLoopRange,
     showToast,
   ]);
@@ -4493,6 +4649,17 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         const vv = getVisualViewportBounds();
         const left = isPhone ? 8 : Math.max(12, Math.min(vv.width - 260, segPop.x));
         const top = isPhone ? Math.max(vv.offsetTop + 52, vv.offsetTop + vv.height - 64) : Math.max(vv.offsetTop + 54, Math.min(vv.offsetTop + vv.height - 64, segPop.y));
+        const submitSeg = async () => {
+          if (!segPop.text.trim()) {
+            setSegPop(null);
+            focusGrid();
+            return;
+          }
+          const tx = buildAuxSegmentTx(content, segPop.voiceLine, segPop.col, segPop.text.trim(), ast);
+          setSegPop(null);
+          await commitTransaction(tx);
+          focusGrid();
+        };
         return (
         <div
           className="lyric-pill"
@@ -4503,21 +4670,27 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           <span className="lyric-pill-tag">机动段</span>
           <input
             autoFocus
+            inputMode="text"
             value={segPop.text}
             placeholder="|@[3-6-] 或 |>5|"
             onChange={(e) => setSegPop({ ...segPop, text: e.target.value })}
             onKeyDown={async (e) => {
+              e.stopPropagation();
               if (e.key === 'Escape') {
                 setSegPop(null);
-                imeInputRef.current?.focus();
-              } else if (e.key === 'Enter' && segPop.text.trim()) {
-                const tx = buildAuxSegmentTx(content, segPop.voiceLine, segPop.col, segPop.text.trim(), ast);
-                setSegPop(null);
-                await commitTransaction(tx);
-                imeInputRef.current?.focus();
+                focusGrid();
+              } else if (e.key === 'Enter') {
+                e.preventDefault();
+                await submitSeg();
               }
             }}
           />
+          <button type="button" className="btn btn-sm btn-primary" style={{ height: 26, padding: '0 8px' }} onClick={() => void submitSeg()}>
+            ✓
+          </button>
+          <button type="button" className="btn btn-sm btn-ghost-border" style={{ height: 26, padding: '0 6px' }} onClick={() => { setSegPop(null); focusGrid(); }}>
+            ✕
+          </button>
         </div>
         );
       })()}
@@ -4527,6 +4700,32 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         const vv = getVisualViewportBounds();
         const left = isPhone ? 8 : Math.max(12, Math.min(vv.width - 260, meterPop.x));
         const top = isPhone ? Math.max(vv.offsetTop + 52, vv.offsetTop + vv.height - 64) : Math.max(vv.offsetTop + 54, Math.min(vv.offsetTop + vv.height - 64, meterPop.y));
+        const submitMeter = async () => {
+          const raw = meterPop.text.trim();
+          const norm = raw.startsWith('|') ? raw : `|${raw}`;
+          const mMatch = /^\|([1-9]|[1-5]\d|6[0-4])\/(1|2|4|8|16|32)$/.exec(norm);
+          if (!mMatch) {
+            showToast('拍号格式应为 |分子/分母（分母支持 1/2/4/8/16/32，如 |7/8）', 'warn');
+            return;
+          }
+          const mNum = Number(mMatch[1]);
+          const mDen = Number(mMatch[2]);
+          if ((16 * mNum) % mDen !== 0) {
+            showToast(`拍号 ${mNum}/${mDen} 每小节为 ${(16 * mNum) / mDen} 列，无法对齐 1/16 整数列网格（如 |6/32 合法，|5/32 非法）`, 'warn');
+            return;
+          }
+          const hw = ast.headWidth > 0 ? ast.headWidth : detectHeadWidth(docLines);
+          const tok = norm;
+          setMeterPop(null);
+          await commitTransaction({
+            label: `在 C${meterPop.col} 插入拍号 ${tok}`,
+            ops: [{ kind: 'splice_music', line: meterPop.headLine, start: meterPop.col, deleteCount: tok.length, insert: tok, headWidth: hw }],
+            prevCaret: caret,
+            nextCaret: caret,
+          });
+          showToast(`已在组头 L${meterPop.headLine}:C${meterPop.col} 写入 ${tok}`, 'success');
+          focusGrid();
+        };
         return (
         <div
           className="lyric-pill"
@@ -4537,6 +4736,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           <span className="lyric-pill-tag">改拍号</span>
           <input
             autoFocus
+            inputMode="text"
             value={meterPop.text}
             placeholder="|7/8"
             onChange={(e) => setMeterPop({ ...meterPop, text: e.target.value })}
@@ -4546,34 +4746,133 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
                 setMeterPop(null);
                 focusGrid();
               } else if (e.key === 'Enter') {
-                const raw = meterPop.text.trim();
-                const norm = raw.startsWith('|') ? raw : `|${raw}`;
-                const mMatch = /^\|([1-9]|[1-5]\d|6[0-4])\/(1|2|4|8|16|32)$/.exec(norm);
-                if (!mMatch) {
-                  showToast('拍号格式应为 |分子/分母（分母支持 1/2/4/8/16/32，如 |7/8）', 'warn');
-                  return;
-                }
-                const mNum = Number(mMatch[1]);
-                const mDen = Number(mMatch[2]);
-                if ((16 * mNum) % mDen !== 0) {
-                  showToast(`拍号 ${mNum}/${mDen} 每小节为 ${(16 * mNum) / mDen} 列，无法对齐 1/16 整数列网格（如 |6/32 合法，|5/32 非法）`, 'warn');
-                  return;
-                }
-                const hw = ast.headWidth > 0 ? ast.headWidth : detectHeadWidth(docLines);
-                const tok = norm;
-                setMeterPop(null);
-                await commitTransaction({
-                  label: `在 C${meterPop.col} 插入拍号 ${tok}`,
-                  ops: [{ kind: 'splice_music', line: meterPop.headLine, start: meterPop.col, deleteCount: tok.length, insert: tok, headWidth: hw }],
-                  prevCaret: caret,
-                  nextCaret: caret,
-                });
-                showToast(`已在组头 L${meterPop.headLine}:C${meterPop.col} 写入 ${tok}`, 'success');
-                focusGrid();
+                e.preventDefault();
+                await submitMeter();
               }
             }}
           />
+          <button type="button" className="btn btn-sm btn-primary" style={{ height: 26, padding: '0 8px' }} onClick={() => void submitMeter()}>
+            ✓
+          </button>
+          <button type="button" className="btn btn-sm btn-ghost-border" style={{ height: 26, padding: '0 6px' }} onClick={() => { setMeterPop(null); focusGrid(); }}>
+            ✕
+          </button>
         </div>
+        );
+      })()}
+
+      {/* Custom Free-Text & Directive Editor Bar (summons Android/iOS soft keyboard on aux/header/chord/any row) */}
+      {textEditPop && ast && (() => {
+        const vv = getVisualViewportBounds();
+        const barW = isPhone ? Math.max(240, vv.width - 16) : Math.min(460, Math.max(300, vv.width - 24));
+        const left = isPhone ? 8 : Math.max(12, Math.min(vv.width - barW - 12, textEditPop.x));
+        const top = isPhone
+          ? Math.max(vv.offsetTop + 48, vv.offsetTop + vv.height - 96)
+          : Math.max(vv.offsetTop + 52, Math.min(vv.offsetTop + vv.height - 104, textEditPop.y));
+        const quickChips = ['|vb', '|vbr', '|vs1-2', '|vs2-1', '|vs2-3', '|vs3-2', '|vs6-4', '|rit.', '|accel.', '|ve', '|vr', '|s7', '|mf', '|6/8', '|4/4', '|=C', '|@[]'];
+        return (
+          <div
+            data-tymp-overlay="1"
+            data-testid="custom-text-edit-bar"
+            className="floating-pop"
+            style={{
+              position: 'fixed',
+              left,
+              top,
+              width: barW,
+              zIndex: 80,
+              padding: '8px 10px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 6,
+            }}
+            onMouseDown={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span className="lyric-pill-tag" style={{ flexShrink: 0 }}>{textEditPop.title}</span>
+              <input
+                ref={textEditInputRef}
+                data-testid="custom-text-edit-input"
+                type="text"
+                inputMode="text"
+                autoFocus
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
+                value={textEditPop.text}
+                placeholder="输入 |vb120 / |vbr100 / |vs6-4 / |mf / 任意文本…"
+                onChange={(e) => setTextEditPop((prev) => (prev ? { ...prev, text: e.target.value } : null))}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setTextEditPop(null);
+                    focusGrid();
+                  } else if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void commitTextEditPop();
+                  }
+                }}
+                style={{
+                  flex: 1,
+                  minWidth: 100,
+                  height: 32,
+                  padding: '0 8px',
+                  borderRadius: 6,
+                  border: '1px solid var(--accent-border)',
+                  background: 'var(--bg-input)',
+                  color: 'var(--text-primary)',
+                  fontFamily: 'var(--font-mono)',
+                  fontSize: 13,
+                  outline: 'none',
+                }}
+              />
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                data-testid="custom-text-edit-confirm"
+                style={{ height: 32, padding: '0 10px', flexShrink: 0 }}
+                onClick={() => void commitTextEditPop()}
+              >
+                ✓
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost-border"
+                data-testid="custom-text-edit-cancel"
+                style={{ height: 32, padding: '0 8px', flexShrink: 0 }}
+                onClick={() => {
+                  setTextEditPop(null);
+                  focusGrid();
+                }}
+              >
+                ✕
+              </button>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4, overflowX: 'auto', paddingBottom: 1 }}>
+              {quickChips.map((chip) => (
+                <button
+                  key={chip}
+                  type="button"
+                  className="mk-tray-chip"
+                  style={{ minHeight: 26, padding: '0 7px', fontSize: 11 }}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    setTextEditPop((prev) => {
+                      if (!prev) return null;
+                      const next = prev.text ? `${prev.text}${chip}` : chip;
+                      return { ...prev, text: next };
+                    });
+                    window.requestAnimationFrame(() => textEditInputRef.current?.focus());
+                  }}
+                >
+                  {chip}
+                </button>
+              ))}
+            </div>
+          </div>
         );
       })()}
 
@@ -4758,6 +5057,30 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
               <span className="ac-detail">Ctrl+L</span>
             </div>
           )}
+          <div
+            className="ac-item"
+            onClick={() => {
+              const targetLine = ctxMenu.line;
+              const targetCol = ctxMenu.col;
+              setCtxMenu(null);
+              openTextEditAt({ targetLine, targetCol });
+            }}
+          >
+            <span>⌨ 唤起键盘自定义编辑</span>
+            <span className="ac-detail">文本/指令</span>
+          </div>
+          <div
+            className="ac-item"
+            onClick={() => {
+              const targetLine = ctxMenu.line;
+              const targetCol = ctxMenu.col;
+              setCtxMenu(null);
+              openTextEditAt({ targetLine, targetCol, initial: '|vb', preferAux: true, title: '插入变速 (|vb / |vbr / |vs)' });
+            }}
+          >
+            <span>⏱ 在此列插入变速</span>
+            <span className="ac-detail">|vb / |vbr / |vs</span>
+          </div>
           <div
             className="ac-item"
             onClick={() => {

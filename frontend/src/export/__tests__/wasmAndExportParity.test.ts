@@ -7,6 +7,7 @@ import type { AstResponse } from '../../api/types';
 import { parsePairingString } from '../../api/serverProfiles';
 import { LocalWorkspaceStore } from '../../storage/opfsStore';
 import { renderJianpuSVG } from '../jianpuSvg';
+import { buildTimeline, getActiveTempoInfoAt } from '../../audio/AudioEngine';
 import { buildSmfFromAst } from '../smfBuilder';
 
 interface WasmMod {
@@ -607,6 +608,134 @@ describe('Pure C99 WASM core parity, memory leak check & TS exporters', () => {
         const nativeRaw = execFileSync(nativeXmlExe, ['-json-ast', tmp, '-'], { maxBuffer: 8 * 1024 * 1024 });
         const nativeAst = JSON.parse(nativeRaw.toString('utf8')) as AstResponse;
         expect(wasmAst.voices).toEqual(nativeAst.voices);
+      } finally {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      }
+    }
+  });
+
+  it('v1.4.0: keeps |vb quarter-fixed, resolves |vbr compound 3/8 dotted-quarter + A2 re-interpretation, and |vsA-B ratios across WASM/native/MusicXML/SVP/SMF/Jianpu', async () => {
+    const m = await loadWasm();
+    const padTo = (base: string, items: Array<[number, string]>): string => {
+      const arr = base.split('');
+      for (const [col, tok] of items) {
+        while (arr.length < col + tok.length) arr.push(' ');
+        for (let i = 0; i < tok.length; i++) arr[col + i] = tok[i];
+      }
+      return arr.join('');
+    };
+
+    // Part 1: 6/8 |vbr100 (qBPM=150, ♩.=100)
+    //  -> C12 plain |4/4 (A2: ♩=100, qBPM=100, tempoValid=true)
+    //  -> C28 |vs6-4 (qBPM=100*4/6=66.667, ♩=66.7)
+    //  -> C44 |vs3-2 (qBPM=66.667*2/3? No: 3 before = 2 after -> *2/3 = 44.444; test |vs2-3 -> *3/2 = 100!)
+    //  -> C60 plain |6/8 (A2: still in vbr mode -> ♩.=100, qBPM=150, tempoValid=true)
+    //  -> C72 contiguous |4/4|vs6-4 (explicit |vs6-4 suppresses A2 -> 150*4/6 = 100 at col 72!)
+    //  -> C88 |vb120 then C104 |6/8 (legacy |vb mode stays qBPM=120, tempoUnit='quarter', tempoValid=false!)
+    //  -> C116 invalid |vs0-4 (emits TEMPO_RATIO_INVALID diagnostic)
+    const headMusic = padTo('', [
+      [12, '|4/4'],
+      [28, '|vs6-4'],
+      [44, '|vs2-3'],
+      [60, '|6/8'],
+      [72, '|4/4|vs6-4'],
+      [88, '|vb120'],
+      [104, '|6/8'],
+      [116, '|vs0-4'],
+    ]);
+    const voiceMusic = padTo('', [
+      [0, '1   2   3   '],
+      [12, '4   5   6   7   '],
+      [28, '1   2   3   4   '],
+      [44, '5   6   7   1   '],
+      [60, '2   3   4   '],
+      [72, '5   6   7   1   '],
+      [88, '2   3   4   5   '],
+      [104, '6   7   1   '],
+      [116, '2   3   4   '],
+    ]);
+
+    const score = [
+      'V14 Tempo Spec by Tester',
+      `{ |6/8 |=C |vbr100 }||${headMusic}`,
+      `>4                  ||${voiceMusic}`,
+      '}||',
+      '',
+    ].join('\n');
+
+    const wasmAst = wasmParseAst(m, score);
+    expect(wasmAst.timeSegs.map((s) => [s.startCol, s.beats, s.beatType, Math.round(s.tempo * 100) / 100, Math.round((s.displayTempo ?? s.tempo) * 100) / 100, s.tempoUnit, s.tempoValid])).toEqual([
+      [0, 6, 8, 150, 100, 'dotted-quarter', true],
+      [12, 4, 4, 100, 100, 'quarter', true],
+      [60, 6, 8, 150, 100, 'dotted-quarter', true],
+      [72, 4, 4, 100, 100, 'quarter', false],
+      [104, 6, 8, 120, 120, 'quarter', false],
+    ]);
+
+    // Verify |vs6-4@28, |vs2-3@44, |vs6-4@72, |vb120@88 directions
+    const tempoDirs = wasmAst.directions.filter((d) => d.kind === 'tempo');
+    const at28 = tempoDirs.find((d) => d.col === 28);
+    const at44 = tempoDirs.find((d) => d.col === 44);
+    const at72 = tempoDirs.find((d) => d.col === 72);
+    const at88 = tempoDirs.find((d) => d.col === 88);
+    expect(at28?.tempo).toBeCloseTo(66.667, 2);
+    expect(at28?.ratioFrom).toBe(6);
+    expect(at28?.ratioTo).toBe(4);
+    expect(at44?.tempo).toBeCloseTo(100, 2);
+    expect(at72?.tempo).toBeCloseTo(100, 2); // contiguous |4/4|vs6-4 anchored at col 72!
+    expect(at88?.tempo).toBe(120);
+    expect(at88?.tempoUnit).toBe('quarter');
+    expect(wasmAst.diagnostics.some((d) => d.code === 'TEMPO_RATIO_INVALID')).toBe(true);
+
+    // Verify AudioEngine & Jianpu display helpers
+    expect(getActiveTempoInfoAt(wasmAst, 0, 0).label).toBe('♩.=100');
+    expect(getActiveTempoInfoAt(wasmAst, 0, 12).label).toBe('♩=100');
+    expect(getActiveTempoInfoAt(wasmAst, 0, 28).quarterBpm).toBeCloseTo(66.667, 2);
+    expect(getActiveTempoInfoAt(wasmAst, 0, 104).label).toBe('♩=120');
+    const tl = buildTimeline(wasmAst, 0);
+    // Cols 0..12 (3 quarters) at 150 qBPM = 1.2s; Cols 12..28 (4 quarters) at 100 qBPM = 2.4s -> col 28 = 3.6s!
+    expect(tl.colToSec(12)).toBeCloseTo(1.2, 4);
+    expect(tl.colToSec(28)).toBeCloseTo(3.6, 4);
+
+    const jp = renderJianpuSVG(wasmAst, { workIdx: 0, measuresPerRow: 4, showChords: false, showLyrics: false });
+    expect(jp.pages.length).toBeGreaterThanOrEqual(1);
+    expect(jp.pages[0]).toContain('♩.=100');
+
+    // Verify MusicXML dotted-quarter <beat-unit-dot/> + <sound tempo="150"/> AND lossless MusicXML -> .tymp |vbr roundtrip!
+    const outLen = m._malloc(4);
+    const inp = allocStr(m, score);
+    try {
+      const xp = m._tymp_wasm_export_musicxml(inp.ptr, inp.len, 0, 0, 0, outLen);
+      const xml = dec.decode(takeBuf(m, xp, outLen));
+      expect(xml).toContain('<beat-unit>quarter</beat-unit><beat-unit-dot/><per-minute>100</per-minute>');
+      expect(xml).toContain('<sound tempo="150"/>');
+      expect(xml).toContain('<words>vs6-4</words>');
+
+      // Roundtrip MusicXML import preserves |vbr100 on compound 6/8 dotted-quarter metronome
+      const xmlInp = allocStr(m, xml);
+      const emptyParts = allocStr(m, '');
+      try {
+        const ip = m._tymp_wasm_import_musicxml(xmlInp.ptr, xmlInp.len, emptyParts.ptr, outLen);
+        const reTymp = dec.decode(takeBuf(m, ip, outLen));
+        expect(reTymp).toContain('|vbr100.000');
+      } finally {
+        m._free(xmlInp.ptr);
+        m._free(emptyParts.ptr);
+      }
+    } finally {
+      m._free(inp.ptr);
+      m._free(outLen);
+    }
+
+    // Verify native C core exact parity
+    if (fs.existsSync(nativeXmlExe)) {
+      const tmp = path.join(repoRoot, 'frontend', '.tmp_v14_tempo_parity.tymp');
+      fs.writeFileSync(tmp, score, 'utf8');
+      try {
+        const nativeRaw = execFileSync(nativeXmlExe, ['-json-ast', tmp, '-'], { maxBuffer: 8 * 1024 * 1024 });
+        const nativeAst = JSON.parse(nativeRaw.toString('utf8')) as AstResponse;
+        expect(wasmAst.timeSegs).toEqual(nativeAst.timeSegs);
+        expect(wasmAst.directions).toEqual(nativeAst.directions);
       } finally {
         if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
       }

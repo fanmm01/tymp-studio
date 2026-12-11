@@ -161,6 +161,7 @@ typedef struct {
     char   id[48], name[128];
     int    beats, beat_type, fifths, is_minor;
     int    has_init_time, has_init_key, has_init_tempo;
+    int    init_tempo_dotted;
     int    divisions;
     double tempo;
     RawEv *ev; int n, cap;
@@ -343,6 +344,17 @@ static int parse_measure(MxPart *pt, const char *body, const char *lim, int *cur
             int d = 0; elem_int(bs, be, "duration", &d);
             *cursor += norm_dur(d, pt->divisions);
         } else if (!strcmp(name, "direction")) {
+            if (!pt->has_init_tempo) {
+                const char *ms = strstr(bs, "<metronome");
+                const char *me = ms && ms < be ? strstr(ms, "</metronome>") : NULL;
+                if (ms && me && me < be) {
+                    const char *bu = strstr(ms, "<beat-unit>quarter</beat-unit>");
+                    const char *bd = strstr(ms, "<beat-unit-dot");
+                    if (bu && bu < me && bd && bd < me) {
+                        pt->init_tempo_dotted = 1;
+                    }
+                }
+            }
             const char *s = strstr(bs, "<sound");
             if (s && s < be) {
                 const char *t = strstr(s, "tempo=\"");
@@ -802,7 +814,12 @@ int tymp_musicxml_to_tymp_file(const char *in, const char *out, const char *part
     }
 
     char ghead[192];
-    snprintf(ghead, sizeof(ghead), "{ |%s %s |vb%.3f }", timetok, keytok, p0->tempo);
+    int use_vbr = (p0->init_tempo_dotted && p0->beat_type == 8 && p0->beats >= 3 && (p0->beats % 3) == 0);
+    if (use_vbr) {
+        snprintf(ghead, sizeof(ghead), "{ |%s %s |vbr%.3f }", timetok, keytok, p0->tempo / 1.5);
+    } else {
+        snprintf(ghead, sizeof(ghead), "{ |%s %s |vb%.3f }", timetok, keytok, p0->tempo);
+    }
     {
         int hz_len = 0;
         for (int mi = 0; mi < p0->nmeters; mi++) {

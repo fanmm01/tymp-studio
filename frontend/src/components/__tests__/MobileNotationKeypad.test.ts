@@ -3,6 +3,7 @@ import {
   buildDiatonicChordPad,
   METER_PRESETS,
   resolveSwipeOctave,
+  VS_PRESETS,
 } from '../MobileNotationKeypad';
 
 describe('MobileNotationKeypad helpers', () => {
@@ -36,9 +37,10 @@ describe('MobileNotationKeypad helpers', () => {
     expect(aMin[0].roman).toBe('i');
   });
 
-  it('includes 7/8 in quick meter presets', () => {
+  it('includes 7/8 in quick meter presets and v1.4.0 group_head |vs ratio presets', () => {
     expect(METER_PRESETS).toContain('7/8');
     expect(METER_PRESETS).toContain('4/4');
     expect(METER_PRESETS).toContain('6/8');
+    expect([...VS_PRESETS]).toEqual(['|vs1-2', '|vs2-1', '|vs2-3', '|vs3-2']);
   });
 });
