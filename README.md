@@ -423,6 +423,11 @@ Linux / macOS 用户可直接使用根目录 [`Makefile`](Makefile)：`make all`
 
 ## 版本更新日志（Changelog）
 
+### v1.3.2（2026-12-11）
+- **Android 启动崩溃热修复（Capacitor 7 原生监听句柄兼容）**：
+  - 修复在 Android Capacitor 7 原生 WebView 启动时，由于 `window.Capacitor.Plugins.App.addListener(...)` 同步返回 `{ remove }` 句柄而非 `Promise`，导致 `App.tsx` 中前台切回（`appStateChange`）与硬件返回键（`backButton`）监听器直接调用 `.then(...)` 触发 `TypeError: ...addListener(...).then is not a function` 并落入错误边界的问题。
+  - 将 `App` / `Network` 原生监听统一收敛至 `mobileBridge.ts` 的 `attachCapListener` 安全适配器（同时兼容同步句柄、异步 `Promise`、提前卸载回收与同步 `remove()`），Android `versionCode` 升级至 `5`（可无缝覆盖安装）。
+
 ### v1.3.1（2026-12-10）
 - **AI 会话记录持久化、多会话切换与清空管理**：
   - 全端新增基于 `.tympproj.json` 侧车元数据的 **AI 会话持久化机制**（每首乐谱最多保留 30 条独立会话、每会话 120 条消息，自动随桌面本地工作区、云端同步与移动端混合模式持久化同步；重开软件/切谱自动恢复原会话消息、方案卡片与 `agy` CLI `conversationId` 上下文，自动迁移旧版 `conversationId` / `cloudConversationId`）。

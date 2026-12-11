@@ -4,6 +4,9 @@
  * cleanly across Desktop Wails, Self-Hosted Web, PWA, Android APK, and iOS IPA with zero bundler bloat.
  */
 
+type CapListenerHandle = { remove: () => Promise<void> | void };
+type CapListenerResult = CapListenerHandle | Promise<CapListenerHandle> | void;
+
 interface CapWindow extends Window {
   Capacitor?: {
     isNativePlatform?: () => boolean;
@@ -31,7 +34,7 @@ interface CapWindow extends Window {
       };
       Network?: {
         getStatus: () => Promise<{ connected: boolean; connectionType: string }>;
-        addListener: (ev: 'networkStatusChange', cb: (s: { connected: boolean; connectionType: string }) => void) => Promise<{ remove: () => Promise<void> }>;
+        addListener: (ev: 'networkStatusChange', cb: (s: { connected: boolean; connectionType: string }) => void) => CapListenerResult;
       };
       Preferences?: {
         get: (opts: { key: string }) => Promise<{ value: string | null }>;
@@ -43,8 +46,12 @@ interface CapWindow extends Window {
         setBackgroundColor?: (opts: { color: string }) => Promise<void>;
       };
       App?: {
-        addListener: (ev: 'appUrlOpen', cb: (data: { url: string }) => void) => Promise<{ remove: () => Promise<void> }>;
-        getLaunchUrl?: () => Promise<{ url?: string } | null>;
+        addListener: (
+          ev: 'appUrlOpen' | 'appStateChange' | 'backButton',
+          cb: (data: any) => void
+        ) => CapListenerResult;
+        getLaunchUrl?: () => Promise<{ url?: string } | null> | { url?: string } | null;
+        exitApp?: () => Promise<void> | void;
       };
       TympSecureStorage?: {
         get: (opts: { key: string }) => Promise<{ value: string | null }>;
@@ -332,27 +339,94 @@ export async function getNetworkStatus(): Promise<{ connected: boolean; connecti
   };
 }
 
+/**
+ * Safely attaches a Capacitor plugin event listener.
+ * NOTE: Capacitor's raw native bridge (`window.Capacitor.Plugins.<Name>.addListener`)
+ * returns `{ remove: async () => ... }` SYNCHRONOUSLY, whereas `@capacitor/*` JS wrappers
+ * return `Promise<{ remove }>`. Calling `.then(...)` directly on `addListener(...)` crashes
+ * Android/iOS native WebViews with `TypeError: ...addListener(...).then is not a function`.
+ */
+function attachCapListener<T>(
+  plugin: { addListener?: (ev: any, cb: (payload: T) => void) => CapListenerResult } | undefined,
+  eventName: string,
+  cb: (payload: T) => void
+): () => void {
+  if (!plugin || typeof plugin.addListener !== 'function') return () => {};
+  let disposed = false;
+  let removeHandle: (() => Promise<void>) | null = null;
+
+  const bindHandle = (h: CapListenerHandle | void | null | undefined) => {
+    if (!h || typeof h.remove !== 'function') return;
+    const invokeRemove = () => {
+      try {
+        return Promise.resolve(h.remove()).catch(() => {});
+      } catch {
+        return Promise.resolve();
+      }
+    };
+    if (disposed) {
+      void invokeRemove();
+    } else {
+      removeHandle = invokeRemove;
+    }
+  };
+
+  try {
+    const res = plugin.addListener(eventName, (payload) => {
+      if (!disposed) cb(payload);
+    });
+    if (res && typeof (res as Promise<CapListenerHandle>).then === 'function') {
+      void Promise.resolve(res).then(bindHandle).catch(() => {});
+    } else {
+      bindHandle(res as CapListenerHandle | void);
+    }
+  } catch {
+    // ignore native listener bridge error
+  }
+
+  return () => {
+    disposed = true;
+    if (removeHandle) {
+      const fn = removeHandle;
+      removeHandle = null;
+      void fn();
+    }
+  };
+}
+
+export function subscribeCapacitorAppStateChange(
+  cb: (state: { isActive: boolean }) => void
+): () => void {
+  return attachCapListener<{ isActive: boolean }>(getCap()?.Plugins?.App, 'appStateChange', (st) => {
+    cb(st ?? { isActive: false });
+  });
+}
+
+export function subscribeCapacitorBackButton(cb: () => void): () => void {
+  return attachCapListener<unknown>(getCap()?.Plugins?.App, 'backButton', () => {
+    cb();
+  });
+}
+
+export async function exitCapacitorApp(): Promise<void> {
+  const exitApp = getCap()?.Plugins?.App?.exitApp;
+  if (typeof exitApp !== 'function') return;
+  try {
+    await Promise.resolve(exitApp());
+  } catch {
+    // ignore exitApp failure
+  }
+}
+
 export function subscribeNetworkStatus(cb: (s: { connected: boolean; connectionType: string }) => void): () => void {
   let removed = false;
-  let removeCap: (() => Promise<void>) | null = null;
-  const net = getCap()?.Plugins?.Network;
-  if (net?.addListener) {
-    try {
-      void Promise.resolve(
-        net.addListener('networkStatusChange', (s) => {
-          if (!removed) cb(s);
-        })
-      )
-        .then((h) => {
-          if (!h || typeof h.remove !== 'function') return;
-          if (removed) void Promise.resolve(h.remove()).catch(() => {});
-          else removeCap = () => Promise.resolve(h.remove());
-        })
-        .catch(() => {});
-    } catch {
-      // ignore listener bridge error
+  const unsubCap = attachCapListener<{ connected: boolean; connectionType: string }>(
+    getCap()?.Plugins?.Network,
+    'networkStatusChange',
+    (s) => {
+      if (!removed) cb(s);
     }
-  }
+  );
   const onWin = () => {
     void getNetworkStatus().then((s) => {
       if (!removed) cb(s);
@@ -364,7 +438,7 @@ export function subscribeNetworkStatus(cb: (s: { connected: boolean; connectionT
   }
   return () => {
     removed = true;
-    if (removeCap) void removeCap().catch(() => {});
+    unsubCap();
     if (typeof window !== 'undefined') {
       window.removeEventListener('online', onWin);
       window.removeEventListener('offline', onWin);
@@ -442,7 +516,7 @@ export async function secureRemove(key: string): Promise<void> {
  */
 export function registerOpenWithHandler(onFile: (name: string, bytes: Uint8Array) => void): () => void {
   let disposed = false;
-  let removeCap: (() => Promise<void>) | null = null;
+  let unsubCap: (() => void) | null = null;
 
   const handleUrl = async (url: string) => {
     if (!url || disposed) return;
@@ -475,19 +549,9 @@ export function registerOpenWithHandler(onFile: (name: string, bytes: Uint8Array
           })
           .catch(() => {});
       }
-      if (typeof appPlugin.addListener === 'function') {
-        void Promise.resolve(
-          appPlugin.addListener('appUrlOpen', (data) => {
-            if (data?.url) void handleUrl(data.url);
-          })
-        )
-          .then((h) => {
-            if (!h || typeof h.remove !== 'function') return;
-            if (disposed) void Promise.resolve(h.remove()).catch(() => {});
-            else removeCap = () => Promise.resolve(h.remove());
-          })
-          .catch(() => {});
-      }
+      unsubCap = attachCapListener<{ url?: string }>(appPlugin, 'appUrlOpen', (data) => {
+        if (data?.url) void handleUrl(data.url);
+      });
     } catch {
       // ignore Capacitor App listener error
     }
@@ -510,6 +574,6 @@ export function registerOpenWithHandler(onFile: (name: string, bytes: Uint8Array
 
   return () => {
     disposed = true;
-    if (removeCap) void removeCap().catch(() => {});
+    unsubCap?.();
   };
 }

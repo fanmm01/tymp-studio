@@ -33,7 +33,15 @@ import { colToMeasureBeat } from './editor/beatNavigation';
 import { selectionStats } from './editor/selectionModel';
 import { usePanelSizes } from './hooks/usePanelSizes';
 import { shouldShowVirtualKeypad, useViewportMode, type LayoutTier } from './hooks/useViewportMode';
-import { keepAwake, registerOpenWithHandler, subscribeNetworkStatus, syncNativeStatusBar } from './platform/mobileBridge';
+import {
+  exitCapacitorApp,
+  keepAwake,
+  registerOpenWithHandler,
+  subscribeCapacitorAppStateChange,
+  subscribeCapacitorBackButton,
+  subscribeNetworkStatus,
+  syncNativeStatusBar,
+} from './platform/mobileBridge';
 import { getPresetMeta, subscribeSystemColorScheme } from './themes/themeCatalog';
 import { useStudioStore } from './store/studioStore';
 
@@ -180,36 +188,16 @@ const StudioInner: React.FC = () => {
       }
       wasOnline = net.connected;
     });
-    // Capacitor App foreground resume hook (optional when running in native Android/iOS shell)
-    let removeCapApp: (() => Promise<void>) | null = null;
-    const capApp = (window as unknown as {
-      Capacitor?: {
-        Plugins?: {
-          App?: {
-            addListener?: (
-              ev: 'appStateChange',
-              cb: (st: { isActive: boolean }) => void
-            ) => Promise<{ remove: () => Promise<void> }>;
-          };
-        };
-      };
-    }).Capacitor?.Plugins?.App;
-    if (capApp?.addListener) {
-      void capApp
-        .addListener('appStateChange', (st) => {
-          if (st?.isActive) maybeVerify(false);
-        })
-        .then((h) => {
-          removeCapApp = h.remove;
-        })
-        .catch(() => {});
-    }
+    // Capacitor App foreground resume hook (supports sync native-bridge handles & async Promises)
+    const unsubCapApp = subscribeCapacitorAppStateChange((st) => {
+      if (st?.isActive) maybeVerify(false);
+    });
     return () => {
       unsubExpired();
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVis);
       unsubNet();
-      if (removeCapApp) void removeCapApp().catch(() => {});
+      unsubCapApp();
     };
   }, []);
   const playing = useStudioStore((s) => s.playing);
@@ -438,54 +426,31 @@ const StudioInner: React.FC = () => {
   // Android native hardware/gesture back button unsaved exit guard
   useEffect(() => {
     if (isWailsDesktop()) return;
-    const capApp = (window as unknown as {
-      Capacitor?: {
-        Plugins?: {
-          App?: {
-            addListener?: (
-              ev: 'backButton',
-              cb: () => void
-            ) => Promise<{ remove: () => Promise<void> }>;
-            exitApp?: () => Promise<void>;
-          };
-        };
-      };
-    }).Capacitor?.Plugins?.App;
-    if (!capApp?.addListener) return;
-    let removeBack: (() => Promise<void>) | null = null;
-    void capApp
-      .addListener('backButton', () => {
-        const st = useStudioStore.getState();
-        if (st.unsavedPrompt) {
-          st.resolveUnsavedPrompt('cancel');
-          return;
-        }
-        if (st.modal) {
-          st.setModal(null);
-          return;
-        }
-        if (closingInFlightRef.current) return;
-        closingInFlightRef.current = true;
-        void (async () => {
-          try {
-            if (st.dirty) {
-              const ok = await st.guardUnsavedChanges('退出 Tymp Studio');
-              if (!ok) return;
-            }
-            await useStudioStore.getState().flushPendingMeta({ keepalive: true });
-            await capApp.exitApp?.();
-          } finally {
-            closingInFlightRef.current = false;
+    return subscribeCapacitorBackButton(() => {
+      const st = useStudioStore.getState();
+      if (st.unsavedPrompt) {
+        st.resolveUnsavedPrompt('cancel');
+        return;
+      }
+      if (st.modal) {
+        st.setModal(null);
+        return;
+      }
+      if (closingInFlightRef.current) return;
+      closingInFlightRef.current = true;
+      void (async () => {
+        try {
+          if (st.dirty) {
+            const ok = await st.guardUnsavedChanges('退出 Tymp Studio');
+            if (!ok) return;
           }
-        })();
-      })
-      .then((h) => {
-        removeBack = h.remove;
-      })
-      .catch(() => {});
-    return () => {
-      if (removeBack) void removeBack().catch(() => {});
-    };
+          await useStudioStore.getState().flushPendingMeta({ keepalive: true });
+          await exitCapacitorApp();
+        } finally {
+          closingInFlightRef.current = false;
+        }
+      })();
+    });
   }, []);
 
   // Flush pending sidecar metadata and guard tab close when dirty
