@@ -138,7 +138,10 @@ if (-not (Test-Path $src)) {
 }
 Copy-Item -Force $src $dst
 $fi = Get-Item $dst
+$sha = (Get-FileHash -Path $dst -Algorithm SHA256).Hash.ToLowerInvariant()
+Set-Content -Path ($dst + ".sha256") -Value ("{0}  {1}" -f $sha, $fi.Name) -Encoding Ascii
 Write-Host ("=== [OK] Output: {0} ({1:N2} MB / {2:N0} bytes) ===" -f $fi.FullName, ($fi.Length / 1MB), $fi.Length)
+Write-Host ("=== [OK] SHA-256: {0} ({1}.sha256) ===" -f $sha, $fi.Name)
 
 # 8. Optional delta install + launch via Android CLI (with adb fallback)
 if ($Deploy -and -not $Bundle) {

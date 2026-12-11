@@ -35,6 +35,8 @@ import { usePanelSizes } from './hooks/usePanelSizes';
 import { shouldShowVirtualKeypad, useViewportMode, type LayoutTier } from './hooks/useViewportMode';
 import {
   exitCapacitorApp,
+  getPlatformKind,
+  isCapacitorNative,
   keepAwake,
   registerOpenWithHandler,
   subscribeCapacitorAppStateChange,
@@ -42,6 +44,7 @@ import {
   subscribeNetworkStatus,
   syncNativeStatusBar,
 } from './platform/mobileBridge';
+import { shouldAutoCheckNow } from './platform/appUpdater';
 import { getPresetMeta, subscribeSystemColorScheme } from './themes/themeCatalog';
 import { useStudioStore } from './store/studioStore';
 
@@ -200,6 +203,20 @@ const StudioInner: React.FC = () => {
       unsubCapApp();
     };
   }, []);
+
+  // Android APK startup auto-update check (default Gitee primary -> silent GitHub fallback, throttled 12h)
+  useEffect(() => {
+    if (!booted || isWailsDesktop()) return;
+    if (!isCapacitorNative() || getPlatformKind() !== 'android') return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    const st = useStudioStore.getState();
+    if (!shouldAutoCheckNow(st.appUpdatePrefs)) return;
+    const timer = window.setTimeout(() => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      void useStudioStore.getState().checkAppUpdate({ manual: false, openModalOnUpdate: true });
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [booted]);
   const playing = useStudioStore((s) => s.playing);
   const theme = useStudioStore((s) => s.theme);
   const themeMode = useStudioStore((s) => s.themeMode);

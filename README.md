@@ -423,6 +423,12 @@ Linux / macOS 用户可直接使用根目录 [`Makefile`](Makefile)：`make all`
 
 ## 版本更新日志（Changelog）
 
+### v1.3.3（2026-12-11）
+- **Android APK 自动更新检测与应用内下载安装（默认 Gitee 源 → 静默回退 GitHub）**：
+  - 新增原生 Android 插件 `TympAppUpdaterPlugin`（支持读取真实安装 `versionName`/`versionCode`、免 CORS HTTPS Release 请求、流式进度条下载、HTTPS 跳转白名单与降级防护、HTML 登录页/非 APK 魔数拦截、SHA-256 完整性校验、`FileProvider` 调起系统安装器以及 Android 8+ `REQUEST_INSTALL_PACKAGES` 权限一键引导与返回自动续装）。
+  - 新增前端更新检测引擎 [appUpdater.ts](frontend/src/platform/appUpdater.ts) 与更新弹窗 [AppUpdateModal.tsx](frontend/src/components/AppUpdateModal.tsx)：Android 启动后延迟 2.5 秒静默检测（每 12 小时节流，离线静默不打扰）；默认优先探测 Gitee 源（`fan-yixu/tymp-studio` / `fan-yixu/tymp-studio.git`），不可达或无公开 Release 时自动静默回退 GitHub（`fanmm01/tymp-studio`），并支持在设置与弹窗中手动切换源、查看 Markdown 更新日志、跳过指定版本或一键改用浏览器兜底下载。
+  - `scripts/build_android.ps1` 构建签名 APK 时自动伴随输出 `tymp-studio-android-release.apk.sha256`；发布新版时只需在 Gitee（需仓库公开）或 GitHub 创建 `vX.Y.Z` Release 并上传 `.apk`（及可选 `.apk.sha256` 或在说明中写 `SHA-256: <64位哈希>`），旧版 APK 即可自动感知并安全升级。
+
 ### v1.3.2（2026-12-11）
 - **Android 启动崩溃热修复（Capacitor 7 原生监听句柄兼容）**：
   - 修复在 Android Capacitor 7 原生 WebView 启动时，由于 `window.Capacitor.Plugins.App.addListener(...)` 同步返回 `{ remove }` 句柄而非 `Promise`，导致 `App.tsx` 中前台切回（`appStateChange`）与硬件返回键（`backButton`）监听器直接调用 `.then(...)` 触发 `TypeError: ...addListener(...).then is not a function` 并落入错误边界的问题。

@@ -74,6 +74,42 @@ interface CapWindow extends Window {
           darkNavBg?: string;
         }) => Promise<void>;
       };
+      TympAppUpdater?: {
+        getAppInfo: () => Promise<{
+          packageName: string;
+          versionName: string;
+          versionCode: number;
+          canRequestPackageInstalls: boolean;
+          sdkInt: number;
+        }>;
+        fetchText: (opts: { url: string }) => Promise<{
+          status: number;
+          contentType: string;
+          finalUrl: string;
+          text: string;
+        }>;
+        downloadAndInstallApk: (opts: {
+          url: string;
+          version: string;
+          expectedSha256?: string;
+        }) => Promise<{
+          status: 'installer_launched' | 'need_install_permission';
+          bytes: number;
+          sha256: string;
+          sha256Verified: boolean;
+          fileName: string;
+        }>;
+        cancelDownload: () => Promise<{ cancelled: boolean }>;
+        openInstallPermissionSettings: () => Promise<{ opened: boolean }>;
+        installDownloadedApk: (opts?: { fileName?: string }) => Promise<{
+          status: 'installer_launched' | 'need_install_permission';
+        }>;
+        openExternalUrl: (opts: { url: string }) => Promise<{ opened: boolean }>;
+        addListener?: (
+          ev: 'downloadProgress',
+          cb: (ev: ApkDownloadProgress) => void
+        ) => CapListenerResult;
+      };
     };
   };
 }
@@ -406,6 +442,111 @@ export function subscribeCapacitorBackButton(cb: () => void): () => void {
   return attachCapListener<unknown>(getCap()?.Plugins?.App, 'backButton', () => {
     cb();
   });
+}
+
+export interface NativeAppInfo {
+  packageName: string;
+  versionName: string;
+  versionCode: number;
+  canRequestPackageInstalls: boolean;
+  sdkInt: number;
+}
+
+export interface ApkDownloadProgress {
+  phase: 'connecting' | 'downloading' | 'verifying' | 'need_permission' | 'ready' | 'error';
+  downloaded: number;
+  total: number;
+  percent: number;
+}
+
+export interface ApkInstallResult {
+  status: 'installer_launched' | 'need_install_permission';
+  bytes: number;
+  sha256: string;
+  sha256Verified: boolean;
+  fileName: string;
+}
+
+export function hasNativeApkUpdater(): boolean {
+  return Boolean(isCapacitorNative() && getCap()?.Plugins?.TympAppUpdater?.downloadAndInstallApk);
+}
+
+export async function getNativeAppInfo(): Promise<NativeAppInfo | null> {
+  const updater = getCap()?.Plugins?.TympAppUpdater;
+  if (!updater?.getAppInfo) return null;
+  try {
+    return await updater.getAppInfo();
+  } catch {
+    return null;
+  }
+}
+
+export async function nativeFetchReleaseText(url: string): Promise<{
+  status: number;
+  contentType: string;
+  finalUrl: string;
+  text: string;
+} | null> {
+  const updater = getCap()?.Plugins?.TympAppUpdater;
+  if (!isCapacitorNative() || !updater?.fetchText) return null;
+  return await updater.fetchText({ url });
+}
+
+export function subscribeApkDownloadProgress(cb: (ev: ApkDownloadProgress) => void): () => void {
+  return attachCapListener<ApkDownloadProgress>(getCap()?.Plugins?.TympAppUpdater, 'downloadProgress', cb);
+}
+
+export async function nativeDownloadAndInstallApk(opts: {
+  url: string;
+  version: string;
+  expectedSha256?: string;
+}): Promise<ApkInstallResult> {
+  const updater = getCap()?.Plugins?.TympAppUpdater;
+  if (!updater?.downloadAndInstallApk) {
+    throw new Error('当前环境不支持应用内 APK 安装，请点击「浏览器打开下载」');
+  }
+  return await updater.downloadAndInstallApk(opts);
+}
+
+export async function nativeCancelApkDownload(): Promise<void> {
+  const updater = getCap()?.Plugins?.TympAppUpdater;
+  if (!updater?.cancelDownload) return;
+  try {
+    await updater.cancelDownload();
+  } catch {
+    // ignore
+  }
+}
+
+export async function nativeOpenInstallPermissionSettings(): Promise<void> {
+  const updater = getCap()?.Plugins?.TympAppUpdater;
+  if (!updater?.openInstallPermissionSettings) return;
+  await updater.openInstallPermissionSettings();
+}
+
+export async function nativeInstallDownloadedApk(
+  fileName?: string
+): Promise<'installer_launched' | 'need_install_permission'> {
+  const updater = getCap()?.Plugins?.TympAppUpdater;
+  if (!updater?.installDownloadedApk) {
+    throw new Error('当前环境不支持调用系统安装器');
+  }
+  const res = await updater.installDownloadedApk(fileName ? { fileName } : {});
+  return res.status;
+}
+
+export async function openExternalHttpsUrl(url: string): Promise<void> {
+  if (!url || !/^https:\/\//i.test(url)) {
+    throw new Error('仅允许打开 HTTPS 链接');
+  }
+  const updater = getCap()?.Plugins?.TympAppUpdater;
+  if (isCapacitorNative() && updater?.openExternalUrl) {
+    await updater.openExternalUrl({ url });
+    return;
+  }
+  if (typeof window !== 'undefined' && typeof window.open === 'function') {
+    window.open(url, '_blank', 'noopener,noreferrer');
+  }
 }
 
 export async function exitCapacitorApp(): Promise<void> {

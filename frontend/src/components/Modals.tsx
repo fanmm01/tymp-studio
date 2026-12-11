@@ -34,6 +34,7 @@ import {
 import { loadRememberedAccount, saveRememberedAccount } from '../api/serverProfiles';
 import type { Sv2Instance, Sv2PushPlan } from '../api/types';
 import { DesktopCloudSyncModal } from './DesktopCloudSyncModal';
+import { AppUpdateModal } from './AppUpdateModal';
 import { MarkdownView } from './MarkdownView';
 import { ServerPairModal } from './ServerPairModal';
 import { ThemeModal } from './ThemeSwitcher';
@@ -1560,6 +1561,14 @@ const CommandPalette: React.FC<{ onClose: () => void }> = ({ onClose }) => {
         },
       },
       { label: '快捷键指南', kbd: '?', run: () => st.setModal('keymap') },
+      {
+        label: '检查应用更新（默认 Gitee 源 / 自动回退 GitHub）',
+        kbd: '',
+        run: () => {
+          st.setModal('app-update');
+          void st.checkAppUpdate({ manual: true, openModalOnUpdate: false });
+        },
+      },
     ],
     [st]
   );
@@ -1788,6 +1797,11 @@ const EditorSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose }) => 
   const toggleGlobalOctaveLock = useStudioStore((s) => s.toggleGlobalOctaveLock);
   const showGhostNotes = useStudioStore((s) => s.showGhostNotes);
   const toggleGhostNotes = useStudioStore((s) => s.toggleGhostNotes);
+  const appUpdatePrefs = useStudioStore((s) => s.appUpdatePrefs);
+  const appUpdateResult = useStudioStore((s) => s.appUpdateResult);
+  const setAppUpdatePrefs = useStudioStore((s) => s.setAppUpdatePrefs);
+  const checkAppUpdate = useStudioStore((s) => s.checkAppUpdate);
+  const setModal = useStudioStore((s) => s.setModal);
 
   return (
     <ModalShell
@@ -1910,6 +1924,59 @@ const EditorSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose }) => 
             <input type="checkbox" checked={showGhostNotes} onChange={toggleGhostNotes} />
             <span>显示标记与 <code>@lN</code> 展开的半透明虚影音符</span>
           </label>
+        </div>
+
+        <div
+          style={{
+            padding: '10px 12px',
+            borderRadius: 8,
+            background: 'var(--bg-panel-alt)',
+            border: '1px solid var(--border-subtle)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+            <span style={{ fontWeight: 600, fontSize: 12.5 }}>应用版本与 APK 自动更新</span>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost-border"
+              data-testid="settings-check-update-btn"
+              onClick={() => {
+                setModal('app-update');
+                void checkAppUpdate({ manual: true, openModalOnUpdate: false });
+              }}
+            >
+              <RefreshCw size={11} />
+              {appUpdateResult?.status === 'update-available'
+                ? `发现 v${appUpdateResult.latestVersion}`
+                : '检查更新'}
+            </button>
+          </div>
+          <div className="grid-2" style={{ gap: 8, alignItems: 'center' }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={appUpdatePrefs.autoCheckOnLaunch}
+                onChange={(e) => setAppUpdatePrefs({ autoCheckOnLaunch: e.target.checked })}
+              />
+              <span>启动 APK 时自动检查更新</span>
+            </label>
+            <select
+              value={appUpdatePrefs.sourcePolicy}
+              onChange={(e) =>
+                setAppUpdatePrefs({
+                  sourcePolicy: e.target.value as 'gitee-first' | 'gitee-only' | 'github-only',
+                })
+              }
+              style={{ fontSize: 12 }}
+            >
+              <option value="gitee-first">默认 Gitee（不可达回退 GitHub）</option>
+              <option value="gitee-only">仅 Gitee 源</option>
+              <option value="github-only">仅 GitHub 源</option>
+            </select>
+          </div>
         </div>
 
         <div
@@ -2096,6 +2163,7 @@ export const StudioModals: React.FC = () => {
       {modal === 'server-pair' && <ServerPairModal onClose={close} />}
       {modal === 'desktop-cloud' && <DesktopCloudSyncModal onClose={close} />}
       {modal === 'theme' && <ThemeModal onClose={close} />}
+      {modal === 'app-update' && <AppUpdateModal onClose={close} />}
       {activeArtifact && <PlanArtifactModal />}
       {unsavedPrompt && <UnsavedGuardModal />}
       {saveConflict && <SaveConflictModal />}

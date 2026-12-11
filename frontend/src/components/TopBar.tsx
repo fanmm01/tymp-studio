@@ -113,6 +113,9 @@ export const TopBar: React.FC<TopBarProps> = ({
   const toggleMetronome = useStudioStore((s) => s.toggleMetronome);
   const toggleTheme = useStudioStore((s) => s.toggleTheme);
   const setModal = useStudioStore((s) => s.setModal);
+  const appUpdateResult = useStudioStore((s) => s.appUpdateResult);
+  const checkAppUpdate = useStudioStore((s) => s.checkAppUpdate);
+  const hasAppUpdate = appUpdateResult?.status === 'update-available';
   const setRightTab = useStudioStore((s) => s.setRightTab);
   const setBottomTab = useStudioStore((s) => s.setBottomTab);
   const refreshAuth = useStudioStore((s) => s.refreshAuth);
@@ -393,6 +396,18 @@ export const TopBar: React.FC<TopBarProps> = ({
                 >
                   <Palette size={18} />
                   {getPresetMeta(themePreset).name}
+                </button>
+                <button
+                  className={`mobile-menu-tile ${hasAppUpdate ? 'active' : ''}`}
+                  onClick={() => {
+                    setOverflowOpen(false);
+                    setModal('app-update');
+                    void checkAppUpdate({ manual: true, openModalOnUpdate: false });
+                  }}
+                  data-testid="mobile-check-update-tile"
+                >
+                  <Download size={18} />
+                  {hasAppUpdate ? `新版本 v${appUpdateResult?.latestVersion}` : '检查更新'}
                 </button>
                 <button
                   className="mobile-menu-tile"

@@ -1,6 +1,13 @@
 import { create } from 'zustand';
 import { api, desktopCloud, engineController, isWailsDesktop, type ApiError } from '../api/client';
 import { getNetworkStatus } from '../platform/mobileBridge';
+import {
+  checkForAppUpdate,
+  loadUpdatePrefs,
+  saveUpdatePrefs,
+  type UpdateCheckResult,
+  type UpdatePreferences,
+} from '../platform/appUpdater';
 import { localWorkspace } from '../storage/opfsStore';
 import type {
   AiArtifactInfo,
@@ -119,7 +126,8 @@ export type ModalKind =
   | 'server-pair'
   | 'desktop-cloud'
   | 'theme'
-  | 'settings';
+  | 'settings'
+  | 'app-update';
 
 export interface UnsavedPromptState {
   actionLabel: string;
@@ -196,6 +204,11 @@ interface StudioState {
   bottomTab: BottomTab;
   rightTab: RightTab;
   modal: ModalKind;
+
+  // App APK auto-update (Gitee primary -> GitHub fallback)
+  appUpdateResult: UpdateCheckResult | null;
+  appUpdateChecking: boolean;
+  appUpdatePrefs: UpdatePreferences;
 
   // Transport
   playing: boolean;
@@ -313,6 +326,9 @@ interface StudioState {
   setBottomTab: (t: BottomTab) => void;
   setRightTab: (t: RightTab) => void;
   setModal: (m: ModalKind) => void;
+  setAppUpdatePrefs: (patch: Partial<UpdatePreferences>) => void;
+  checkAppUpdate: (opts?: { manual?: boolean; openModalOnUpdate?: boolean }) => Promise<UpdateCheckResult | null>;
+  skipAppUpdateVersion: (version: string) => void;
   showToast: (text: string, kind?: 'info' | 'warn' | 'success' | 'danger') => void;
 
   // Transport actions
@@ -722,6 +738,10 @@ export const useStudioStore = create<StudioState>((set, get) => {
     bottomTab: null,
     rightTab: 'ai',
     modal: null,
+
+    appUpdateResult: null,
+    appUpdateChecking: false,
+    appUpdatePrefs: loadUpdatePrefs(),
 
     playing: false,
     playCol: 0,
@@ -1778,6 +1798,55 @@ export const useStudioStore = create<StudioState>((set, get) => {
         modal,
         gridFocusNonce: modal === null ? s.gridFocusNonce + 1 : s.gridFocusNonce,
       })),
+
+    setAppUpdatePrefs: (patch) => {
+      const next = saveUpdatePrefs(patch);
+      set({ appUpdatePrefs: next });
+    },
+
+    skipAppUpdateVersion: (version) => {
+      const next = saveUpdatePrefs({ skippedVersion: version.trim() || null });
+      set({ appUpdatePrefs: next });
+    },
+
+    checkAppUpdate: async (opts) => {
+      const manual = Boolean(opts?.manual);
+      const openModalOnUpdate = opts?.openModalOnUpdate !== false;
+      if (get().appUpdateChecking) return get().appUpdateResult;
+      set({ appUpdateChecking: true });
+      try {
+        const res = await checkForAppUpdate({
+          policy: get().appUpdatePrefs.sourcePolicy,
+          recordTimestamp: true,
+        });
+        const updatedPrefs = loadUpdatePrefs();
+        set({
+          appUpdateResult: res,
+          appUpdateChecking: false,
+          appUpdatePrefs: updatedPrefs,
+        });
+        if (res.status === 'update-available') {
+          const isSkipped = Boolean(
+            !manual &&
+              updatedPrefs.skippedVersion &&
+              res.latestVersion &&
+              updatedPrefs.skippedVersion === res.latestVersion
+          );
+          if (openModalOnUpdate && !isSkipped && get().modal === null) {
+            set({ modal: 'app-update' });
+          }
+        } else if (manual && res.status === 'up-to-date') {
+          get().showToast(`当前已是最新版本 v${res.currentVersion}`, 'success');
+        }
+        return res;
+      } catch (e) {
+        set({ appUpdateChecking: false });
+        if (manual) {
+          get().showToast(`更新检测失败：${e instanceof Error ? e.message : String(e)}`, 'danger');
+        }
+        return null;
+      }
+    },
 
     // Transport
     togglePlay: (fromCol) => {
