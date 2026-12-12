@@ -41,6 +41,13 @@ describe('appUpdater (Gitee primary + GitHub silent fallback)', () => {
     expect(compareSemver('1.3.4', '1.3.4-beta.1')).toBeGreaterThan(0);
     expect(compareSemver('1.3.4-beta.2', '1.3.4-beta.1')).toBeGreaterThan(0);
     expect(isNewerVersion('0.7.2b1', '0.7.1')).toBe(true);
+    // 4-segment numeric versions (e.g. hotfix 1.4.1.1 > 1.4.1, 1.4.2 > 1.4.1.1)
+    expect(isNewerVersion('v1.4.1.1', '1.4.1')).toBe(true);
+    expect(isNewerVersion('1.4.1.10', '1.4.1.2')).toBe(true);
+    expect(isNewerVersion('1.4.2', '1.4.1.1')).toBe(true);
+    expect(isNewerVersion('1.4.1', '1.4.1.1')).toBe(false);
+    expect(compareSemver('1.4.1.1', '1.4.1.1-rc.1')).toBeGreaterThan(0);
+    expect(compareSemver('1.4.1.1-rc.1', '1.4.1')).toBeGreaterThan(0);
   });
 
   it('prefers signed release APK over debug APK and extracts SHA-256 from body or .sha256 file', () => {

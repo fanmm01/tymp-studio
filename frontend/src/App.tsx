@@ -413,7 +413,7 @@ const StudioInner: React.FC = () => {
     let disposed = false;
     const unsub = subscribeEvents({
       onAi: (ev) => { if (!disposed) handleAiEvent(ev); },
-      onFileChanged: (info) => { if (!disposed) void applyExternalReload(info.path, info.source); },
+      onFileChanged: (info) => { if (!disposed) void applyExternalReload(info.path, info.source, info.sha256); },
       onWorkspaceChanged: (info) => { if (!disposed) void handleWorkspaceChangedExternal(info?.root ?? ''); },
       onCloudStatus: (st) => { if (!disposed) desktopCloud.emitStatus(st); },
       onRequestClose: () => {

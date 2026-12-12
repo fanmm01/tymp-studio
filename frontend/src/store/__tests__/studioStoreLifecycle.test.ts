@@ -495,6 +495,47 @@ describe('studioStore lifecycle & race condition guards (#2, #3, #4, #8, #9, #11
     state().setContentRaw('v1');
   }
 
+  it.each([false,true])('ignores the save broadcast before and after the autosave ACK (continued typing: %s)', async continued => {
+    edit();
+    const saving = makeDeferred<{ok:boolean;sha256:string}>();
+    mockApi.saveFile.mockReturnValueOnce(saving.promise);
+    await vi.advanceTimersByTimeAsync(3000);
+    const before = state().toast;
+    const early = state().applyExternalReload('song.tymp','save','sha1');
+    if (continued) state().setContentRaw('v2');
+    saving.resolve({ok:true,sha256:'sha1'});
+    await early;
+    await state().applyExternalReload('song.tymp','save','sha1');
+    expect(state().toast).toBe(before);
+    expect(mockApi.openFile).not.toHaveBeenCalled();
+    expect(state().savedSha).toBe('sha1');
+    expect(state().content).toBe(continued ? 'v2' : 'v1');
+    expect(state().dirty).toBe(continued);
+  });
+
+  it('keeps a different writer’s save warning while retaining newer edits', async () => {
+    edit();
+    const saving = makeDeferred<{ok:boolean;sha256:string}>();
+    mockApi.saveFile.mockReturnValueOnce(saving.promise);
+    const pending = state().saveCurrentFile('autosave');
+    state().setContentRaw('v2');
+    const event = state().applyExternalReload('song.tymp','save','other');
+    saving.resolve({ok:true,sha256:'sha1'});
+    await Promise.all([pending,event]);
+    expect(state().toast?.text).toContain('已被外部');
+    expect(state().content).toBe('v2');
+    expect(state().dirty).toBe(true);
+    expect(state().savedSha).toBe('sha1');
+  });
+
+  it('still reloads another writer’s saved version on a clean buffer', async () => {
+    state().loadOpenedResult(makeFileRes('song.tymp','base','sha0'));
+    mockApi.openFile.mockResolvedValueOnce(makeFileRes('song.tymp','other','sha2'));
+    await state().applyExternalReload('song.tymp','save','sha2');
+    expect(state().content).toBe('other');
+    expect(state().savedSha).toBe('sha2');
+  });
+
   it('debounces text only and serializes a manual save behind the current request', async () => {
     edit();
     const one = makeDeferred<{ok:boolean;sha256:string}>();

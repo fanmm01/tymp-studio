@@ -372,7 +372,7 @@ interface StudioState {
   executeAiPlan: (artifact: AiArtifactInfo) => Promise<void>;
   setActiveDiffProposal: (id: string | null) => void;
   setActiveDiffTurn: (turnId: string | null) => void;
-  applyExternalReload: (path: string, source: string) => Promise<void>;
+  applyExternalReload: (path: string, source: string, sha256?: string) => Promise<void>;
 }
 
 let parseTimer: ReturnType<typeof setTimeout> | null = null;
@@ -3230,7 +3230,21 @@ export const useStudioStore = create<StudioState>((set, get) => {
     setActiveDiffProposal: (activeDiffProposalId) => set({ activeDiffProposalId, activeDiffTurnId: null }),
     setActiveDiffTurn: (activeDiffTurnId) => set({ activeDiffTurnId, activeDiffProposalId: null }),
 
-    applyExternalReload: async (path, source) => {
+    applyExternalReload: async (path, source, sha256) => {
+      const reqGen = docGeneration;
+      // SaveScoreChecked broadcasts before the writer receives its SHA. Wait for that
+      // acknowledgement before classifying the notification, even if typing continued.
+      if (source === 'save' && path === get().filePath && sha256) {
+        if (sha256 === get().savedSha) return;
+        if (get().saveState === '保存中') {
+          // A synchronous bridge can notify before saveCurrentFile assigns inFlight.
+          await Promise.resolve();
+          if (reqGen !== docGeneration) return;
+          const pending = inFlight;
+          if (pending) await pending;
+          if (reqGen !== docGeneration || path !== get().filePath || sha256 === get().savedSha) return;
+        }
+      }
       const st = get();
       if (source === 'cloud-delete') {
         void st.refreshFiles();
@@ -3251,11 +3265,12 @@ export const useStudioStore = create<StudioState>((set, get) => {
         st.showToast(`磁盘文件 ${path} 已被外部 (${source}) 更新；已保留当前未保存改动`, 'warn');
         return;
       }
-      const reqGen = docGeneration;
+      const version = editVersion;
       try {
         const res = await api.openFile(path);
         const cur = get();
-        if (docGeneration !== reqGen || cur.filePath !== path || cur.dirty) return;
+        if (docGeneration !== reqGen || cur.filePath !== path || cur.dirty ||
+            editVersion !== version || cur.savedSha !== st.savedSha) return;
         if (res.content === cur.content) {
           if (res.sha256 && res.sha256 !== cur.savedSha) set({ savedSha: res.sha256 });
           return;
@@ -3281,6 +3296,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         cur.showToast(
           source === 'cloud-sync'
             ? '云端同步已更新当前乐谱，已压入 Undo 栈 (Ctrl+Z 可撤)'
+            : source === 'save' ? '其他窗口已保存当前乐谱，已重新加载（Ctrl+Z 可撤销）'
             : `AI (${source}) 已更新乐谱，已压入 Undo 栈 (Ctrl+Z 可撤)`,
           'success'
         );

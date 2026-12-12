@@ -101,6 +101,7 @@ export interface ParsedSemver {
   major: number;
   minor: number;
   patch: number;
+  revision: number;
   prerelease: string[];
 }
 
@@ -111,16 +112,25 @@ export function normalizeVersionTag(raw: string): string {
 export function parseSemver(raw: string): ParsedSemver | null {
   const clean = normalizeVersionTag(raw).split('+')[0];
   if (!clean) return null;
-  // Support standard semver (1.3.3, 1.3.3-beta.1) as well as compact suffix (0.7.2b1)
-  const m = clean.match(/^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-.]?([0-9A-Za-z.-]+))?$/);
+  // Support standard semver (1.4.2, 1.4.2-beta.1), 4-part numeric versions (1.4.1.1),
+  // as well as compact suffix (0.7.2b1).
+  const m = clean.match(/^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:\.(\d+))?(?:[-.]?([0-9A-Za-z.-]+))?$/);
   if (!m) return null;
   const major = Number.parseInt(m[1], 10);
   const minor = m[2] ? Number.parseInt(m[2], 10) : 0;
   const patch = m[3] ? Number.parseInt(m[3], 10) : 0;
-  if (!Number.isFinite(major) || !Number.isFinite(minor) || !Number.isFinite(patch)) return null;
-  const preRaw = m[4] ? m[4].replace(/^\./, '') : '';
+  const revision = m[4] ? Number.parseInt(m[4], 10) : 0;
+  if (
+    !Number.isFinite(major) ||
+    !Number.isFinite(minor) ||
+    !Number.isFinite(patch) ||
+    !Number.isFinite(revision)
+  ) {
+    return null;
+  }
+  const preRaw = m[5] ? m[5].replace(/^\./, '') : '';
   const prerelease = preRaw ? preRaw.split('.').filter(Boolean) : [];
-  return { major, minor, patch, prerelease };
+  return { major, minor, patch, revision, prerelease };
 }
 
 /**
@@ -135,6 +145,7 @@ export function compareSemver(aRaw: string, bRaw: string): number {
   if (a.major !== b.major) return a.major - b.major;
   if (a.minor !== b.minor) return a.minor - b.minor;
   if (a.patch !== b.patch) return a.patch - b.patch;
+  if (a.revision !== b.revision) return a.revision - b.revision;
 
   // Release (no prerelease) > prerelease (e.g. 1.3.3 > 1.3.3-beta.1)
   if (a.prerelease.length === 0 && b.prerelease.length === 0) return 0;

@@ -1,6 +1,6 @@
 {
   "name": "tymp-studio-mobile",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "private": true,
   "description": "Capacitor 7 native shell (Android API 26-36 & iOS 15+) for Tymp Studio",
   "scripts": {
