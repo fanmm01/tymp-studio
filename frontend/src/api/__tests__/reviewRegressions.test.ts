@@ -438,6 +438,40 @@ describe('Round-2 cross-layer review regressions (#1-#3, #5-#8, #13-#16)', () =>
     return n;
   }
 
+  it('allows only one concurrent local writer per SHA', async () => {
+    const local = new LocalWasmBackend();
+    const base = await local.saveFile('atomic.tymp', 'A');
+    const results = await Promise.allSettled(['B','C'].map(c =>
+      local.saveFile('atomic.tymp', c, 'autosave', { expectedSha256: base.sha256 })));
+    expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(1);
+    expect(results.find(r => r.status === 'rejected')).toMatchObject({ reason: { status: 409 } });
+  });
+
+  it('#9 drops late events from the previous socket on node change', async () => {
+    const sockets: Socket[] = [];
+    class Socket {
+      onmessage?: (m: {data: string}) => void;
+      close = vi.fn();
+      constructor(public url: string) { sockets.push(this); }
+    }
+    vi.stubGlobal('window', {});
+    vi.stubGlobal('WebSocket', Socket);
+    let baseUrl = 'https://a.test';
+    const remote = new RemoteDirectBackend(async () => ({ baseUrl, bearerToken: '', useWasmAccel: true }));
+    const onFileChanged = vi.fn();
+    const stop = remote.subscribeEvents({ onFileChanged });
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    stop();
+    expect(sockets[0].close).toHaveBeenCalled();
+    baseUrl = 'https://b.test';
+    const stopNext = remote.subscribeEvents({ onFileChanged });
+    await vi.waitFor(() => expect(sockets[1]?.url).toContain('wss://b.test/'));
+    sockets.forEach(sock => sock.onmessage?.({ data: JSON.stringify({ topic: 'file_changed', data: { path: sock.url } }) }));
+    expect(onFileChanged).toHaveBeenCalledTimes(1);
+    expect(onFileChanged).toHaveBeenCalledWith({ path: sockets[1].url });
+    stopNext();
+  });
+
   it('#2 isolates A/B node offline outboxes so Node A edits NEVER leak into Node B', async () => {
     const initial = 'Shared by Author\ninstruments:PNO\nv0\n';
     const nodeA = await spawnNode('/ws-node-a', { 'shared.tymp': initial });
@@ -464,7 +498,8 @@ describe('Round-2 cross-layer review regressions (#1-#3, #5-#8, #13-#16)', () =>
     // Go offline on Node A and edit shared.tymp
     setOnlineFlag(false);
     const editA = 'Shared by Author\ninstruments:PNO\nedited-on-node-A\n';
-    const savedOffline = await hybrid.saveFile('shared.tymp', editA, 'manual', { expectedSha256: openedA.sha256 });
+    const savedOffline = await hybrid.saveFile('shared.tymp', editA, 'autosave', { expectedSha256: openedA.sha256, workspaceRoot: 'local://TympStudio' });
+    expect((await localWorkspace.getOutbox(scopeA))[0].workspaceRoot).toBe('/ws-node-a');
     expect(savedOffline.queued).toBe(true);
     expect((await localWorkspace.getOutbox(scopeA)).length).toBe(1);
 

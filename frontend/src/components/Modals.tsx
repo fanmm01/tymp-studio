@@ -38,7 +38,7 @@ import { AppUpdateModal } from './AppUpdateModal';
 import { MarkdownView } from './MarkdownView';
 import { ServerPairModal } from './ServerPairModal';
 import { ThemeModal } from './ThemeSwitcher';
-import { SPACEBAR_BEHAVIOR_META, type SpacebarBehavior } from '../editor/spaceTransaction';
+import { defaults, describeKey, keyLabels, keyNames, scopes, type EditKey, type GridKeys } from '../editor/gridKeys';
 import { useStudioStore } from '../store/studioStore';
 
 const VALID_BEAT_TYPES = new Set([1, 2, 4, 8, 16, 32]);
@@ -1537,13 +1537,9 @@ const CommandPalette: React.FC<{ onClose: () => void }> = ({ onClose }) => {
       { label: 'AI: 新建空白会话（开启全新上下文）', kbd: '', run: () => { st.setRightTab('ai'); st.createNewAiSession(); } },
       { label: 'AI: 清空当前会话并重置上下文', kbd: '', run: () => { st.setRightTab('ai'); st.clearCurrentAiSession(); } },
       {
-        label: `切换空格键默认行为（当前：${SPACEBAR_BEHAVIOR_META[st.spacebarBehavior].shortLabel}）`,
+        label: '空格、退格与自动保存设置',
         kbd: '',
-        run: () => {
-          st.cycleSpacebarBehavior();
-          const next = useStudioStore.getState().spacebarBehavior;
-          st.showToast(`空格键默认行为已切至：${SPACEBAR_BEHAVIOR_META[next].shortLabel}`, 'info');
-        },
+        run: () => st.setModal('settings'),
       },
       { label: '打开混音台 Mixer', kbd: '', run: () => st.setBottomTab('mixer') },
       { label: '打开简谱矢量预览', kbd: '', run: () => st.setBottomTab('jianpu') },
@@ -1615,21 +1611,22 @@ const CommandPalette: React.FC<{ onClose: () => void }> = ({ onClose }) => {
 
 /* ── 8. Keymap Help Modal ───────────────────────────────────────────────── */
 const KeymapHelpModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
+  const keys = useStudioStore(s => s.gridKeys);
   const rows: [string, string][] = [
     ['左键任意空白格', '虚拟光标直达（不污染文件；键入时按需补空格）'],
     ['Ctrl + 单击 / 拖拽', '离散加选 / 再次点击反选（支持跨行与批量编辑）'],
     ['Shift + 单击 / 拖拽 / 方向键', '从锚点创建单行或跨行矩形块选区（Ctrl+Shift 追加块选）'],
     ['Ctrl + A', '三段渐进全选：当前行 → 当前组 → 当前作品全部展开声部'],
     ['Esc', '优先清空选区；无选区时退出 AUX-INS 模式'],
-    ['Space（空格）', '可在「编辑器设置」切三档：当前行插空右推（默认）/ 整组连同速度力度等指示同步右移 / 播放与暂停（此时 Shift+Space 插空）'],
-    ['Shift + Space / Ctrl+Alt+Space / F5', '播放 / 暂停实时试听（若空格已设为控播，则 Shift+Space 改为插入空格）'],
+    ...(Object.keys(keyNames) as EditKey[]).map((k): [string,string] => [keyNames[k], describeKey(keys, k)]),
+    ['F5 / Alt+Space / Ctrl+Alt+Space', '播放 / 暂停实时试听'],
+    ['~ / - / _', '还原单音 / 降半音 / 延续前音（如 7 %_65）'],
     ['Tab', '跳到下一整拍（4/4 = 四分音符 4 列；3/8·6/8·7/8·9/8·12/8 = 八分音符 2 列）'],
     ['Shift + Tab', '默认跳拍组（二/四/不规则拍 = 2 拍；3n 拍 = 3 拍，不规则小节末自动截齐）'],
     ['|7/8（组头/和弦/组尾/无=机动行）', '中途改拍号（自动更新小节线、标尺徽章、MusicXML 与 .svp）'],
     ['单击歌词条', '从单击位置起直接逐字内联编辑歌词（支持 IME、*l|"..." 行外记号保护）'],
     ['Alt + ← / →', '逐拍左/右移动；Ctrl + ← / → 逐小节移动（配 Shift 扩选）'],
-    ['Backspace / Delete', '有选区时批量清为空格；无选区退格在全空白拍内智能退回上一拍（默认联动清除从属附加符与歌词）'],
-    ['Shift + Backspace', '退格前移：删除光标左侧 1 列（或选中区）并使后续前移，同步前移裸附加行并保护 |vb 等指令段'],
+    ['Delete', '清空当前格或选区'],
     ['Insert', '切换 EDIT 记谱模式 ↔ AUX-INS 机动行/歌词插入模式'],
     [". ' * + - ~ (AUX-INS)", '向最近空机动行写入符号（有选区时一键批量施加），满行自动插行并重编号 @lN'],
     ['Backspace / Del (AUX-INS)', '弹出最上方机动符号（支持多选区批量弹出；自动空行自动折叠）'],
@@ -1704,6 +1701,8 @@ const UnsavedGuardModal: React.FC = () => {
 const SaveConflictModal: React.FC = () => {
   const saveConflict = useStudioStore((s) => s.saveConflict);
   const resolveSaveConflict = useStudioStore((s) => s.resolveSaveConflict);
+  const draft = useStudioStore(s => s.content);
+  const disk = useStudioStore(s => s.savedContent);
   const [busy, setBusy] = useState(false);
   if (!saveConflict) return null;
 
@@ -1752,6 +1751,12 @@ const SaveConflictModal: React.FC = () => {
           文件 <code style={{ fontFamily: 'var(--font-mono)' }}>{saveConflict.filePath}</code> 在上次读取后已被其他标签页或外部程序修改。
           为避免静默覆盖他人改动，本次保存已中止。
         </div>
+        {saveConflict.reason === 'recovery' && (
+          <details><summary>比较恢复草稿与磁盘原谱</summary>
+            <strong>本地草稿</strong><pre style={{overflow:'auto',maxHeight:120}}>{draft}</pre>
+            <strong>磁盘原谱</strong><pre style={{overflow:'auto',maxHeight:120}}>{disk}</pre>
+          </details>
+        )}
         {saveConflict.message && (
           <div style={{ color: 'var(--text-secondary)', fontSize: 11.5 }}>{saveConflict.message}</div>
         )}
@@ -1787,8 +1792,10 @@ const EditorSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose }) => 
   const setMoveCursorOnStop = useStudioStore((s) => s.setMoveCursorOnStop);
   const autoSyncTimestamp = useStudioStore((s) => s.autoSyncTimestamp);
   const setAutoSyncTimestamp = useStudioStore((s) => s.setAutoSyncTimestamp);
-  const spacebarBehavior = useStudioStore((s) => s.spacebarBehavior);
-  const setSpacebarBehavior = useStudioStore((s) => s.setSpacebarBehavior);
+  const keys = useStudioStore(s => s.gridKeys);
+  const setKeys = useStudioStore(s => s.setGridKeys);
+  const delay = useStudioStore(s => s.autoSaveSeconds);
+  const setDelay = useStudioStore(s => s.setAutoSaveSeconds);
   const shiftTabPreset = useStudioStore((s) => s.shiftTabPreset);
   const setShiftTabPreset = useStudioStore((s) => s.setShiftTabPreset);
   const lyricGapStrategy = useStudioStore((s) => s.lyricGapStrategy);
@@ -1845,21 +1852,29 @@ const EditorSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose }) => 
         </label>
 
         <div className="field">
-          <label>空格键默认行为</label>
-          <select
-            value={spacebarBehavior}
-            onChange={(e) => setSpacebarBehavior(e.target.value as SpacebarBehavior)}
-            data-testid="setting-spacebar-behavior"
-          >
-            <option value="insert-space">{SPACEBAR_BEHAVIOR_META['insert-space'].label}</option>
-            <option value="shift-group-all">{SPACEBAR_BEHAVIOR_META['shift-group-all'].label}</option>
-            <option value="play-pause">{SPACEBAR_BEHAVIOR_META['play-pause'].label}</option>
+          <label>自动保存原谱</label>
+          <select value={delay} data-testid="setting-autosave" onChange={e => setDelay(Number(e.target.value))}>
+            {[0,1,3,5,10,30].map(d => <option key={d} value={d}>{d ? '停笔 ' + d + ' 秒后保存' : '关闭'}</option>)}
           </select>
-          <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4, lineHeight: 1.45 }}>
-            {SPACEBAR_BEHAVIOR_META[spacebarBehavior].desc}
-          </div>
         </div>
-
+        <div className="grid-2">
+          {(Object.keys(keyNames) as EditKey[]).map(k => (
+            <label key={k} className="field">{keyNames[k]}
+              <select value={keys[k]} data-testid={'setting-' + k} onChange={e => setKeys({ ...keys, [k]: e.target.value })}>
+                {Object.entries(keyLabels(k)).map(([value,label]) => <option key={value} value={value}>{label}</option>)}
+              </select>
+            </label>
+          ))}
+          <label className="field">插删列联动范围
+            <select value={keys.scope} onChange={e => setKeys({ ...keys, scope: e.target.value as GridKeys['scope'] })}>
+              {Object.entries(scopes).map(([value,label]) => <option key={value} value={value}>{label}</option>)}
+            </select>
+          </label>
+          <button type="button" className="btn" onClick={() => setKeys({ ...defaults })}>恢复默认键位</button>
+        </div>
+        <label><input type="checkbox" checked={keys.smart} onChange={e => setKeys({ ...keys, smart: e.target.checked })}/> 普通退格智能空拍回退</label>
+        <label><input type="checkbox" checked={keys.confirm} onChange={e => setKeys({ ...keys, confirm: e.target.checked })}/> 整组删列影响其他声部时确认</label>
+        <small>F5 / Alt+Space 播放或暂停。系统占用 Alt+Space 时可用 F5。</small>
         <div className="grid-2">
           <div className="field">
             <label>Shift+Tab 跳拍预设</label>

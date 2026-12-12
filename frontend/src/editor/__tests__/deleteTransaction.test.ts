@@ -3,6 +3,7 @@ import type { AstNote, AstResponse, SparseLyricDraft } from '../../api/types';
 import { getCompletions } from '../../intellisense/providers';
 import {
   buildGridDeleteTx,
+  buildNoteInputTx,
   removeLyricSlotsFromMusic,
   rippleShiftAuxMusicLeft,
 } from '../deleteTransaction';
@@ -133,6 +134,26 @@ describe('v1.1 #3: cascade delete of note-owned aux symbols & lyrics (protecting
     expect(out[3]).toBe('/*lyr*/ ||*l|"一 三 四 五 六"|mf|rit.'); // "二" deleted, |mf|rit. preserved byte-for-byte!
     // Sparse drafts updated: slot 1 removed, slot 5 shifted down to 4
     expect(res.nextDrafts).toEqual([{ voiceLine: 2, slot: 4, col: 13, text: '草稿六' }]);
+  });
+
+  it('brings back drafts only for the unchanged voice and empty cell, never old pitch modifiers', () => {
+    const { doc, ast } = makeFixture();
+    const caret = {line:2,col:2};
+    const drafts = [{voiceLine:2,col:2,slot:1,text:'原词'},{voiceLine:2,col:13,slot:5,text:'后词'}];
+    const {tx,nextDrafts} = buildGridDeleteTx(doc,ast,{kind:'delete',ranges:[{line:2,colStart:2,colEnd:3}],
+      prevCaret:caret,nextCaret:caret,currentDrafts:drafts,cascadeDelete:true});
+    const afterText = applyTransactionText(doc,tx.ops);
+    const previous = {label:tx.label,beforeText:doc,afterText,prevCaret:caret,nextCaret:caret,lyricRepair:tx.lyricRepair};
+    const insert = (line=2, text=afterText, ds=nextDrafts) =>
+      buildNoteInputTx(text,ast,{line,col:2},'7',8,true,ds,previous);
+    expect(insert().nextDrafts).toEqual(drafts);
+    const final = applyTransactionText(afterText,insert().ops).split('\n');
+    expect(final[3]).toBe(doc.split('\n')[3]);
+    expect(final[0]).toBe(afterText.split('\n')[0]);
+    expect(final[2]).toBe(afterText.split('\n')[2]);
+    expect(insert(3).ops).toHaveLength(1);
+    expect(insert(2,afterText.replace('一','改')).ops).toHaveLength(1);
+    expect(insert(2,afterText,[]).ops).toHaveLength(1);
   });
 
   it('NEVER deletes tempo/dynamic pipe directives (|vb140) sitting directly above a deleted note', () => {

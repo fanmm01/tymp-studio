@@ -135,6 +135,11 @@ export function getCompletions(params: {
   const tok = isContiguousPipe ? rawTok.slice(lastPipeIdx) : rawTok;
   const items: CompletionItem[] = [];
 
+  if (role === 'numeric' && /^%{1,2}$/.test(tok)) {
+    items.push({ id: 'hold-in-tuplet', label: tok + '_', insertText: tok + '_', replaceLen: tok.length,
+      detail: '延续前音一份连音时值，例如 7 %_65', kind: 'snippet', priority: 90 });
+  }
+
   // 1) @lN line copy & ^±M parallel harmony
   const refM = tok.match(/^@l(\d*)\^?([+-]?\d*)$/);
   if (refM && ast) {

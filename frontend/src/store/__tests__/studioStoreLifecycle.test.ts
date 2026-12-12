@@ -1,3 +1,4 @@
+import { buildGridDeleteTx, buildNoteInputTx } from '../../editor/deleteTransaction';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AstResponse, FileReadResult, PatchProposal, ProjectMeta } from '../../api/types';
 
@@ -43,6 +44,8 @@ function makeFileRes(path: string, content: string, sha256: string, title = path
 }
 
 const mockApi = vi.hoisted(() => ({
+  remote: false,
+  scope: 'A',
   authStatus: vi.fn(),
   openFile: vi.fn(),
   saveFile: vi.fn(),
@@ -73,7 +76,12 @@ vi.mock('../../api/client', () => ({
     aiRollbackTurn: vi.fn(),
     redeemInvite: vi.fn(),
   },
-  isWailsDesktop: () => true,
+  isWailsDesktop: () => !mockApi.remote,
+  engineController: {
+    getMode: () => 'remote',
+    getActiveScopeKey: () => mockApi.scope,
+    clearActiveSessionToken: async () => {},
+  },
 }));
 
 vi.mock('../../audio/AudioEngine', () => ({
@@ -95,6 +103,8 @@ import { __resetStoreInternalTimersForTest, useStudioStore } from '../studioStor
 describe('studioStore lifecycle & race condition guards (#2, #3, #4, #8, #9, #11)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockApi.remote = false;
+    mockApi.scope = 'A';
     vi.stubGlobal('window', {
       setTimeout: (fn: () => void, ms?: number) => globalThis.setTimeout(fn, ms),
       clearTimeout: (id?: number) => globalThis.clearTimeout(id),
@@ -122,6 +132,8 @@ describe('studioStore lifecycle & race condition guards (#2, #3, #4, #8, #9, #11
     mockApi.systemInfo.mockResolvedValue(sys1);
     useStudioStore.setState({
       system: sys1,
+      auth: null,
+      autoSaveSeconds: 3,
       filePath: '',
       content: '',
       savedContent: '',
@@ -474,5 +486,162 @@ describe('studioStore lifecycle & race condition guards (#2, #3, #4, #8, #9, #11
     await useStudioStore.getState().refreshSystemInfo();
     expect(useStudioStore.getState().system?.ai.hasAgy).toBe(true);
     expect(useStudioStore.getState().aiDefaultModel).toBe('gemini-4-neon-high');
+  });
+
+  const state = useStudioStore.getState;
+  function edit() {
+    vi.useFakeTimers();
+    state().loadOpenedResult(makeFileRes('song.tymp','base','sha0'));
+    state().setContentRaw('v1');
+  }
+
+  it('debounces text only and serializes a manual save behind the current request', async () => {
+    edit();
+    const one = makeDeferred<{ok:boolean;sha256:string}>();
+    mockApi.saveFile.mockReturnValueOnce(one.promise).mockResolvedValueOnce({ok:true,sha256:'sha3'});
+    await vi.advanceTimersByTimeAsync(2500);
+    state().setContentRaw('v2');
+    await vi.advanceTimersByTimeAsync(2800);
+    state().setCaret({line:1,col:3});
+    expect(mockApi.saveFile).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(mockApi.saveFile).toHaveBeenCalledWith('song.tymp','v2','autosave',expect.objectContaining({expectedSha256:'sha0'}));
+    state().setContentRaw('v3');
+    const manual = state().saveCurrentFile();
+    expect(mockApi.saveFile).toHaveBeenCalledTimes(1);
+    one.resolve({ok:true,sha256:'sha2'});
+    expect(await manual).toBe(true);
+    expect(mockApi.saveFile).toHaveBeenLastCalledWith('song.tymp','v3','manual',expect.objectContaining({expectedSha256:'sha2'}));
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(mockApi.saveFile).toHaveBeenCalledTimes(2);
+    expect(state().dirty).toBe(false);
+  });
+  it('cancels disabled and stale timers and saves on background with queued status', async () => {
+    edit();
+    state().setAutoSaveSeconds(0);
+    state().saveInBackground();
+    await vi.advanceTimersByTimeAsync(8000);
+    state().setAutoSaveSeconds(1);
+    state().loadOpenedResult(makeFileRes('other.tymp','base','sha1'));
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(mockApi.saveFile).not.toHaveBeenCalled();
+    mockApi.saveFile.mockResolvedValueOnce({ok:true,sha256:'sha2',queued:true});
+    state().setContentRaw('latest');
+    state().saveInBackground();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(mockApi.saveFile).toHaveBeenCalledTimes(1);
+    expect(state().saveState).toBe('已本地保存，等待同步');
+  });
+  it('never forces or repeatedly retries a cancelled autosave conflict', async () => {
+    edit();
+    mockApi.saveFile.mockRejectedValueOnce(Object.assign(new Error('changed'), {status:409,code:'conflict'}));
+    await vi.advanceTimersByTimeAsync(3100);
+    expect(state().saveConflict?.reason).toBe('autosave');
+    await state().resolveSaveConflict('cancel');
+    state().setContentRaw('v2');
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(state().dirty).toBe(true);
+    expect(mockApi.saveFile).toHaveBeenCalledTimes(1);
+    expect(mockApi.saveFile.mock.calls[0][3].force).toBeFalsy();
+  });
+  it('isolates recovery by node, user, workspace and path and compares the remote baseline', async () => {
+    const data = new Map<string,string>();
+    vi.stubGlobal('sessionStorage',{getItem:(k:string)=>data.get(k),setItem:(k:string,v:string)=>data.set(k,v),removeItem:(k:string)=>data.delete(k)});
+    mockApi.remote = true;
+    const user = (username: string) => useStudioStore.setState({ auth: { username, authenticated:true } as NonNullable<ReturnType<typeof state>['auth']> });
+    user('alice');
+    edit();
+    mockApi.saveFile.mockRejectedValueOnce(new Error('offline'));
+    await vi.advanceTimersByTimeAsync(3100);
+    expect(state().saveState).toBe('保存失败');
+    expect(state().dirty).toBe(true);
+    const load = () => state().loadOpenedResult(makeFileRes('song.tymp','other','other-sha'));
+    mockApi.scope = 'B';
+    load();
+    expect(state().content).toBe('other');
+    mockApi.scope = 'A';
+    user('bob');
+    load();
+    expect(state().content).toBe('other');
+    user('alice');
+    load();
+    expect(state().content).toBe('v1');
+    expect(state().saveConflict?.reason).toBe('recovery');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(mockApi.saveFile).toHaveBeenCalledTimes(1);
+    mockApi.openFile.mockResolvedValueOnce(makeFileRes('song.tymp','other','other-sha'));
+    await state().resolveSaveConflict('reload');
+    expect(state().content).toBe('other');
+  });
+  it('unmounts expired account data even when the next workspace is empty and storage is full', async () => {
+    mockApi.remote = true;
+    vi.stubGlobal('sessionStorage', { setItem() { throw new Error('quota'); }, getItem: () => null });
+    const auth = { username:'alice', authenticated:true, authEnabled:true };
+    useStudioStore.setState({auth:auth as NonNullable<ReturnType<typeof state>['auth']>});
+    edit();
+    await state().handleSessionExpired('expired');
+    expect(state().filePath).toBe('');
+    expect(state().content).toBe('');
+    expect(state().undoStack).toHaveLength(0);
+    mockApi.authStatus.mockResolvedValueOnce({...auth,username:'bob'});
+    await state().boot();
+    expect(state().content).toBe('');
+    const load = () => state().loadOpenedResult(makeFileRes('song.tymp','base','sha0'));
+    load();
+    expect(state().content).toBe('base');
+    useStudioStore.setState({auth:auth as NonNullable<ReturnType<typeof state>['auth']>});
+    load();
+    expect(state().content).toBe('v1');
+    expect(state().dirty).toBe(true);
+    expect(state().saveConflict).toBeNull();
+  });
+  it('guards external workspace changes while dirty', async () => {
+    edit();
+    const pending = state().handleWorkspaceChangedExternal('/ws2');
+    expect(state().unsavedPrompt).toBeTruthy();
+    state().resolveUnsavedPrompt('cancel');
+    await pending;
+    expect(state().content).toBe('v1');
+    expect(state().dirty).toBe(true);
+  });
+  it('keeps the original syllable through autosave, refill, undo and redo', async () => {
+    vi.useFakeTimers();
+    const file = makeFileRes('spring.tymp','>4        ||1 2 3 4\n/*lyric*/ ||春风又来','old');
+    file.ast.voices = [{line:1,notes:[{originKind:0,lyricSlot:1,srcCol:2}],lyricLines:[2],
+      auxAboveLines:[],auxBelowLines:[]}] as unknown as AstResponse['voices'];
+    state().loadOpenedResult(file);
+    const caret = {line:1,col:2};
+    mockApi.saveFile.mockResolvedValueOnce({ok:true,sha256:'new'});
+    const {tx} = buildGridDeleteTx(file.content,file.ast,{kind:'delete',cascadeDelete:true,
+      ranges:[{line:1,colStart:2,colEnd:3}],prevCaret:caret,nextCaret:caret});
+    await state().commitTransaction(tx);
+    await vi.advanceTimersByTimeAsync(3200);
+    expect(state().dirty).toBe(false);
+    expect(state().content).toContain('春又来');
+    state().setCaret({line:1,col:4});
+    state().setCaret(caret);
+    await state().commitTransaction(buildNoteInputTx(state().content,state().ast!,caret,'6',10,true,[],state().undoStack.at(-1)));
+    const expected = file.content.replace('1 2','1 6');
+    expect(state().content).toBe(expected);
+    state().undo();
+    expect(state().content).toContain('春又来');
+    expect(state().dirty).toBe(false);
+    state().redo();
+    expect(state().content).toBe(expected);
+  });
+
+  it('restores sparse drafts and caret in the same undo/redo operation', async () => {
+    vi.useFakeTimers();
+    const draft = {voiceLine:1,col:0,slot:0,text:'词'};
+    state().loadOpenedResult({...makeFileRes('song.tymp','1','sha0'),meta:{version:1,lyricDrafts:[draft]}});
+    await state().commitTransaction({ label:'删列',ops:[{kind:'set_line',line:1,text:' '}],
+      nextDrafts:[],prevCaret:{line:1,col:1},nextCaret:{line:1,col:0} });
+    expect(state().meta.lyricDrafts).toEqual([]);
+    state().undo();
+    expect(state().meta.lyricDrafts).toEqual([draft]);
+    expect(state().caret.col).toBe(1);
+    state().redo();
+    expect(state().meta.lyricDrafts).toEqual([]);
+    expect(state().caret.col).toBe(0);
   });
 });

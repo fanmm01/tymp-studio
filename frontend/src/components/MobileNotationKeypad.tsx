@@ -1,3 +1,4 @@
+import { describeKey } from '../editor/gridKeys';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
@@ -136,7 +137,16 @@ function useHoldRepeat(fn: () => void, initialDelayMs = 300, intervalMs = 65) {
     }
   }, []);
 
-  useEffect(() => () => stop(), [stop]);
+  useEffect(() => {
+    const cancel = () => stop();
+    window.addEventListener('blur', cancel);
+    document.addEventListener('visibilitychange', cancel);
+    return () => {
+      cancel();
+      window.removeEventListener('blur', cancel);
+      document.removeEventListener('visibilitychange', cancel);
+    };
+  }, [stop]);
 
   const start = useCallback((e: React.PointerEvent) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
@@ -261,6 +271,9 @@ export const MobileNotationKeypad: React.FC<Props> = ({
   const rightHold = useHoldRepeat(() => dispatchGridAction({ kind: 'arrow', dir: 'right' }));
   const upHold = useHoldRepeat(() => dispatchGridAction({ kind: 'arrow', dir: 'up' }));
   const downHold = useHoldRepeat(() => dispatchGridAction({ kind: 'arrow', dir: 'down' }));
+  const keys = useStudioStore(s => s.gridKeys);
+  const spaceHold = useHoldRepeat(() => dispatchGridAction({ kind: 'space' }));
+  const shiftSpaceHold = useHoldRepeat(() => dispatchGridAction({ kind: 'space', shift: true }));
   const bsHold = useHoldRepeat(() => {
     if (editMode === 'aux-ins') dispatchGridAction({ kind: 'aux_pop' });
     else dispatchGridAction({ kind: 'backspace' });
@@ -393,14 +406,12 @@ export const MobileNotationKeypad: React.FC<Props> = ({
         <button
           type="button"
           className="mk-util-btn"
-          data-testid="mk-space"
-          onClick={() => {
-            hapticTap('light');
-            dispatchGridAction({ kind: 'space' });
-          }}
-        >
-          ␣空格
-        </button>
+          data-testid="mk-space" {...spaceHold}
+          title={describeKey(keys, 'space')}
+        >␣空格</button>
+        <button type="button" className="mk-util-btn mk-hold-key" data-testid="mk-shift-space"
+          {...shiftSpaceHold} title={describeKey(keys, 'shiftSpace')} aria-label={'Shift+Space ' + describeKey(keys, 'shiftSpace')}
+        >⇧␣</button>
         <button
           type="button"
           className="mk-util-btn"
@@ -423,15 +434,15 @@ export const MobileNotationKeypad: React.FC<Props> = ({
         >
           ⇧Tab
         </button>
-        <button type="button" className="mk-util-btn mk-icon mk-hold-key" {...bsHold} aria-label="退格 / 弹出" data-testid="mk-backspace">
+        <button type="button" className="mk-util-btn mk-icon mk-hold-key" {...bsHold} aria-label={editMode === 'aux-ins' ? '弹出' : describeKey(keys, 'backspace')} data-testid="mk-backspace">
           <Delete size={16} />
         </button>
         <button
           type="button"
           className="mk-util-btn mk-hold-key"
           {...shiftBsHold}
-          aria-label="退格前移 (Shift+Backspace)"
-          title="退格前移 (Shift+Backspace)：删除左侧列并使后续前移"
+          aria-label={'Shift+Backspace ' + describeKey(keys, 'shiftBackspace')}
+          title={editMode === 'aux-ins' ? '弹出' : describeKey(keys, 'shiftBackspace')}
           data-testid="mk-shift-backspace"
         >
           ⇧⌫
@@ -517,7 +528,8 @@ export const MobileNotationKeypad: React.FC<Props> = ({
           <div className="mk-row mk-row-symbols">
             {[
               { lbl: '0', sub: '休', txt: '0' },
-              { lbl: '-', sub: '延', txt: '-' },
+              { lbl: '-', sub: '降', txt: '-' },
+              { lbl: '_', sub: '延', txt: '_' },
               { lbl: '+', sub: '升', txt: '+' },
               { lbl: "'", sub: '高', txt: "'" },
               { lbl: '.', sub: '低', txt: '.' },
@@ -531,6 +543,8 @@ export const MobileNotationKeypad: React.FC<Props> = ({
                 key={it.lbl}
                 type="button"
                 className="mk-key mk-sym"
+                title={it.txt === '_' ? '延续前音' : it.sub}
+                data-testid={'mk-symbol-' + it.txt}
                 onClick={() => {
                   hapticTap('light');
                   dispatchGridAction({ kind: 'type', text: it.txt });

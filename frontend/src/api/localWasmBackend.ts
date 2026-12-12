@@ -201,7 +201,7 @@ export class LocalWasmBackend implements StudioBackend {
 
   public async systemInfo(): Promise<SystemInfo> {
     return {
-      version: '1.0-mobile-wasm',
+      version: '1.4.1',
       mode: 'web',
       workspaceRoot: 'local://TympStudio',
       authEnabled: false,
@@ -258,18 +258,8 @@ export class LocalWasmBackend implements StudioBackend {
     reason = 'save',
     opts?: { expectedSha256?: string; workspaceRoot?: string; force?: boolean }
   ) {
-    if (opts?.expectedSha256 && !opts.force) {
-      const cur = await localWorkspace.readFile(path);
-      if (cur && cur.sha256 !== opts.expectedSha256) {
-        const err = new Error('本地文件已被其他标签页修改') as ApiError;
-        err.status = 409;
-        err.code = 'conflict';
-        err.expectedSha256 = opts.expectedSha256;
-        err.currentSha256 = cur.sha256;
-        throw err;
-      }
-    }
-    const res = await localWorkspace.writeFile(path, content, reason, true);
+    const res = await localWorkspace.writeFile(path, content, reason, true, undefined,
+      opts?.force ? undefined : opts?.expectedSha256);
     return { ok: true, sha256: res.sha256 };
   }
 

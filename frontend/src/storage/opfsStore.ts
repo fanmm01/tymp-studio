@@ -472,13 +472,18 @@ export class LocalWorkspaceStore {
     content: string,
     reason = 'save',
     createSnapshot = true,
-    scopeKey?: string
+    scopeKey?: string,
+    expectedSha256?: string
   ): Promise<{ sha256: string; size: number; modTime: string }> {
     const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
     const norm = normalizeRelPath(path);
     const skey = storageKeyFor(scope, norm);
+    const conflict = (currentSha256: string) => Object.assign(new Error('本地文件已被其他标签页修改'), {
+      status: 409, code: 'conflict', expectedSha256, currentSha256,
+    });
     if (createSnapshot && !norm.endsWith('.tympproj.json')) {
       const prev = await this.readFile(norm, scope);
+      if (expectedSha256 && prev && prev.sha256 !== expectedSha256) throw conflict(prev.sha256);
       if (prev && prev.content !== content) {
         await this.pushSnapshot(norm, prev.content, reason, scope);
       }
@@ -490,12 +495,27 @@ export class LocalWorkspaceStore {
 
     const db = await openIDB();
     if (!db) {
+      const current = memFiles.get(skey);
+      if (expectedSha256 && current && current.sha256 !== expectedSha256) throw conflict(current.sha256);
       memFiles.set(skey, rec);
     } else {
       try {
         await new Promise<void>((resolve, reject) => {
           const tx = db.transaction(IDB_FILES, 'readwrite');
-          tx.objectStore(IDB_FILES).put(rec);
+          const store = tx.objectStore(IDB_FILES);
+          // Keep the final compare and put in the same read/write transaction across tabs.
+          if (!expectedSha256) store.put(rec);
+          else {
+            const request = store.get(skey);
+            request.onsuccess = () => {
+              const current = request.result as StoredFile | undefined;
+              if (current && current.sha256 !== expectedSha256) {
+                reject(conflict(current.sha256));
+                tx.abort();
+              } else store.put(rec);
+            };
+          }
+          tx.onabort = () => reject(tx.error);
           tx.oncomplete = () => resolve();
           tx.onerror = () => reject(tx.error);
         });
@@ -557,6 +577,8 @@ export class LocalWorkspaceStore {
     const skey = storageKeyFor(scope, norm);
     const list = await this.getRawSnapshots(norm, scope);
     const now = new Date().toISOString();
+    if (reason === 'autosave' && list.some(item => item.reason === 'autosave' &&
+        item.created.slice(0, 16) === now.slice(0, 16))) return;
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     list.unshift({
       id,

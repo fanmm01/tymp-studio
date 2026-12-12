@@ -98,6 +98,7 @@ typedef struct {
     char src_sym;         /* 解析时音区记号(0/1/2;-1=不参与重解析) */
     int  extra_oct;       /* 机动符号同向叠置的额外八度偏移(如 '' → +1) */
     int  src_acc;         /* 解析时后缀变音(不含固定变音) */
+    int  hold_limit;      /* Exclusive end column for an explicit sustain chain. */
     int  src_fixed_alter; /* 解析时刻该音级的固定变音快照(rechain 不被行尾覆盖) */
     int  src_oct_base;    /* 若 >0,表示从此音起谱内 >N 重置了音区基准 */
     int  no_lyric;        /* 大跨度裸括号 (...) 内不分配歌词 */

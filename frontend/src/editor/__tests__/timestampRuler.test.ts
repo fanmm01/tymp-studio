@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest';
-import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { AstResponse, AstTimeSeg } from '../../api/types';
@@ -117,10 +116,13 @@ describe('timestampRuler auto-sync & multi-meter alignment', () => {
     expect(manualRes.text).toContain('harmony >4      ||@l5');
   });
 
-  it('auto-completes real multi-meter sample_workspace/在过往中溺亡的.tymp cleanly with zero new WASM diagnostics', async () => {
-    const samplePath = path.join(repoRoot, 'sample_workspace', '在过往中溺亡的.tymp');
-    if (!fs.existsSync(samplePath)) return;
-    const raw = fs.readFileSync(samplePath, 'utf8');
+  it('auto-completes a deterministic truncated multi-meter fixture without new diagnostics', async () => {
+    const raw = [
+      'Ruler by Tester', 'instruments: PNO', '#timestamp:     |||   .   .   ',
+      '{ |3/4 |=C }    ||            |16/16          |6/8',
+      '>4              ||' + '1   2   3   '.repeat(160),
+      '#timestamp:     |||   .   .   ', '}               ||', ''
+    ].join('\n');
     const m = await loadWasm();
     const beforeAst = wasmParseAst(m, raw);
     const beforeLines = raw.replace(/\r\n/g, '\n').split('\n');
@@ -129,14 +131,14 @@ describe('timestampRuler auto-sync & multi-meter alignment', () => {
 
     const synced = syncTimestampRulers(raw, beforeAst, { insertMissing: false });
     expect(synced.changed).toBe(true);
-    expect(synced.updatedLines).toBe(2); // L3 & L13
+    expect(synced.updatedLines).toBe(2); // L3 & L6
     expect(synced.insertedLines).toBe(0);
 
     const afterLines = synced.text.replace(/\r\n/g, '\n').split('\n');
     expect(afterLines.length).toBe(beforeLines.length); // ZERO line count shift!
     const l3Music = afterLines[2].slice(afterLines[2].indexOf('||') + 2);
-    const l13Music = afterLines[12].slice(afterLines[12].indexOf('||') + 2);
-    expect(l3Music).toBe(l13Music);
+    const l6Music = afterLines[5].slice(afterLines[5].indexOf('||') + 2);
+    expect(l3Music).toBe(l6Music);
     expect(l3Music.length).toBeGreaterThan(1800);
     // Verify mid-score meter change markers (e.g. 16/16 `|...............` and 6/8 `| . . . . . `)
     expect(l3Music).toContain('|...............');

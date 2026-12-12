@@ -1,3 +1,8 @@
+import { buildGridDeleteTx, buildNoteInputTx } from '../../editor/deleteTransaction';
+import type { AppliedUndo, Transaction } from '../../editor/documentModel';
+import { naturalize } from '../../editor/auxTransaction';
+import { applyTransactionText } from '../../editor/documentModel';
+import os from 'node:os';
 import { describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -7,7 +12,7 @@ import type { AstResponse } from '../../api/types';
 import { parsePairingString } from '../../api/serverProfiles';
 import { LocalWorkspaceStore } from '../../storage/opfsStore';
 import { renderJianpuSVG } from '../jianpuSvg';
-import { buildTimeline, getActiveTempoInfoAt } from '../../audio/AudioEngine';
+import { extractNotes, buildTimeline, getActiveTempoInfoAt } from '../../audio/AudioEngine';
 import { buildSmfFromAst } from '../smfBuilder';
 
 interface WasmMod {
@@ -29,8 +34,12 @@ interface WasmMod {
 const repoRoot = path.resolve(process.cwd(), '..');
 const wasmJsPath = path.join(repoRoot, 'frontend', 'public', 'wasm', 'tymp-core.js');
 const wasmBinPath = path.join(repoRoot, 'frontend', 'public', 'wasm', 'tymp-core.wasm');
-const nativeXmlExe = path.join(repoRoot, 'core', 'tymp2musicxml.exe');
-const nativeSvpExe = path.join(repoRoot, 'core', 'tymp2svp.exe');
+// A running desktop instance can lock core/*.exe. Accept a newer local release build.
+const nativeDirs = [path.join(repoRoot, 'core'), path.join(repoRoot, 'dist', 'v1.4.1', 'windows', 'core')];
+const buildTime = (dir: string) => fs.statSync(path.join(dir, 'tymp2musicxml.exe'), { throwIfNoEntry: false })?.mtimeMs ?? 0;
+const coreDir = process.env.TYMP_TEST_CORE || nativeDirs.sort((a,b) => buildTime(b) - buildTime(a))[0];
+const nativeXmlExe = path.join(coreDir, 'tymp2musicxml.exe');
+const nativeSvpExe = path.join(coreDir, 'tymp2svp.exe');
 
 const enc = new TextEncoder();
 const dec = new TextDecoder('utf-8');
@@ -740,5 +749,170 @@ describe('Pure C99 WASM core parity, memory leak check & TS exporters', () => {
         if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
       }
     }
+  });
+});
+
+describe('v1.4.1 sustain, accidental reset and export parity', () => {
+  const song = (body: string, aux = '', fixed = '') => [
+    'Hold by Tester', '{ |4/4 |=C ' + fixed + ' }||', '            ||' + aux,
+    '>4          ||' + body, '/*lyrics*/  ||一二三四五', '}           ||', ''
+  ].join('\n');
+
+  it.each([
+    ['7 %_65', [7,6,5]], ['7_65',[7,6,5]], ['%6_5',[6,5]],
+    ['7 %%_654',[7,6,5,4]], ['7 %__5',[7,5]], ['7__65',[7,6,5]],
+    ['7               _65',[7,6,5]], ['7 %_65432',[7,6,5,4,3,2]]
+  ] as const)('holds %s with no additional attack or lyric', async (body, degrees) => {
+    const m = await loadWasm();
+    const score = song(body, '+');
+    const ast = wasmParseAst(m, score);
+    const notes = ast.voices[0].notes;
+    const attacks = notes.filter(n => !n.isRest && !n.tieStop);
+    expect(attacks.map(n => n.degree)).toEqual(degrees);
+    expect(attacks.map(n => n.lyricSlot)).toEqual(degrees.map((_, i) => i));
+    for (let i = 0; i < notes.length; i++) if (notes[i].tieStop) {
+      expect(notes[i].lyricSlot).toBe(-1);
+      expect(notes[i].midi).toBe(notes[i-1].midi);
+    }
+    expect(extractNotes(ast, x => x)).toHaveLength(degrees.length);
+    if (fs.existsSync(nativeXmlExe)) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(),'tymp-hold-'));
+      const tmp = path.join(dir, 'hold.tymp');
+      try {
+        fs.writeFileSync(tmp, score);
+        const native = JSON.parse(execFileSync(nativeXmlExe, ['-json-ast', tmp, '-']).toString());
+        expect(native.voices).toEqual(ast.voices);
+      } finally {
+        fs.unlinkSync(tmp);
+        fs.rmdirSync(dir);
+      }
+    }
+  });
+  it.each(['_65','0_65','%%_654','7 - _65'])('diagnoses an orphan %s while retaining following digits', async body => {
+    const ast = wasmParseAst(await loadWasm(), song(body));
+    expect(ast.diagnostics.some(d => d.code === 'HOLD_NO_SOURCE')).toBe(true);
+    expect(ast.voices[0].notes.filter(n => !n.isRest).map(n=>n.degree)).toContain(6);
+  });
+  it('preserves inversions, mark repeats, subdivision and the single-percent hard window', async () => {
+    const m = await loadWasm();
+    const marks = wasmParseAst(m, song('H_6   X _46', '', 'H&r"1_3_" X&r"1_3_"'));
+    expect(marks.diagnostics.some(d => d.code === 'HOLD_NO_SOURCE')).toBe(false);
+    expect(marks.voices[0].notes.slice(0,5).map(n=>n.midi)).toEqual([64,67,64,60,67]);
+    expect(wasmParseAst(m,song('1|__1234  6')).voices[0].notes.map(n=>n.degree)).toEqual([1,6]);
+    const notes = wasmParseAst(m,song('%17-6-543-')).voices[0].notes;
+    expect(notes.map(n => n.tmActual)).toEqual([5,5,5,5,5,0]);
+  });
+  it('enforces the two-bar limit through repeated holds', async () => {
+    const ast = wasmParseAst(await loadWasm(), song('7' + '_'.repeat(35) + '6'));
+    expect(extractNotes(ast, x => x)[0].endSec).toBe(32);
+  });
+  it('splits the last held member at two bars without advancing the next attack', async () => {
+    const ast = wasmParseAst(await loadWasm(), song('7' + ' '.repeat(30) + '%__5'));
+    const sounding = extractNotes(ast, x => x);
+    expect(sounding).toHaveLength(2);
+    expect(sounding[0].endSec).toBe(32);
+    expect(sounding[1].startSec).toBeCloseTo(31 + 8/3);
+  });
+  it('keeps 7 through the first third and merges the chain for audio, MIDI and SVP', async () => {
+    const m = await loadWasm();
+    const score = song('7 %_65');
+    const ast = wasmParseAst(m, score);
+    const notes = extractNotes(ast, x=>x);
+    expect(notes[0].endSec).toBeCloseTo(2+4/3);
+    expect(notes[1].startSec).toBeCloseTo(notes[0].endSec);
+    expect(notes[2].startSec).toBeCloseTo(2+8/3);
+    const smf = buildSmfFromAst(ast, 0);
+    expect(Array.from(smf).filter((b,i) => (b & 0xf0) === 0x90 && smf[i+2] === 92)).toHaveLength(3);
+    expect(renderJianpuSVG(ast, { workIdx: 0 }).pages[0]).toContain('>—</text>');
+    const len = m._malloc(4), inp = allocStr(m,score), opts = allocStr(m,'{"vocalsOnly":true}');
+    try {
+      const xml = dec.decode(takeBuf(m,m._tymp_wasm_export_musicxml(inp.ptr,inp.len,0,0,0,len),len));
+      expect(xml).toContain('<tie type="start"/>');
+      expect(xml).toContain('<tie type="stop"/>');
+      expect(xml).toContain('<actual-notes>3</actual-notes>');
+      const svp = JSON.parse(dec.decode(takeBuf(m,m._tymp_wasm_export_svp(inp.ptr,inp.len,opts.ptr,len),len)));
+      expect(svp.tracks[0].mainGroup.notes).toHaveLength(3);
+    } finally { m._free(inp.ptr); m._free(opts.ptr); m._free(len); }
+  });
+  it('resets inline and stacked accidentals, retains octaves and limits natural to one note', async () => {
+    const m = await loadWasm();
+    const ranges = [{line:4, colStart:0,colEnd:1}];
+    const reset = (s: string) => applyTransactionText(s,naturalize(s,wasmParseAst(m,s),{line:4,col:0},ranges).ops);
+    const clean = reset(song("7++'  7", '-'));
+    expect(clean).toContain("||7'    7");
+    expect(reset(clean)).toBe(clean);
+    const fixed = reset(song('7   7','+','|@[7-]'));
+    expect(wasmParseAst(m,fixed).voices[0].notes.map(n=>n.midi)).toEqual([71,70]);
+    expect(reset(fixed)).toBe(fixed);
+  });
+});
+
+describe('same-voice lyric repair using real WASM slots', () => {
+  async function score(body = '1 2 3 4', lyric = '春风又来') {
+    const m = await loadWasm();
+    let content = ['Repair by Tester','{ |4/4 |=C }||','>4          ||'+body,
+      '/*lyrics*/  ||'+lyric,'}           ||',''].join('\n');
+    let previous: AppliedUndo | undefined;
+    const ast = () => wasmParseAst(m, content);
+    function apply(tx: Transaction) {
+      const beforeText = content;
+      content = applyTransactionText(content,tx.ops);
+      previous = {label:tx.label,prevCaret:tx.prevCaret!,nextCaret:tx.nextCaret!,beforeText,
+        afterText:content,lyricRepair:tx.lyricRepair};
+    }
+    function clear(cols:number[], ripple=false) {
+      apply(buildGridDeleteTx(content,ast(),{
+        kind:ripple?'ripple-backspace':'delete',previous,cascadeDelete:true,
+        prevCaret:{line:3,col:cols[0]},nextCaret:{line:3,col:cols[0]},
+        ranges:cols.map(c=>({line:3,colStart:c,colEnd:c+1})),
+      }).tx);
+    }
+    function type(col:number, char:string) {
+      apply(buildNoteInputTx(content,ast(),{line:3,col},char,12,true,[],previous));
+    }
+    const lyrics = () => ast().voices[0].notes.filter(n=>n.lyricSlot>=0).map(n=>n.lyric).join('');
+    return {clear,type,lyrics,text:()=>content};
+  }
+  it('preserves replacement and restores the missing word on a different pitch', async () => {
+    const s = await score();
+    s.type(2,'7');
+    expect(s.lyrics()).toBe('春风又来');
+    s.clear([2]);
+    expect(s.lyrics()).toBe('春又来');
+    s.type(2,'6');
+    expect(s.lyrics()).toBe('春风又来');
+    expect(s.text()).toContain('1 6 3 4');
+  });
+  it.each(['0','_'])('keeps later words attached through a temporary %s', async ch => {
+    const s = await score();
+    s.type(2,ch);
+    expect(s.lyrics()).toBe('春又来');
+    s.type(2,'5');
+    expect(s.lyrics()).toBe('春风又来');
+  });
+  it('restores a batch in reverse order and keeps control syntax byte-exact', async () => {
+    const s = await score('1 2 3 4','*l|"春 风 又 来"|mf');
+    const original = s.text();
+    s.clear([2,4]);
+    expect(s.lyrics()).toBe('春来');
+    s.type(4,'7');
+    expect(s.lyrics()).toBe('春又来');
+    s.type(2,'6');
+    expect(s.text()).toBe(original.replace('1 2 3 4','1 6 7 4'));
+  });
+  it('preserves the original slots across consecutive clears', async () => {
+    const s = await score();
+    s.clear([2]); s.clear([4]); s.type(2,'6');
+    expect(s.lyrics()).toBe('春风来');
+    s.type(4,'7');
+    expect(s.lyrics()).toBe('春风又来');
+  });
+  it('never revives a lyric after a structural delete or insertion elsewhere', async () => {
+    const s = await score();
+    s.clear([2], true); s.type(2,'6');
+    expect(s.text()).not.toContain('风');
+    const t = await score();
+    t.clear([2]); t.type(1,'7'); t.type(2,'5');
+    expect(t.text()).not.toContain('风');
   });
 });

@@ -54,6 +54,7 @@ export interface AstRow {
 }
 
 export interface AstNote {
+  fixedAlter?: number;
   col: number;
   srcCol?: number;
   dur: number;

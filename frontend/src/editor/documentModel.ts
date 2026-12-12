@@ -1,3 +1,4 @@
+import type { SparseLyricDraft } from '../api/types';
 export interface Caret {
   line: number; // 1-based physical document line number
   col: number;  // 0-based column inside music zone (after '||')
@@ -10,17 +11,32 @@ export type DocOp =
   | { kind: 'set_music_char'; line: number; col: number; char: string; headWidth: number }
   | { kind: 'splice_music'; line: number; start: number; deleteCount: number; insert: string; headWidth: number };
 
+// Only carried by the active document's undo entries. A slot is relative to the
+// original lyric text, even when several empty cells are filled out of order.
+export interface LyricRepair {
+  line: number;
+  gaps: { col: number; slot: number }[];
+  rows: { line: number; text: string }[];
+  originalDrafts: SparseLyricDraft[];
+  expectedDrafts: SparseLyricDraft[];
+}
+
 export interface Transaction {
+  lyricRepair?: LyricRepair;
   label: string;
   ops: DocOp[];
   nextCaret?: Caret;
   prevCaret?: Caret;
   autoCreatedAuxLine?: number;
   toast?: string;
+  nextDrafts?: SparseLyricDraft[];
 }
 
 export interface AppliedUndo {
+  lyricRepair?: LyricRepair;
   label: string;
+  beforeDrafts?: SparseLyricDraft[];
+  afterDrafts?: SparseLyricDraft[];
   beforeText: string;
   afterText: string;
   prevCaret: Caret;

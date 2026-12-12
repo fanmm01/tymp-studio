@@ -361,7 +361,8 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
         let dig = '0';
         let octDiff = 0;
         let accStr = '';
-        if (!nt.isRest) {
+        if (nt.tieStop) dig = '—';
+        else if (!nt.isRest) {
           const si = stepIdx(nt.step);
           const solm = (((si - curRootSI) % 7) + 7) % 7 + 1;
           dig = String(solm);

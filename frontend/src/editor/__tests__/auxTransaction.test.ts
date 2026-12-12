@@ -17,6 +17,7 @@ import {
   keyRootAlter,
   noteSourceCol,
   resolveEditSuffixTargetCol,
+  naturalTarget,
 } from '../auxTransaction';
 import { applyTransactionText, splitDocLines } from '../documentModel';
 
@@ -249,6 +250,9 @@ describe('EDIT-mode default aux-suffix routing & movable-do accidentals', () => 
     expect(isProtectedInlineSuffixContext('|s5', 2)).toBe(true);
 
     // Standalone '-' after space or mark name stays inline (§4.8 stop mark)
+    expect(naturalTarget('7++  6',3,null)).toBe(0);
+    expect(naturalTarget('7- 6',1,null)).toBe(0);
+    expect(naturalTarget('|@[7-]',4,null)).toBe(-1);
     expect(resolveEditSuffixTargetCol('X   ', 4, null)).toBe(-1);
     expect(resolveEditSuffixTargetCol('@l7^', 4, null)).toBe(-1);
     expect(resolveEditSuffixTargetCol('{13', 3, 2)).toBe(-1);

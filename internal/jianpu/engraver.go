@@ -618,7 +618,9 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 				dig := "0"
 				octDiff := 0
 				accStr := ""
-				if !nt.IsRest {
+				if nt.TieStop {
+					dig = "—"
+				} else if !nt.IsRest {
 					si := stepIdx(nt.Step)
 					solm := ((si-curRootSI)%7+7)%7 + 1
 					dig = fmt.Sprintf("%d", solm)

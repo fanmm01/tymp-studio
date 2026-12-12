@@ -39,6 +39,11 @@ function isNetworkFailure(err: unknown): boolean {
   return /failed to fetch|fetch failed|networkerror|load failed|abort|timeout|offline|ecconn|econnrefused/i.test(msg);
 }
 
+// The offline system-info response describes the local cache, never a server directory.
+function remoteRoot(requested?: string, fallback?: string) {
+  return requested && !requested.startsWith('local://') ? requested : fallback;
+}
+
 interface PinnedContext {
   target: RemoteTargetConfig;
   scopeKey: string;
@@ -272,10 +277,11 @@ export class HybridSyncBackend implements StudioBackend {
   ): Promise<{ ok: boolean; sha256: string; queued?: boolean }> {
     const ctx = await this.pinContext();
     const norm = normalizeRelPath(path);
-    const effectiveWs = opts?.workspaceRoot || ctx.workspaceRoot;
+    const effectiveWs = remoteRoot(opts?.workspaceRoot, ctx.workspaceRoot);
 
-    // 1. Always persist locally first & enqueue atomically with a unique revisionId!
-    const localSaved = await localWorkspace.writeFile(norm, content, reason, true, ctx.scopeKey);
+    // Persist locally before queuing a revision against the remote base.
+    const localSaved = await localWorkspace.writeFile(norm, content, reason, true, ctx.scopeKey,
+      opts?.force ? undefined : opts?.expectedSha256);
     const syncIdx = await localWorkspace.getSyncIndex(ctx.scopeKey);
     const baseSha = opts?.force ? '' : opts?.expectedSha256 || syncIdx[norm]?.baseSha256 || '';
 
@@ -358,7 +364,7 @@ export class HybridSyncBackend implements StudioBackend {
     for (const item of items) {
       // Strictly never flush an entry belonging to another node/workspace scope
       if (item.scopeKey && item.scopeKey !== ctx.scopeKey) continue;
-      const ws = item.workspaceRoot || ctx.workspaceRoot;
+      const ws = remoteRoot(item.workspaceRoot, ctx.workspaceRoot);
 
       try {
         if (item.op === 'delete') {
@@ -427,7 +433,7 @@ export class HybridSyncBackend implements StudioBackend {
     for (const mi of metaItems) {
       if (mi.scopeKey && mi.scopeKey !== ctx.scopeKey) continue;
       if (deletedPaths.has(mi.path) || conflictPaths.has(mi.path)) continue;
-      const ws = mi.workspaceRoot || ctx.workspaceRoot;
+      const ws = remoteRoot(mi.workspaceRoot, ctx.workspaceRoot);
       try {
         await ctx.remote.saveMeta(mi.path, mi.meta, { workspaceRoot: ws });
         await localWorkspace.ackMetaOutboxRevision(mi.path, mi.revisionId, mi.metaSha256, ctx.scopeKey);
@@ -801,7 +807,7 @@ export class HybridSyncBackend implements StudioBackend {
   public async deleteFile(path: string, opts?: { expectedSha256?: string; workspaceRoot?: string }) {
     const ctx = await this.pinContext();
     const norm = normalizeRelPath(path);
-    const ws = opts?.workspaceRoot || ctx.workspaceRoot;
+    const ws = remoteRoot(opts?.workspaceRoot, ctx.workspaceRoot);
     const syncIdx = await localWorkspace.getSyncIndex(ctx.scopeKey);
     const baseSha = opts?.expectedSha256 || syncIdx[norm]?.baseSha256 || syncIdx[norm]?.remoteSha256 || '';
 
@@ -935,7 +941,7 @@ export class HybridSyncBackend implements StudioBackend {
   public async saveMeta(path: string, meta: ProjectMeta, opts?: { workspaceRoot?: string; keepalive?: boolean }) {
     const ctx = await this.pinContext();
     const norm = normalizeRelPath(path);
-    const ws = opts?.workspaceRoot || ctx.workspaceRoot;
+    const ws = remoteRoot(opts?.workspaceRoot, ctx.workspaceRoot);
     const saved = await localWorkspace.writeMeta(norm, meta, ctx.scopeKey);
     const syncIdx = await localWorkspace.getSyncIndex(ctx.scopeKey);
     const queued = await localWorkspace.enqueueMetaOutbox(

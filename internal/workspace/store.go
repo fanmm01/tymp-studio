@@ -522,7 +522,21 @@ func (s *Store) writeSnapshotLocked(rel string, data []byte, reason string) erro
 		}
 		return '_'
 	}, reason)
-	name := fmt.Sprintf("%s_%s.snap", time.Now().Format("20060102-150405.000"), reason)
+	now := time.Now()
+	if reason == "autosave" {
+		// A score may be saved every second. Keep only its first recovery point per minute.
+		prefix := now.Format("20060102-1504")
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), prefix) && strings.HasSuffix(e.Name(), "_autosave.snap") {
+				return nil
+			}
+		}
+	}
+	name := fmt.Sprintf("%s_%s.snap", now.Format("20060102-150405.000"), reason)
 	if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil {
 		return err
 	}

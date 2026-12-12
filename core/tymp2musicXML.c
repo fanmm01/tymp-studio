@@ -336,11 +336,11 @@ static void write_xml_escaped(FILE *fp, const char *s, int attribute) {
 
 /* ========================== 行扫描 ========================== */
 
-enum { IT_NOTE, IT_REST, IT_MARK, IT_EQ, IT_SEG_PIPE, IT_SEG_BACK, IT_COPY, IT_IGNORE };
+enum { IT_NOTE, IT_REST, IT_MARK, IT_EQ, IT_SEG_PIPE, IT_SEG_BACK, IT_COPY, IT_IGNORE, IT_HOLD };
 
 /* 是否「音乐事件 kind」(会产生音符/休止/时值) */
 static int item_is_music_event(int kind) {
-    return kind == IT_NOTE || kind == IT_REST || kind == IT_MARK ||
+    return kind == IT_HOLD || kind == IT_NOTE || kind == IT_REST || kind == IT_MARK ||
            kind == IT_EQ || kind == IT_COPY;
 }
 
@@ -654,9 +654,15 @@ static void scan_items_scoped(const char *m, int len, const GroupState *gs,
             il_push(out, it);
             i = j; continue;
         }
+        if (c == '_' && !(out->n && out->it[out->n - 1].kind == IT_MARK &&
+                          i + 1 < len && isdigit((unsigned char)m[i + 1]))) {
+            /* A hold consumes exactly one cell. Never eat following note digits. */
+            it.kind = IT_HOLD; it.end = ++i;
+            il_push(out, it); continue;
+        }
         if (c == '_' && i + 1 < len && isdigit((unsigned char)m[i + 1])) {
             /* 标记调用之后的 _n / _46 = 同标记再次调用 + 根音位置覆盖
-             * (X _6 _46 → X X_6 X_46);非标记之后 → 等价空格 */
+             * (X _6 _46 → X X_6 X_46);普通数字行由上面的延音分支处理 */
             int j = i + 1, ob[8], bn = 0;
             while (j < len && isdigit((unsigned char)m[j]) && bn < 8) { ob[bn++] = m[j] - '0'; j++; }
             if (bn > 0 && out->n > 0 && out->it[out->n - 1].kind == IT_MARK) {
@@ -1071,6 +1077,40 @@ static char *subst_mark_param(const MarkDef *d, const char *arg) {
     return sub;
 }
 
+/* Explicit holds use a separate, lyric-free tied fragment. Grouped fragments
+ * receive their exact rational duration in the same pass as pitched members. */
+static void push_hold(Voice *v, const GroupState *gs, int col, int src, int span, int grouped) {
+    Note part;
+    memset(&part, 0, sizeof(part));
+    int k = v->n - 1;
+    int valid = k >= 0 && !v->notes[k].is_rest;
+    if (valid && !v->notes[k].grp_id && v->notes[k].col + v->notes[k].dur != col) valid = 0;
+    if (valid) {
+        Note *prev = &v->notes[k];
+        int start = prev->tie_stop && prev->hold_limit ? prev->hold_limit :
+                    prev->col + group_max_note_cols(prev->col, gs);
+        if (col >= start) valid = 0;
+        else {
+            if (!grouped && span > start - col) span = start - col;
+            prev->tie_start = 1;
+            part.tie_stop = 1;
+            part.hold_limit = start;
+            part.source_degree = prev->source_degree;
+            part.step = prev->step; part.octave = prev->octave; part.alter = prev->alter;
+            part.src_sym = prev->src_sym; part.src_acc = prev->src_acc;
+            part.src_fixed_alter = prev->src_fixed_alter; part.extra_oct = prev->extra_oct;
+        }
+    }
+    if (!valid) {
+        part.is_rest = 1;
+        if (g_collect_diag) tymp_diag_push(1, g_diag_line, src, "HOLD_NO_SOURCE",
+            "延音 _ 没有可延续的前音或已达到两小节上限");
+    }
+    part.no_lyric = 1;
+    part.col = col; part.dur = span; part.src_col_plus1 = src + 1;
+    voice_push(v, part);
+}
+
 /* 把某行的条目解析为该声部的音符(时值 = 到下一事件列距;标记循环填充) */
 static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_col, int skip_existing) {
     const GroupState *gs = &ctx->gs;
@@ -1131,6 +1171,9 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
         int note_span = span > max_note_span ? max_note_span : span;
 
         switch (it->kind) {
+        case IT_HOLD:
+            push_hold(v, gs, it->col, it->col, span, 0);
+            break;
         case IT_REST: {
             Note nt; memset(&nt, 0, sizeof(nt));
             nt.col = it->col; nt.dur = span; nt.is_rest = 1;
@@ -1326,7 +1369,7 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                         if (nx->col != prev_end) break;
                         int ok = (nx->kind == IT_NOTE && ((nx->degree >= 1 && nx->degree <= 8) ||
                                   nx->degree == 300 || nx->degree == 100)) ||
-                                 nx->kind == IT_REST;
+                                 nx->kind == IT_REST || nx->kind == IT_HOLD;
                         if (!ok) break;
                         consec++;
                         prev_end = (nx->end > nx->col) ? nx->end : (nx->col + 1);
@@ -1341,7 +1384,7 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                     Item *nx = &items->it[j];
                     if ((nx->kind == IT_NOTE && ((nx->degree >= 1 && nx->degree <= 8) ||
                          nx->degree == 300 || nx->degree == 100)) ||
-                        nx->kind == IT_REST ||
+                        nx->kind == IT_REST || nx->kind == IT_HOLD ||
                         (is_dbl && nx->kind == IT_MARK)) {
                         if (nid >= max_members) break;
                         idxs[nid++] = j;
@@ -1364,10 +1407,13 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                 int tm_a2 = 0, tm_n2 = 0;
                 calc_exact_tm(span_t, n2, tcols2, &tm_a2, &tm_n2);
                 int pct_tag = is_dbl ? 2 : 1;
+                int split_rests = 0;
                 for (int q = 0; q < nid; q++) {
                     Item *nx = &items->it[idxs[q]];
                     int before2 = v->n;
-                    if (nx->kind == IT_REST) {
+                    if (nx->kind == IT_HOLD) {
+                        push_hold(v, gs, c0, nx->col, 1, 1);
+                    } else if (nx->kind == IT_REST) {
                         Note nt; memset(&nt, 0, sizeof(nt));
                         nt.col = c0; nt.dur = 1; nt.is_rest = 1;
                         voice_push(v, nt);
@@ -1449,7 +1495,7 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                         v->notes[k2].dur_num = total;
                         v->notes[k2].dur_den = n2;
                         v->notes[k2].grp_id = gid;
-                        v->notes[k2].grp_ord = q;
+                        v->notes[k2].grp_ord = q + split_rests;
                         v->notes[k2].type_cols = tcols2;
                         v->notes[k2].tm_actual = tm_a2;
                         v->notes[k2].tm_normal = tm_n2;
@@ -1458,6 +1504,35 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                         if (tm_a2 > 0 && !v->notes[k2].is_chord) {
                             if (q == 0) v->notes[k2].tuplet_pos |= 1;
                             if (q == nid - 1) v->notes[k2].tuplet_pos |= 2;
+                        }
+                    }
+                    /* A held member can straddle the two-bar limit. Split off a rest
+                     * in the same rational timebase so subsequent attacks stay put. */
+                    if (nx->kind == IT_HOLD && v->n > before2) {
+                        Note *h = &v->notes[before2];
+                        int left = h->tie_stop ? (h->hold_limit - c0) * (g_divisions / 4) * n2 - q * total : 0;
+                        if (h->tie_stop && left < total) {
+                            Note rest = *h;
+                            rest.is_rest = 1;
+                            rest.tie_start = rest.tie_stop = rest.hold_limit = 0;
+                            rest.step = rest.source_degree = rest.alter = rest.octave = 0;
+                            rest.src_acc = rest.src_fixed_alter = rest.src_sym = rest.extra_oct = 0;
+                            if (left <= 0) {
+                                if (before2 > 0) v->notes[before2 - 1].tie_start = 0;
+                                *h = rest;
+                            } else {
+                                int ticks = (h->hold_limit - c0) * (g_divisions / 4)
+                                          - q * dt2 - (q < rem2 ? q : rem2);
+                                h->dur_num = left;
+                                h->dur_tick = ticks;
+                                h->tuplet_pos &= 1;
+                                rest.dur_num -= left;
+                                rest.dur_tick -= ticks;
+                                rest.tuplet_pos &= 2;
+                                rest.grp_ord++;
+                                split_rests++;
+                                voice_push(v, rest);
+                            }
                         }
                     }
                     if (q == 0 && v->n > before2) v->notes[before2].dur = span_t;  /* 组宽推进 cursor */
@@ -1481,6 +1556,8 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                 int max_ext = group_max_note_cols(win_end, gs) - (n2 > 0 ? (span_t / n2) : 0);
                 if (max_ext < 1) max_ext = 1;
                 if (ext > max_ext) ext = max_ext;
+                if (v->n && v->notes[v->n - 1].hold_limit && ext > v->notes[v->n - 1].hold_limit - win_end)
+                    ext = v->notes[v->n - 1].hold_limit - win_end;
                 if (ext > 0 && v->n > 0 && !v->notes[v->n - 1].is_rest) {
                     Note last = v->notes[v->n - 1];
                     v->notes[v->n - 1].tie_start = 1;
@@ -1496,7 +1573,7 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                     extn.grp_id = 0; extn.grp_ord = 0;
                     extn.pct = 0;
                     extn.src_col_plus1 = -1;
-                    extn.tie_start = 0; extn.tie_stop = 1;
+                    extn.tie_start = 0; extn.tie_stop = 1; extn.no_lyric = 1;
                     extn.is_chord = 0;
                     voice_push(v, extn);
                 }
@@ -2453,7 +2530,7 @@ static void rechain_voice(Ctx *ctx, Voice *v, int from) {
     for (int k = from; k < v->n; k++) {
         Note *nt = &v->notes[k];
         if (nt->is_rest) continue;
-        if (nt->tie_stop && nt->src_col_plus1 < 0) {
+        if (nt->tie_stop && (nt->src_col_plus1 < 0 || nt->hold_limit)) {
             for (int p = k - 1; p >= 0; p--) {
                 if (!v->notes[p].is_rest && !v->notes[p].is_chord) {
                     nt->step = v->notes[p].step;
@@ -4635,6 +4712,18 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
             }
         }
 
+        /* Bare modifiers and fixed accidentals are resolved after scanning.
+         * Propagate the final pitch through the entire chain, including tuplets. */
+        for (int a = 0; a < nb; a++) {
+            if (!isnum[a] || vof[a] < 0) continue;
+            Voice *tv = &ctx.voices[vof[a]];
+            for (int k = 1; k < tv->n; k++) {
+                Note *nt = &tv->notes[k], *prev = nt - 1;
+                if (!nt->tie_stop || !prev->tie_start || (!nt->hold_limit && nt->src_col_plus1 >= 0)) continue;
+                nt->step = prev->step; nt->alter = prev->alter; nt->octave = prev->octave;
+            }
+        }
+
         /* 歌词附着(逐字句一一对应;跳过大跨度裸括号 no_lyric 音符) */
         if (!nolyrics) {
             for (int li = 0; li < nlyric; li++) {
@@ -6092,7 +6181,7 @@ int tymp_emit_json_ast_stream(const TympParsedView *view, FILE *out) {
                     (int)nt->src_sym, nt->extra_oct);
             if (nt->lyric) tymp_write_json_str(out, nt->lyric);
             else fputs("null", out);
-            fputs(",\"auxMarks\":[", out);
+            fprintf(out, ",\"fixedAlter\":%d,\"auxMarks\":[", nt->src_fixed_alter);
             for (int m = 0; m < nt->n_aux_marks; m++) {
                 if (m) fputc(',', out);
                 char sb[2] = { nt->aux_marks[m], '\0' };

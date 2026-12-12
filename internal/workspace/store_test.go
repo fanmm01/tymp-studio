@@ -156,3 +156,35 @@ func TestAISessionMetaPersistenceAndBounds(t *testing.T) {
 		t.Fatalf("expected active local (%v) and cloud (%v) sessions preserved after pruning", foundLocal, foundCloud)
 	}
 }
+
+func TestAutosaveSnapshotCadence(t *testing.T) {
+	st, err := workspace.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, reason := range []string{"new", "autosave", "autosave", "manual", "autosave"} {
+		if _, err = st.AtomicWrite("auto.tymp", string(rune('a'+i)), true, reason); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snaps, err := st.ListSnapshots("auto.tymp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manual := 0
+	seen := map[string]bool{}
+	for _, snap := range snaps {
+		if snap.Reason == "manual" {
+			manual++
+			continue
+		}
+		minute := snap.ID[:13]
+		if seen[minute] {
+			t.Fatalf("duplicate autosave in %s", minute)
+		}
+		seen[minute] = true
+	}
+	if manual != 1 || len(seen) == 0 {
+		t.Fatalf("snapshot history %v", snaps)
+	}
+}

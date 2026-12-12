@@ -6,7 +6,9 @@ import {
   musicCharAt,
   splitDocLines,
   splitHeadMusic,
+  type AppliedUndo,
   type Caret,
+  type LyricRepair,
   type DocOp,
   type Transaction,
 } from './documentModel';
@@ -24,8 +26,19 @@ export interface GridDeleteOpts {
   prevCaret: Caret;
   nextCaret: Caret;
   cascadeDelete: boolean;
+  shiftOwnedAux?: boolean;
   currentDrafts?: SparseLyricDraft[];
+  previous?: AppliedUndo;
   label?: string;
+}
+
+function withoutSlots(drafts: SparseLyricDraft[], line: number, slots: number[]) {
+  const removed = new Set(slots);
+  return drafts.filter(d => d.voiceLine !== line || !removed.has(d.slot)).map(d => {
+    if (d.voiceLine !== line) return d;
+    const shift = slots.reduce((count, slot) => count + Number(slot < d.slot), 0);
+    return shift ? { ...d, slot: d.slot - shift } : d;
+  });
 }
 
 export interface GridDeleteResult {
@@ -114,13 +127,8 @@ export function rippleShiftAuxMusicLeft(
   // Trim trailing spaces introduced by shifting left, never trimming past the last non-space
   let end = buf.length;
   while (end > 0 && buf[end - 1] === ' ') end--;
-  const origTrimEnd = rawMusic.trimEnd().length;
-  const keepLen = Math.max(end, Math.min(rawMusic.length, origTrimEnd));
-  const nextMusic = buf.slice(0, keepLen).join('').replace(/[ ]+$/, (m) => {
-    // Preserve exact original trailing padding only when content didn't shrink past it
-    return end === 0 ? '' : m.slice(0, Math.max(0, Math.min(m.length, rawMusic.length - end)));
-  });
-  const finalMusic = end === 0 ? '' : nextMusic;
+  const trailing = rawMusic.length - rawMusic.trimEnd().length;
+  const finalMusic = end === 0 ? '' : buf.slice(0, end).join('') + ' '.repeat(trailing);
   return {
     nextMusic: finalMusic,
     shiftedCount,
@@ -194,6 +202,7 @@ export function buildGridDeleteTx(
   const headWidth = ast.headWidth > 0 ? ast.headWidth : detectHeadWidth(lines);
   const currentDrafts = opts.currentDrafts ?? [];
   let nextDrafts = [...currentDrafts];
+  let lyricRepair: LyricRepair | undefined;
 
   const byLine = new Map<number, DeleteRange[]>();
   for (const r of opts.ranges) {
@@ -275,7 +284,7 @@ export function buildGridDeleteTx(
     ].filter((ln) => !explicitLines.has(ln));
 
     if (opts.kind === 'ripple-backspace') {
-      for (const auxLine of ownedAuxLines) {
+      for (const auxLine of opts.shiftOwnedAux === false ? [] : ownedAuxLines) {
         const rawLine = lines[auxLine - 1];
         if (rawLine === undefined) continue;
         const { head, hasBar, music: auxMusic } = splitHeadMusic(rawLine);
@@ -316,8 +325,8 @@ export function buildGridDeleteTx(
 
     // 4) Owned lyric row & sparse lyric drafts (only when cascadeDelete is enabled)
     if (opts.cascadeDelete && !voice.isAccomp && deletedLyricSlots.length > 0) {
-      const lyricLine = voice.lyricLines[0] ?? -1;
-      if (lyricLine > 0 && !explicitLines.has(lyricLine)) {
+      for (const lyricLine of voice.lyricLines) {
+        if (lyricLine <= 0 || explicitLines.has(lyricLine)) continue;
         const rawLine = lines[lyricLine - 1];
         if (rawLine !== undefined) {
           const { head, hasBar, music: lyrMusic } = splitHeadMusic(rawLine);
@@ -333,21 +342,37 @@ export function buildGridDeleteTx(
         }
       }
 
-      // Sync sparse lyric drafts for this voice: remove deleted slots and decrement subsequent slots
-      const deletedSet = new Set(deletedLyricSlots);
-      nextDrafts = nextDrafts
-        .filter((d) => !(d.voiceLine === voice.line && deletedSet.has(d.slot)))
-        .map((d) => {
-          if (d.voiceLine !== voice.line) return d;
-          let shift = 0;
-          for (const ds of deletedLyricSlots) {
-            if (ds < d.slot) shift++;
-          }
-          return shift > 0 ? { ...d, slot: d.slot - shift } : d;
+      // Only non-shifting clears of direct, individually identifiable syllables
+      // can be repaired. A structural delete or a composite event is ambiguous.
+      const direct = deletedNotes.filter(n => n.lyricSlot >= 0 && !n.tieStop &&
+        /^[1-8]$/.test(lineMusic[noteSourceCol(n)] ?? ''));
+      if (opts.kind !== 'ripple-backspace' && byLine.size === 1 &&
+          direct.length === deletedNotes.length && direct.length === deletedNoteCols.length &&
+          direct.length === deletedLyricSlots.length &&
+          merged.every(r => /^[1-8 ]+$/.test(lineMusic.slice(r.colStart, r.colEnd))) &&
+          (removedLyricCount || currentDrafts.some(d => d.voiceLine === lineNo))) {
+        const prior = matchingRepair(opts.previous, text, lineNo, currentDrafts);
+        const gaps = direct.map(n => {
+          let slot = n.lyricSlot;
+          for (const gap of prior?.gaps ?? []) if (gap.slot <= slot) slot++;
+          return { col: noteSourceCol(n), slot };
         });
+        lyricRepair = {
+          line: lineNo,
+          gaps: [...(prior?.gaps ?? []), ...gaps].sort((a,b) => a.slot - b.slot),
+          rows: prior?.rows ?? voice.lyricLines.filter(line => line > 0 && line <= lines.length)
+            .map(line => ({ line, text: lines[line - 1] })),
+          originalDrafts: prior?.originalDrafts ?? currentDrafts,
+          expectedDrafts: [],
+        };
+      }
+
+      // Sync sparse lyric drafts for this voice: remove deleted slots and decrement subsequent slots
+      nextDrafts = withoutSlots(nextDrafts, voice.line, deletedLyricSlots);
     }
   }
 
+  if (lyricRepair) lyricRepair.expectedDrafts = nextDrafts;
   const defaultLabel =
     opts.kind === 'ripple-backspace'
       ? '退格前移'
@@ -358,6 +383,8 @@ export function buildGridDeleteTx(
   return {
     tx: {
       label: opts.label ?? defaultLabel,
+      lyricRepair,
+      nextDrafts,
       ops,
       prevCaret: opts.prevCaret,
       nextCaret: opts.nextCaret,
@@ -368,4 +395,53 @@ export function buildGridDeleteTx(
     shiftedAuxCount,
     preservedPipeCollision,
   };
+}
+
+function matchingRepair(previous: AppliedUndo | undefined, content: string, line: number, drafts: SparseLyricDraft[]) {
+  const repair = previous?.lyricRepair;
+  if (!repair || previous.afterText !== content || repair.line !== line ||
+      JSON.stringify(repair.expectedDrafts) !== JSON.stringify(drafts)) return undefined;
+  return repair;
+}
+
+/** Build one atomic note entry. Restore only lyric text and drafts, never the old pitch or aux symbols. */
+export function buildNoteInputTx(
+  content: string, ast: AstResponse, caret: Caret, char: string, headWidth: number,
+  cascade: boolean, drafts: SparseLyricDraft[], previous?: AppliedUndo
+): Transaction {
+  const { line, col } = caret;
+  const tx: Transaction = {
+    label: "输入 '" + char + "'",
+    ops: [{ kind: 'set_music_char', line, col, char, headWidth }],
+    prevCaret: caret, nextCaret: { line, col: col + 1 },
+  };
+  if (!cascade || !/^[0-8_]$/.test(char)) return tx;
+  if (char === '0' || char === '_') {
+    // A rest or a hold removes a lyric slot exactly as clearing the note does.
+    const v = ast.voices.find(v => v.line === line && !v.isAccomp);
+    if (!v?.notes.some(n => n.originKind === 0 && n.lyricSlot >= 0 && noteSourceCol(n) === col)) return tx;
+    if (!/^[1-8]$/.test(musicCharAt(splitDocLines(content).lines, line, col))) return tx;
+    const cleared = buildGridDeleteTx(content, ast, {
+      kind: 'delete', ranges: [{line, colStart:col, colEnd:col+1}], prevCaret:caret,
+      nextCaret:tx.nextCaret!, cascadeDelete:true, currentDrafts:drafts, previous, label:tx.label,
+    }).tx;
+    cleared.ops.push(...tx.ops);
+    return cleared;
+  }
+  const repair = matchingRepair(previous, content, line, drafts);
+  if (!repair || repair.gaps.filter(g => g.col === col).length !== 1) return tx;
+  const current = splitDocLines(content).lines;
+  if (!/^[ 0_]$/.test(musicCharAt(current, line, col))) return tx;
+  const gaps = repair.gaps.filter(g => g.col !== col);
+  const missing = gaps.map(g => g.slot);
+  for (const row of repair.rows) {
+    const { music } = splitHeadMusic(row.text);
+    const { nextMusic } = removeLyricSlotsFromMusic(music, missing);
+    const text = row.text.slice(0, row.text.length - music.length) + nextMusic;
+    if (text !== current[row.line - 1]) tx.ops.push({ kind: 'set_line', line: row.line, text });
+  }
+  tx.nextDrafts = withoutSlots(repair.originalDrafts, line, missing);
+  if (gaps.length) tx.lyricRepair = { ...repair, gaps, expectedDrafts: tx.nextDrafts };
+  tx.label = '原位补音并恢复歌词';
+  return tx;
 }

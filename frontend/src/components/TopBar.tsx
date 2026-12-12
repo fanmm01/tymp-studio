@@ -84,6 +84,10 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   const filePath = useStudioStore((s) => s.filePath);
   const dirty = useStudioStore((s) => s.dirty);
+  const saveState = useStudioStore(s => s.saveState);
+  const saveBadge = filePath && <small className="save-state" role="status">
+    {dirty && (saveState === '已保存' || saveState === '已本地保存，等待同步') ? '未保存' : saveState}
+  </small>;
   const ast = useStudioStore((s) => s.ast);
   const auth = useStudioStore((s) => s.auth);
   const system = useStudioStore((s) => s.system);
@@ -207,7 +211,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             onClick={() => (onOpenServerPair ? onOpenServerPair() : toggleLeft())}
             title={filePath || '未打开文件'}
           >
-            {dirty && <span className="dirty-dot" title="有未保存改动" />}
+            {saveBadge}{dirty && <span className="dirty-dot" title="有未保存改动" />}
             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
               {filePath ? filePath.split('/').pop() : 'Tymp Studio'}
             </span>
@@ -515,7 +519,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           </div>
         )}
         <div className="file-badge" title={filePath || '未打开文件'}>
-          {dirty && <span className="dirty-dot" title="有未保存改动" />}
+          {saveBadge}{dirty && <span className="dirty-dot" title="有未保存改动" />}
           <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
             {filePath ? filePath.split('/').pop() : '未打开'}
           </span>
@@ -557,7 +561,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           className={`btn btn-icon btn-sm ${playing ? 'btn-play-active' : ''}`}
           onClick={(e) => { (e.currentTarget as HTMLButtonElement).blur(); audioEngine.unlockFromGesture(); togglePlay(); useStudioStore.getState().requestGridFocus(); }}
           disabled={!ast}
-          title={playing ? '暂停试听 (Shift+Space / F5)' : '实时试听 (Shift+Space / F5)'}
+          title={playing ? '暂停试听 (Alt+Space / F5)' : '实时试听 (Alt+Space / F5)'}
         >
           {playing ? <Pause size={14} /> : <Play size={14} />}
         </button>

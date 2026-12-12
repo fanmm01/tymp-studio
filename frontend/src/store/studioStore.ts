@@ -43,7 +43,7 @@ import {
   type Transaction,
 } from '../editor/documentModel';
 import { syncTimestampRulers } from '../editor/timestampRuler';
-import type { SpacebarBehavior } from '../editor/spaceTransaction';
+import { readKeys, type GridKeys } from '../editor/gridKeys';
 import {
   applySessionsToMeta,
   clearAllSessionsForScope,
@@ -159,6 +159,10 @@ interface StudioState {
   savedContent: string;
   savedSha: string;
   dirty: boolean;
+  saveState: '已保存' | '保存中' | '已本地保存，等待同步' | '保存失败' | '存在冲突';
+  autoSaveSeconds: number;
+  setAutoSaveSeconds: (seconds: number) => void;
+  saveInBackground: () => void;
   meta: ProjectMeta;
   ast: AstResponse | null;
   parseError: string;
@@ -188,7 +192,7 @@ interface StudioState {
   audioKeepAliveDither: boolean;
   moveCursorOnStop: boolean;
   autoSyncTimestamp: boolean;
-  spacebarBehavior: SpacebarBehavior;
+  gridKeys: GridKeys;
   cascadeDeleteNoteAttachments: boolean;
   colWidth: number;
   theme: ResolvedTheme;
@@ -308,8 +312,7 @@ interface StudioState {
   toggleMoveCursorOnStop: () => void;
   setAutoSyncTimestamp: (v: boolean) => void;
   toggleAutoSyncTimestamp: () => void;
-  setSpacebarBehavior: (b: SpacebarBehavior) => void;
-  cycleSpacebarBehavior: () => void;
+  setGridKeys: (keys: GridKeys) => void;
   syncTimestampRulersNow: () => Promise<void>;
   setCascadeDeleteNoteAttachments: (v: boolean) => void;
   toggleCascadeDeleteNoteAttachments: () => void;
@@ -375,6 +378,65 @@ interface StudioState {
 let parseTimer: ReturnType<typeof setTimeout> | null = null;
 let parseSeq = 0;
 let docGeneration = 0;
+let saveTimer: ReturnType<typeof setTimeout> | undefined;
+let inFlight: Promise<boolean> | null = null;
+let approving = false;
+let boundScope = '';
+let boundIdentity = '';
+let parsedContent = '';
+const intervals = [0, 1, 3, 5, 10, 30];
+function readDelay() {
+  try {
+    const value = Number(localStorage.getItem('tymp-auto-save') ?? '3');
+    return intervals.includes(value) ? value : 3;
+  } catch { return 3; }
+}
+function identity(st: StudioState, path = st.filePath) {
+  return JSON.stringify([isWailsDesktop() ? 'desktop' : engineController.getMode(),
+    isWailsDesktop() ? '' : engineController.getActiveScopeKey(),
+    engineController.getMode() === 'hybrid' ? engineController.getActiveProfile()?.username ?? '' : st.auth?.username ?? '',
+    st.system?.workspaceRoot ?? '', path]);
+}
+function cancelSaveTimer() {
+  if (saveTimer !== undefined) clearTimeout(saveTimer);
+  saveTimer = undefined;
+}
+function detachDocument() {
+  cancelSaveTimer();
+  inFlight = null;
+  approving = false;
+  boundIdentity = boundScope = parsedContent = '';
+}
+// If the browser refuses sessionStorage, keep the draft in this tab until re-login.
+const memoryDrafts = new Map<string, {content: string; base: string}>();
+const draftKey = (id: string) => 'tymp-recovery-v2:' + id;
+function backup(st: StudioState) {
+  if (!boundIdentity || !st.dirty || isWailsDesktop() || engineController.getMode() !== 'remote') return false;
+  try {
+    sessionStorage.setItem(draftKey(boundIdentity), JSON.stringify({ content: st.content, base: st.savedSha }));
+    memoryDrafts.delete(boundIdentity);
+    return true;
+  } catch {
+    memoryDrafts.set(boundIdentity, { content: st.content, base: st.savedSha });
+    return false;
+  }
+}
+function clearDraft() {
+  memoryDrafts.delete(boundIdentity);
+  try { sessionStorage.removeItem(draftKey(boundIdentity)); } catch { /* unavailable */ }
+}
+function scheduleSave(st: StudioState) {
+  cancelSaveTimer();
+  if (!st.autoSaveSeconds || !st.dirty || !st.filePath || approving || st.saveConflict ||
+      st.unsavedPrompt || st.saveState === '存在冲突' || boundIdentity !== identity(st)) return;
+  const gen = docGeneration, version = editVersion;
+  saveTimer = setTimeout(() => {
+    saveTimer = undefined;
+    const cur = useStudioStore.getState();
+    if (gen === docGeneration && version === editVersion && cur.dirty) void cur.saveCurrentFile('autosave');
+  }, st.autoSaveSeconds * 1000);
+}
+
 let editVersion = 0;
 let saveSeq = 0;
 let lastAckedSaveSeq = 0;
@@ -388,6 +450,7 @@ interface PendingMetaEntry {
   workspaceRoot: string;
   path: string;
   meta: ProjectMeta;
+  identity: string;
   inFlight: boolean;
   dirtyAgain: boolean;
 }
@@ -395,7 +458,7 @@ interface PendingMetaEntry {
 const pendingMetaMap = new Map<string, PendingMetaEntry>();
 
 function metaKey(workspaceRoot: string, path: string): string {
-  return `${workspaceRoot}\0${path}`;
+  return JSON.stringify([identity(useStudioStore.getState(), path), workspaceRoot, path]);
 }
 
 function cancelPendingParse() {
@@ -423,6 +486,10 @@ async function sendPendingMetaEntry(
   }
   entry.inFlight = true;
   entry.dirtyAgain = false;
+  if (entry.identity !== identity(useStudioStore.getState(), entry.path)) {
+    entry.inFlight = false;
+    return;
+  }
   const snapshotMeta = entry.meta;
   const { workspaceRoot, path } = entry;
   try {
@@ -456,11 +523,13 @@ async function sendPendingMetaEntry(
 
 /** Exposed strictly for deterministic unit tests to reset module-scoped timers/counters. */
 export function __resetStoreInternalTimersForTest() {
+  memoryDrafts.clear();
   cancelPendingParse();
   for (const entry of pendingMetaMap.values()) {
     if (entry.timer !== null) clearTimeout(entry.timer);
   }
   pendingMetaMap.clear();
+  detachDocument();
   docGeneration = 0;
   editVersion = 0;
   saveSeq = 0;
@@ -473,26 +542,6 @@ const CASCADE_DELETE_STORAGE_KEY = 'tymp-cascade-delete-attachments';
 const AUDIO_KEEP_ALIVE_STORAGE_KEY = 'tymp_audio_keep_alive_dither';
 const MOVE_CURSOR_ON_STOP_STORAGE_KEY = 'tymp_move_cursor_on_stop';
 const AUTO_SYNC_TIMESTAMP_STORAGE_KEY = 'tymp_auto_sync_timestamp';
-const SPACEBAR_BEHAVIOR_STORAGE_KEY = 'tymp_spacebar_behavior';
-
-function loadSpacebarBehaviorPref(): SpacebarBehavior {
-  if (typeof localStorage === 'undefined') return 'insert-space';
-  try {
-    const raw = (localStorage.getItem(SPACEBAR_BEHAVIOR_STORAGE_KEY) || '').trim();
-    if (raw === 'insert-space' || raw === 'shift-group-all' || raw === 'play-pause') {
-      return raw;
-    }
-  } catch { /* ignore */ }
-  return 'insert-space';
-}
-
-function saveSpacebarBehaviorPref(v: SpacebarBehavior) {
-  if (typeof localStorage === 'undefined') return;
-  try {
-    localStorage.setItem(SPACEBAR_BEHAVIOR_STORAGE_KEY, v);
-  } catch { /* ignore */ }
-}
-
 function loadBoolPref(key: string, defaultVal: boolean): boolean {
   if (typeof localStorage === 'undefined') return defaultVal;
   try {
@@ -522,7 +571,7 @@ function saveCascadeDeletePref(v: boolean) {
 const initialAudioKeepAliveDither = loadBoolPref(AUDIO_KEEP_ALIVE_STORAGE_KEY, true);
 const initialMoveCursorOnStop = loadBoolPref(MOVE_CURSOR_ON_STOP_STORAGE_KEY, true);
 const initialAutoSyncTimestamp = loadBoolPref(AUTO_SYNC_TIMESTAMP_STORAGE_KEY, true);
-const initialSpacebarBehavior = loadSpacebarBehaviorPref();
+
 audioEngine.setOptions?.({ keepAliveDither: initialAudioKeepAliveDither });
 const AI_SOURCE_STORAGE_KEY = 'tymp-desktop-ai-source';
 
@@ -576,6 +625,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
     const entry: PendingMetaEntry = {
       timer: null,
       workspaceRoot: wsRoot,
+      identity: identity(get(), path),
       path,
       meta,
       inFlight: prev?.inFlight ?? false,
@@ -601,6 +651,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
     pendingMetaMap.set(key, {
       timer: null,
       workspaceRoot: wsRoot,
+      identity: identity(get(), path),
       path,
       meta,
       inFlight: prev?.inFlight ?? false,
@@ -645,6 +696,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         const cur = get();
         // Guard against stale AST from a previously opened file or superseded edit (#8)
         if (seq === parseSeq && docGeneration === gen && cur.filePath === targetPath && cur.content === content) {
+          parsedContent = content;
           set({ ast, parseError: '', parseLoading: false });
         }
       } catch (e) {
@@ -681,7 +733,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
   let expiringSession = false;
   let verifyingSession = false;
-  const EXPIRED_DRAFT_KEY = 'tymp_expired_remote_draft_v1';
+
 
   return {
     booted: false,
@@ -696,6 +748,19 @@ export const useStudioStore = create<StudioState>((set, get) => {
     savedContent: '',
     savedSha: '',
     dirty: false,
+    saveState: '已保存',
+    autoSaveSeconds: readDelay(),
+    setAutoSaveSeconds: (seconds) => {
+      if (!intervals.includes(seconds)) return;
+      try { localStorage.setItem('tymp-auto-save', String(seconds)); } catch { /* unavailable */ }
+      set({ autoSaveSeconds: seconds });
+    },
+    saveInBackground: () => {
+      const st = get();
+      if (!st.dirty || !st.autoSaveSeconds || !st.filePath || st.unsavedPrompt) return;
+      backup(st);
+      void st.saveCurrentFile('autosave');
+    },
     meta: { version: 1 },
     ast: null,
     parseError: '',
@@ -723,7 +788,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
     audioKeepAliveDither: initialAudioKeepAliveDither,
     moveCursorOnStop: initialMoveCursorOnStop,
     autoSyncTimestamp: initialAutoSyncTimestamp,
-    spacebarBehavior: initialSpacebarBehavior,
+    gridKeys: readKeys(),
     cascadeDeleteNoteAttachments: loadCascadeDeletePref(),
     colWidth: 18,
     theme: initialResolvedTheme.resolved,
@@ -886,11 +951,12 @@ export const useStudioStore = create<StudioState>((set, get) => {
       const mode = engineController.getMode();
       if (mode === 'offline') return;
       expiringSession = true;
+      cancelSaveTimer();
       try {
         // Protect any unsaved edits BEFORE leaving the editor so zero keystrokes are lost!
         let draftSavedNote = '';
         if (st.dirty && st.filePath) {
-          const scopeKey = engineController.getActiveScopeKey();
+          const scopeKey = boundScope;
           if (mode === 'hybrid') {
             try {
               const saved = await localWorkspace.writeFile(
@@ -912,23 +978,18 @@ export const useStudioStore = create<StudioState>((set, get) => {
                 scopeKey
               );
               draftSavedNote = '（未保存修改已自动存入本地离线队列，重登录后自动同步）';
-            } catch { /* ignore */ }
-          } else if (typeof sessionStorage !== 'undefined') {
-            try {
-              sessionStorage.setItem(
-                EXPIRED_DRAFT_KEY,
-                JSON.stringify({
-                  scopeKey,
-                  path: st.filePath,
-                  content: st.content,
-                  savedAt: new Date().toISOString(),
-                })
-              );
-              draftSavedNote = '（未保存修改已暂存，重登录后自动恢复）';
-            } catch { /* ignore */ }
+            } catch {
+              memoryDrafts.set(boundIdentity, { content: st.content, base: st.savedSha });
+            }
+          } else if (backup(st)) {
+            draftSavedNote = '（未保存修改已暂存，请用原账号重新登录）';
           }
+          if (!draftSavedNote) draftSavedNote = '（草稿仅保留在本页内存中，请勿刷新，用原账号重新登录）';
         }
-        audioEngine.stop(true);
+        // The next account might have no scores. Never leave the previous buffer mounted.
+        if (get().unsavedPrompt) get().resolveUnsavedPrompt('cancel');
+        get().clearActiveDocument();
+        set({ files: [], system: null });
         await engineController.clearActiveSessionToken();
         const notice = (reason || '登录会话已过期或失效，已自动退出，请重新登录') + draftSavedNote;
         set((prev) => ({
@@ -1028,6 +1089,9 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     guardUnsavedChanges: async (actionLabel) => {
+      const gen = docGeneration;
+      if (inFlight && !get().saveConflict) await inFlight;
+      if (gen !== docGeneration || get().saveConflict || approving) return false;
       const st = get();
       if (!st.dirty || !st.filePath) return true;
       // Avoid stacking two unsaved prompts simultaneously
@@ -1041,10 +1105,14 @@ export const useStudioStore = create<StudioState>((set, get) => {
           },
         });
       });
-      if (choice === 'cancel') return false;
+      if (gen !== docGeneration) return false;
+      if (choice === 'cancel') { scheduleSave(get()); return false; }
       if (choice === 'save') {
-        return get().saveCurrentFile('before-switch');
+        const ok = await get().saveCurrentFile('before-switch');
+        return ok && !get().dirty && gen === docGeneration;
       }
+      cancelSaveTimer();
+      clearDraft();
       return true;
     },
 
@@ -1060,10 +1128,21 @@ export const useStudioStore = create<StudioState>((set, get) => {
       if (!c) return;
       set({ saveConflict: null });
       if (choice === 'overwrite') {
-        const ok = await get().saveCurrentFile(c.reason || 'force-overwrite', { force: true });
+        const ok = await get().saveCurrentFile(c.reason === 'autosave' ? 'manual' : c.reason, { force: true });
         c.resolve?.(ok);
       } else if (choice === 'reload') {
-        await get().openFile(c.filePath, { force: true });
+        if (!isWailsDesktop() && engineController.getMode() === 'hybrid') {
+          try {
+            await engineController.resolveConflict(c.filePath, 'use-remote');
+          } catch (e) {
+            get().showToast(String(e), 'danger');
+            c.resolve?.(false);
+            return;
+          }
+        }
+        clearDraft();
+        const loaded = await get().openFile(c.filePath, { force: true });
+        if (!loaded) { backup(get()); c.resolve?.(false); return; }
         get().showToast(`已从磁盘重新加载 ${c.filePath}`, 'info');
         c.resolve?.(false);
       } else {
@@ -1072,6 +1151,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     clearActiveDocument: () => {
+      get().saveConflict?.resolve?.(false);
+      detachDocument();
       docGeneration++;
       editVersion++;
       openSeq++;
@@ -1120,6 +1201,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         await get().refreshFiles();
         return;
       }
+      if (!await get().guardUnsavedChanges('切换到新的工作区')) return;
       // Drop stale timers targeting old workspace that is no longer active on backend
       get().clearActiveDocument();
       try {
@@ -1135,6 +1217,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     loadOpenedResult: (res) => {
+      get().saveConflict?.resolve?.(false);
+      detachDocument();
+      boundIdentity = identity(get(), res.path);
+      boundScope = isWailsDesktop() ? '' : engineController.getActiveScopeKey();
+      parsedContent = res.content;
       docGeneration++;
       editVersion++;
       lastAckedSaveSeq = saveSeq;
@@ -1162,20 +1249,19 @@ export const useStudioStore = create<StudioState>((set, get) => {
       // Restore any remote-mode unsaved draft stashed during an automatic expired-session logout
       let restoredContent = res.content;
       let restoredDirty = false;
-      if (typeof sessionStorage !== 'undefined' && !isWailsDesktop()) {
+      let recovery: SaveConflictState | null = null;
+      if (!isWailsDesktop() && (engineController.getMode() === 'remote' || memoryDrafts.has(boundIdentity))) {
         try {
-          const rawDraft = sessionStorage.getItem(EXPIRED_DRAFT_KEY);
-          if (rawDraft) {
-            const parsed = JSON.parse(rawDraft) as { path?: string; content?: string };
-            if (parsed.path === res.path && typeof parsed.content === 'string') {
-              sessionStorage.removeItem(EXPIRED_DRAFT_KEY);
-              if (parsed.content !== res.content) {
-                restoredContent = parsed.content;
-                restoredDirty = true;
-              }
+          const draft = memoryDrafts.get(boundIdentity) ?? JSON.parse(sessionStorage.getItem(draftKey(boundIdentity)) || 'null');
+          if (typeof draft?.content === 'string' && draft.content !== res.content) {
+            restoredContent = draft.content;
+            restoredDirty = true;
+            if (!draft.base || draft.base !== res.sha256) {
+              recovery = { filePath: res.path, reason: 'recovery', expectedSha256: draft.base ?? '',
+                currentSha256: res.sha256, message: '恢复草稿期间远端版本已改变，自动保存暂停。取消可保留草稿继续比较。' };
             }
-          }
-        } catch { /* ignore */ }
+          } else if (draft) clearDraft();
+        } catch { /* storage unavailable */ }
       }
       const effectiveSource: AiSource = isWailsDesktop() ? get().aiSource : 'local';
       const hydrated = hydrateSessionsFromMeta(meta, effectiveSource);
@@ -1191,6 +1277,9 @@ export const useStudioStore = create<StudioState>((set, get) => {
         savedContent: res.content,
         savedSha: res.sha256,
         dirty: restoredDirty,
+        saveConflict: recovery,
+        saveState: recovery ? '存在冲突' : '已保存',
+        ...(recovery ? { savedSha: recovery.expectedSha256 } : {}),
         meta: hydratedMeta,
         ast: safeAst,
         parseError: res.parseError ?? '',
@@ -1235,6 +1324,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
         const ok = await get().guardUnsavedChanges(`打开 ${path}`);
         if (!ok) return false;
       }
+      const startVersion = editVersion;
+      const startIdentity = identity(get());
       // Flush any pending sidecar metadata (lyricDrafts / mixer) before switching (#11)
       await flushAllPendingMeta();
       const myOpen = ++openSeq;
@@ -1242,7 +1333,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
       try {
         const res = await api.openFile(path);
         // Ignore stale openFile response if another open or workspace switch superseded it
-        if (myOpen !== openSeq || (get().system?.workspaceRoot ?? '') !== startWs) {
+        if (myOpen !== openSeq || editVersion !== startVersion || identity(get()) !== startIdentity || (get().system?.workspaceRoot ?? '') !== startWs) {
           return false;
         }
         get().loadOpenedResult(res);
@@ -1282,75 +1373,116 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     saveCurrentFile: async (reason = 'manual', opts) => {
-      const st = get();
-      const { filePath, dirty, savedSha } = st;
-      if (!filePath) return false;
-      const reqGen = docGeneration;
-      const reqPath = filePath;
-      let reqContent = st.content;
-      let autoSyncedLines = 0;
-      if (st.autoSyncTimestamp && st.ast && reqContent) {
-        const synced = syncTimestampRulers(reqContent, st.ast, { insertMissing: false });
-        if (synced.changed) {
-          reqContent = synced.text;
-          autoSyncedLines = synced.updatedLines;
-          set({ content: reqContent });
-        }
+      const gen = docGeneration;
+      const version = editVersion;
+      const auto = reason === 'autosave';
+      cancelSaveTimer();
+      if (inFlight) {
+        const ok = await inFlight;
+        if (!ok || gen !== docGeneration) return false;
+        if (!get().dirty) return true;
+        if (auto && version !== editVersion) return false;
+        return get().saveCurrentFile(reason, opts);
       }
-      const reqWs = st.system?.workspaceRoot ?? '';
-      const mySeq = ++saveSeq;
-      try {
-        // Lossless text-first invariant: send exact unmodified content buffer + CAS expectedSha256 (#2, #9)
-        const res = await api.saveFile(reqPath, reqContent, reason, {
-          expectedSha256: opts?.force ? undefined : savedSha || undefined,
-          workspaceRoot: reqWs || undefined,
-          force: opts?.force,
-        });
-        const cur = get();
-        // Reject stale save responses if user switched file/workspace or a newer save already resolved (#2)
-        if (docGeneration !== reqGen || cur.filePath !== reqPath || mySeq <= lastAckedSaveSeq) {
-          return true;
-        }
-        lastAckedSaveSeq = mySeq;
-        const stillDirty = cur.content !== reqContent;
-        set({
-          savedContent: reqContent,
-          savedSha: res.sha256,
-          dirty: stillDirty,
-        });
-        // Opportunistically retry/flush any pending sidecar metadata for the current file
-        const mk = metaKey(reqWs, reqPath);
-        if (pendingMetaMap.has(mk)) {
-          void sendPendingMetaEntry(mk);
-        }
-        if (stillDirty) {
-          get().showToast(`已保存较早版本 ${reqPath}，当前仍有未保存改动`, 'info');
-        } else if (autoSyncedLines > 0) {
-          get().showToast(`已保存 ${reqPath}（自动补全 ${autoSyncedLines} 行节拍指示）`, 'success');
-        } else {
-          get().showToast(dirty ? `已保存 ${reqPath}` : `${reqPath} 无改动`, 'success');
-        }
-        return true;
-      } catch (e) {
-        const ae = e as ApiError;
-        const cur = get();
-        if (ae?.status === 409 && ae.code === 'conflict' && docGeneration === reqGen && cur.filePath === reqPath) {
-          return new Promise<boolean>((resolve) => {
-            set({
-              saveConflict: {
-                filePath: reqPath,
-                expectedSha256: savedSha,
-                currentSha256: ae.currentSha256 ?? '',
-                reason,
-                message: ae.message || '磁盘文件已被其他标签页或外部程序修改',
-                resolve,
-              },
-            });
-          });
-        }
-        get().showToast(`保存失败: ${e instanceof Error ? e.message : String(e)}`, 'danger');
+      const st = get();
+      if (st.saveConflict || approving || expiringSession || !st.filePath ||
+          boundIdentity !== identity(st) || (st.auth?.authEnabled && !st.auth.authenticated)) return false;
+      if (auto && (!st.autoSaveSeconds || !st.dirty || st.unsavedPrompt || st.saveState === '存在冲突')) return false;
+      if (!opts?.force && !st.savedSha) {
+        set({ saveState: '存在冲突' });
+        st.showToast('缺少版本基线，已暂停保存，请重新打开或另存副本', 'warn');
         return false;
       }
+      const run = async (): Promise<boolean> => {
+        const { filePath, dirty, savedSha } = st;
+        if (!filePath) return false;
+        const reqGen = docGeneration;
+        const reqPath = filePath;
+        let reqContent = st.content;
+        let autoSyncedLines = 0;
+        if (st.autoSyncTimestamp && st.ast && parsedContent === reqContent && reqContent) {
+          const synced = syncTimestampRulers(reqContent, st.ast, { insertMissing: false });
+          if (synced.changed) {
+            reqContent = synced.text;
+            autoSyncedLines = synced.updatedLines;
+            parsedContent = reqContent;
+            set({ content: reqContent, dirty: reqContent !== st.savedContent });
+          }
+        }
+        const reqWs = st.system?.workspaceRoot ?? '';
+        const mySeq = ++saveSeq;
+        set({ saveState: '保存中' });
+        try {
+          // Lossless text-first invariant: send exact unmodified content buffer + CAS expectedSha256 (#2, #9)
+          const res = await api.saveFile(reqPath, reqContent, reason, {
+            expectedSha256: opts?.force ? undefined : savedSha || undefined,
+            workspaceRoot: reqWs || undefined,
+            force: opts?.force,
+          });
+          const cur = get();
+          // Reject stale save responses if user switched file/workspace or a newer save already resolved (#2)
+          if (docGeneration !== reqGen || cur.filePath !== reqPath || boundIdentity !== identity(cur) || mySeq <= lastAckedSaveSeq) {
+            return true;
+          }
+          lastAckedSaveSeq = mySeq;
+          const stillDirty = cur.content !== reqContent;
+          set({
+            savedContent: reqContent,
+            savedSha: res.sha256,
+            dirty: stillDirty,
+            saveState: res.queued ? '已本地保存，等待同步' : '已保存',
+          });
+          if (!stillDirty) clearDraft();
+          else backup(get());
+          // Opportunistically retry/flush any pending sidecar metadata for the current file
+          const mk = metaKey(reqWs, reqPath);
+          if (pendingMetaMap.has(mk)) {
+            void sendPendingMetaEntry(mk);
+          }
+          if (auto) return true;
+          if (stillDirty) {
+            get().showToast(`已保存较早版本 ${reqPath}，当前仍有未保存改动`, 'info');
+          } else if (autoSyncedLines > 0) {
+            get().showToast(`已保存 ${reqPath}（自动补全 ${autoSyncedLines} 行节拍指示）`, 'success');
+          } else {
+            get().showToast(dirty ? `已保存 ${reqPath}` : `${reqPath} 无改动`, 'success');
+          }
+          return true;
+        } catch (e) {
+          const ae = e as ApiError;
+          const cur = get();
+          if (docGeneration !== reqGen || boundIdentity !== identity(cur)) return false;
+          backup(cur);
+          if (ae?.status === 409) {
+            cancelSaveTimer();
+            inFlight = null;
+            set({ saveState: '存在冲突' });
+            if (ae.code !== 'conflict') {
+              get().showToast('同步冲突，请先在同步面板中处理', 'warn');
+              return false;
+            }
+            return new Promise<boolean>((resolve) => {
+              set({
+                saveConflict: {
+                  filePath: reqPath,
+                  expectedSha256: savedSha,
+                  currentSha256: ae.currentSha256 ?? '',
+                  reason,
+                  message: ae.message || '磁盘文件已被其他标签页或外部程序修改',
+                  resolve,
+                },
+              });
+            });
+          }
+          set({ saveState: '保存失败' });
+          if (!auto) get().showToast(`保存失败: ${e instanceof Error ? e.message : String(e)}`, 'danger');
+          return false;
+        }
+      };
+      const request = run();
+      inFlight = request;
+      try { return await request; }
+      finally { if (inFlight === request) inFlight = null; }
     },
 
     setContentRaw: (next, label = 'Edit', nextCaret) => {
@@ -1435,6 +1567,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
       editVersion++;
       const entry: AppliedUndo = {
         label: tx.label,
+        lyricRepair: tx.lyricRepair,
         beforeText: st.content,
         afterText: next,
         prevCaret: tx.prevCaret ?? st.caret,
@@ -1477,8 +1610,14 @@ export const useStudioStore = create<StudioState>((set, get) => {
         }
         if (draftsChanged) {
           nextMeta = { ...st.meta, lyricDrafts: shiftedDrafts };
-          persistMetaDebounced(st.filePath, nextMeta);
         }
+      }
+      if (tx.nextDrafts && JSON.stringify(tx.nextDrafts) !== JSON.stringify(st.meta.lyricDrafts ?? []))
+        nextMeta = { ...st.meta, lyricDrafts: tx.nextDrafts };
+      if (nextMeta !== st.meta) {
+        entry.beforeDrafts = st.meta.lyricDrafts ?? [];
+        entry.afterDrafts = nextMeta.lyricDrafts ?? [];
+        persistMetaDebounced(st.filePath, nextMeta);
       }
       set({
         content: next,
@@ -1502,6 +1641,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         const ast = await api.parseAST(next, false);
         const cur = get();
         if (seq === parseSeq && docGeneration === gen && cur.filePath === targetPath && cur.content === next) {
+          parsedContent = next;
           if (cur.autoSyncTimestamp) {
             const synced = syncTimestampRulers(next, ast, { insertMissing: false });
             if (synced.changed) {
@@ -1511,6 +1651,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
                     { ...cur.undoStack[cur.undoStack.length - 1], afterText: synced.text },
                   ]
                 : cur.undoStack;
+              parsedContent = synced.text;
               set({
                 content: synced.text,
                 dirty: synced.text !== cur.savedContent,
@@ -1539,7 +1680,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
       if (!st.undoStack.length) return;
       editVersion++;
       const last = st.undoStack[st.undoStack.length - 1];
+      const drafts = last.beforeDrafts;
+      const meta = drafts ? { ...st.meta, lyricDrafts: drafts } : st.meta;
+      if (drafts) persistMetaDebounced(st.filePath, meta);
       set({
+        meta,
         content: last.beforeText,
         dirty: last.beforeText !== st.savedContent,
         undoStack: st.undoStack.slice(0, -1),
@@ -1555,7 +1700,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
       if (!st.redoStack.length) return;
       editVersion++;
       const next = st.redoStack[st.redoStack.length - 1];
+      const drafts = next.afterDrafts;
+      const meta = drafts ? { ...st.meta, lyricDrafts: drafts } : st.meta;
+      if (drafts) persistMetaDebounced(st.filePath, meta);
       set({
+        meta,
         content: next.afterText,
         dirty: next.afterText !== st.savedContent,
         redoStack: st.redoStack.slice(0, -1),
@@ -1651,15 +1800,9 @@ export const useStudioStore = create<StudioState>((set, get) => {
       const next = !get().autoSyncTimestamp;
       get().setAutoSyncTimestamp(next);
     },
-    setSpacebarBehavior: (b) => {
-      saveSpacebarBehaviorPref(b);
-      set({ spacebarBehavior: b });
-    },
-    cycleSpacebarBehavior: () => {
-      const order: SpacebarBehavior[] = ['insert-space', 'shift-group-all', 'play-pause'];
-      const cur = get().spacebarBehavior;
-      const next = order[(order.indexOf(cur) + 1) % order.length];
-      get().setSpacebarBehavior(next);
+    setGridKeys: (gridKeys) => {
+      try { localStorage.setItem('tymp-grid-keys-v1', JSON.stringify(gridKeys)); } catch { /* unavailable */ }
+      set({ gridKeys });
     },
     syncTimestampRulersNow: async () => {
       const st = get();
@@ -2894,6 +3037,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
       const reqGen = docGeneration;
       const reqEditVer = editVersion;
       const reqContent = before.content;
+      if (approving || inFlight) return;
+      approving = true;
       try {
         const p = useDesktopCloud
           ? await desktopCloud.aiAcceptProposal(id, {
@@ -2933,6 +3078,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
           // User continued editing while accept request was in flight: preserve newer local buffer!
           set({
             savedContent: p.proposedText,
+            saveState: '存在冲突',
             dirty: true,
             activeDiffProposalId: st.activeDiffProposalId === id ? null : st.activeDiffProposalId,
             proposals: st.proposals.map((x) => (x.id === id ? { ...x, status: 'accepted' } : x)),
@@ -2953,6 +3099,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
         }
       } catch (e) {
         get().showToast(`接受补丁失败: ${e instanceof Error ? e.message : String(e)}`, 'danger');
+      } finally {
+        if (docGeneration === reqGen) { approving = false; scheduleSave(get()); }
       }
     },
 
@@ -3141,4 +3289,12 @@ export const useStudioStore = create<StudioState>((set, get) => {
       }
     },
   };
+});
+
+// Observe actual text changes only. Navigation, playback and parser status never reset the clock.
+useStudioStore.subscribe((st, prev) => {
+  if (!st.dirty && prev.dirty && st.saveState !== '保存中') clearDraft();
+  if (st.content !== prev.content || st.dirty !== prev.dirty ||
+      st.autoSaveSeconds !== prev.autoSaveSeconds || st.filePath !== prev.filePath ||
+      (st.unsavedPrompt && !prev.unsavedPrompt)) scheduleSave(st);
 });

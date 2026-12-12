@@ -293,9 +293,13 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
 
   const handleResolveConflict = async (path: string, choice: 'keep-local' | 'use-remote' | 'save-copy') => {
     try {
+      const before = useStudioStore.getState();
+      if (before.filePath === path && before.dirty && !(await guardUnsavedChanges('处理同步冲突'))) return;
+      const content = useStudioStore.getState().content;
       const res = await engineController.resolveConflict(path, choice);
       await refreshFiles();
-      if (filePath === path) {
+      const current = useStudioStore.getState();
+      if (current.filePath === path && current.content === content) {
         await openFile(path, { force: true });
       }
       showToast(

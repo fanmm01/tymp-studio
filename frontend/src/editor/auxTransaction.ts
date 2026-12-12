@@ -1,10 +1,12 @@
 import type { AstNote, AstResponse, AstVoice } from '../api/types';
 import {
+  applyTransactionText,
   buildLineRefShiftOps,
   detectHeadWidth,
   musicCharAt,
   splitDocLines,
   splitHeadMusic,
+  type Caret,
   type DocOp,
   type Transaction,
 } from './documentModel';
@@ -936,4 +938,79 @@ export function buildPasteVoiceBundleTx(
     prevCaret: { line: voiceLine, col },
     nextCaret: { line: curVoiceLine, col: col + bundle.width },
   };
+}
+
+export function naturalTarget(music: string, caret: number, last: number | null) {
+  const direct = resolveEditSuffixTargetCol(music, caret, last);
+  if (direct >= 0 || isProtectedInlineSuffixContext(music, caret)) return direct;
+  let pos = caret;
+  if (!music[pos]?.trim()) pos--;
+  if (!isAuxSym(music[pos])) return -1;
+  while (pos > 0 && isAuxSym(music[pos])) pos--;
+  return isEventDigit(music[pos]) ? pos : -1;
+}
+
+/** Remove just the selected notes' accidentals, without shifting any music columns. */
+export function naturalize(
+  content: string, ast: AstResponse, caret: Caret,
+  ranges: { line: number; colStart: number; colEnd: number }[]
+): Transaction {
+  const ops: DocOp[] = [];
+  const lines = splitDocLines(content).lines;
+  const headWidth = ast.headWidth || detectHeadWidth(lines);
+  const missing = new Map<number, number[]>();
+  for (const v of ast.voices) {
+    const targets = ranges.filter(r => r.line === v.line);
+    if (!targets.length) continue;
+    const raw = splitHeadMusic(lines[v.line - 1]).music;
+    const candidates = orderedCandidateAuxLines(ast, v, '~');
+    for (const n of v.notes) {
+      const col = noteSourceCol(n);
+      if (n.isRest || n.isChord || n.tieStop || !targets.some(r => col >= r.colStart && col < r.colEnd)) continue;
+      if (!/^[1-8A-G]$/.test(raw[col] ?? '') || isInsidePipeSpan(ast, v.line, col)) continue;
+      const suffix = raw.slice(col + 1).match(/^[+~*'.-]+/)?.[0] ?? '';
+      const oct = suffix.replace(/[+~-]/g, '');
+      if (oct !== suffix) {
+        ops.push({ kind: 'splice_music', line: v.line, start: col + 1, deleteCount: suffix.length,
+          insert: oct.padEnd(suffix.length), headWidth });
+      }
+      let slot = 0;
+      let already = false;
+      const occupied: number[] = [];
+      for (const { line } of candidates) {
+        if (isInsidePipeSpan(ast, line, col)) continue;
+        const ch = musicCharAt(lines, line, col);
+        if (/^[+~-]$/.test(ch)) {
+          occupied.push(line);
+          if (ch === '~') already = true;
+          slot = line;
+        } else if (!slot && !ch.trim()) slot = line;
+      }
+      // Older cores do not expose fixedAlter. Preserve an existing natural in that case.
+      const needsSign = Boolean(n.fixedAlter || already || suffix.includes('~'));
+      for (const line of occupied) {
+        if (line !== slot || !needsSign) ops.push({ kind: 'set_music_char', line, col, char: ' ', headWidth });
+      }
+      if (needsSign) {
+        if (slot) ops.push({ kind: 'set_music_char', line: slot, col, char: '~', headWidth });
+        else {
+          const at = Math.min(v.line, ...v.auxAboveLines);
+          missing.set(at, [...(missing.get(at) ?? []), col]);
+        }
+      }
+    }
+  }
+  const nextCaret = { ...caret };
+  // Insert at most one new row per voice, bottom up, shifting references on the current text.
+  let text = content;
+  let done = 0;
+  for (const [at, cols] of [...missing].sort(([a],[b]) => b-a)) {
+    text = applyTransactionText(text, ops.slice(done));
+    done = ops.length;
+    ops.push(...buildLineRefShiftOps(splitDocLines(text).lines, at, 1),
+      { kind: 'insert_line', line: at, text: ' '.repeat(headWidth) + '||' });
+    for (const col of cols) ops.push({ kind: 'set_music_char', line: at, col, char: '~', headWidth });
+    if (at <= caret.line) nextCaret.line++;
+  }
+  return { label: '还原变音', ops, prevCaret: caret, nextCaret };
 }

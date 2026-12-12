@@ -7,29 +7,6 @@ import {
   type Transaction,
 } from './documentModel';
 
-export type SpacebarBehavior = 'insert-space' | 'shift-group-all' | 'play-pause';
-
-export const SPACEBAR_BEHAVIOR_META: Record<
-  SpacebarBehavior,
-  { label: string; shortLabel: string; desc: string }
-> = {
-  'insert-space': {
-    label: '现有行为（仅当前行插入空格并右推）',
-    shortLabel: '插空（当前行）',
-    desc: 'EDIT 模式下按空格在当前行插入 1 空格并将该行右侧字符右移 1 列；Shift+Space 播放/暂停。',
-  },
-  'shift-group-all': {
-    label: '整组同步右移（连同组头、和弦、所有声部及速度/力度等指示右移 1 列）',
-    shortLabel: '整组含指示右移',
-    desc: 'EDIT 模式下按空格时，当前行及同组所有行目（组头、和弦、全声部与附加行中的速度/力度/换拍等）同步右移 1 列（自动保护 |...| 指令与和弦词不被劈开，忽略歌词行与自动对齐的 #timestamp:）。',
-  },
-  'play-pause': {
-    label: '控制播放 / 暂停（Shift+Space 改为插入空格）',
-    shortLabel: '控制播放',
-    desc: '在画布编辑区按空格直接播放 / 暂停试听（在歌词/弹窗输入框内仍正常输入空格）；按 Shift+Space 可在当前行插入空格。',
-  },
-};
-
 function isTimestampHead(head: string): boolean {
   return head.trim().toLowerCase().startsWith('#timestamp:');
 }

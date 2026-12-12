@@ -1,3 +1,4 @@
+import { describeKey, isPlayKey } from './editor/gridKeys';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
@@ -110,6 +111,12 @@ const StudioInner: React.FC = () => {
       setEngineMode(engineController.getMode());
       setSubscriptionKey(engineController.getSubscriptionKey());
       setPendingSyncCount(engineController.getPendingSyncCount());
+      const doc = useStudioStore.getState();
+      if (doc.saveState === '已本地保存，等待同步') {
+        if (engineController.getConflicts().some(c => c.path === doc.filePath))
+          useStudioStore.setState({ saveState: '存在冲突' });
+        else if (!engineController.getPendingSyncCount()) useStudioStore.setState({ saveState: '已保存' });
+      }
     });
   }, []);
 
@@ -181,6 +188,7 @@ const StudioInner: React.FC = () => {
     const onFocus = () => maybeVerify(false);
     const onVis = () => {
       if (document.visibilityState === 'visible') maybeVerify(false);
+      else useStudioStore.getState().saveInBackground();
     };
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVis);
@@ -194,6 +202,7 @@ const StudioInner: React.FC = () => {
     // Capacitor App foreground resume hook (supports sync native-bridge handles & async Promises)
     const unsubCapApp = subscribeCapacitorAppStateChange((st) => {
       if (st?.isActive) maybeVerify(false);
+      else useStudioStore.getState().saveInBackground();
     });
     return () => {
       unsubExpired();
@@ -236,7 +245,7 @@ const StudioInner: React.FC = () => {
   const filePath = useStudioStore((s) => s.filePath);
   const dirty = useStudioStore((s) => s.dirty);
   const editMode = useStudioStore((s) => s.editMode);
-  const spacebarBehavior = useStudioStore((s) => s.spacebarBehavior);
+  const keys = useStudioStore((s) => s.gridKeys);
   const pitchMode = useStudioStore((s) => s.pitchMode);
   const auxMode = useStudioStore((s) => s.auxMode);
   const shiftTabPreset = useStudioStore((s) => s.shiftTabPreset);
@@ -484,7 +493,7 @@ const StudioInner: React.FC = () => {
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, []);
 
-  // Global shortcuts (Ctrl+K command palette + F5 / Shift+Space / Ctrl+Alt+Space play/pause)
+  // Global shortcuts (Ctrl+K command palette + F5 / Alt+Space / Ctrl+Alt+Space play/pause)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
@@ -498,25 +507,11 @@ const StudioInner: React.FC = () => {
       if (inTextInput) return;
 
       const stNow = useStudioStore.getState();
-      const spaceIsPlay = stNow.spacebarBehavior === 'play-pause';
-      const modalBlocking = Boolean(
-        stNow.modal || stNow.activeArtifact || stNow.unsavedPrompt || stNow.saveConflict
-      );
-      const isInteractiveBtn = !isProxy && (tag === 'button' || tag === 'a');
-      const isPlayCombo =
-        e.key === 'F5' ||
-        (e.code === 'Space' && e.ctrlKey && e.altKey) ||
-        (!spaceIsPlay && e.code === 'Space' && e.shiftKey && !e.ctrlKey && !e.altKey) ||
-        (spaceIsPlay &&
-          !modalBlocking &&
-          !isInteractiveBtn &&
-          e.code === 'Space' &&
-          !e.shiftKey &&
-          !e.ctrlKey &&
-          !e.altKey &&
-          !e.metaKey);
-      if (isPlayCombo) {
+      if (e.defaultPrevented || e.isComposing || stNow.modal || stNow.activeArtifact ||
+          stNow.unsavedPrompt || stNow.saveConflict || (document.activeElement as HTMLElement)?.isContentEditable) return;
+      if (isPlayKey(e)) {
         e.preventDefault();
+        if (e.repeat) return;
         audioEngine.unlockFromGesture();
         stNow.togglePlay();
       }
@@ -885,15 +880,11 @@ const StudioInner: React.FC = () => {
           )}
           {editMode === 'aux-ins' ? (
             <span className="status-hint-wide" style={{ color: 'var(--mode-aux)' }}>
-              键入 . &apos; * + - ~ 改机动行 | &quot; / L / 中文 填单音歌词 | Backspace 弹出 | {spacebarBehavior === 'play-pause' ? 'Space 播放' : 'Shift+Space 播放'}
+              键入 . &apos; * + - ~ 改机动行 | &quot; / L / 中文 填单音歌词 | Backspace 弹出 | F5 / Alt+Space 播放
             </span>
           ) : (
             <span className="status-hint-wide" style={{ color: 'var(--text-muted)' }}>
-              {spacebarBehavior === 'play-pause'
-                ? 'Space 播放/暂停 | Shift+Space 插空'
-                : spacebarBehavior === 'shift-group-all'
-                ? 'Space 整组含指示右移 | Shift+Space 播放'
-                : 'Space 插入空格 | Shift+Space 播放'} | Tab 1拍 | Shift+Tab 拍组 | 单击歌词逐字编辑
+              Space {describeKey(keys, 'space')} | Shift+Space {describeKey(keys, 'shiftSpace')} | F5 / Alt+Space 播放 | Tab 1拍 | Shift+Tab 拍组 | 单击歌词逐字编辑
             </span>
           )}
         </div>

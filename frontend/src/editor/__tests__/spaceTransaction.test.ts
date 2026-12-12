@@ -1,3 +1,4 @@
+import { gridEdit, defaults, isPlayKey, type GridKeys, type EditKey } from '../gridKeys';
 import { describe, expect, it } from 'vitest';
 import type { AstResponse } from '../../api/types';
 import { applyTransactionText } from '../documentModel';
@@ -105,5 +106,58 @@ describe('buildSpaceTransaction (v1.3 spacebar modes)', () => {
     expect(out[5]).toBe('            ||         |s6');
     // Below aux row only has `'` at col 8 (trimmedLen=9 <= col 10): must NOT get trailing space!
     expect(out[7]).toBe("            ||        '");
+  });
+});
+
+describe('paired editor keys', () => {
+  const edit = (key: EditKey, col: number, keys: GridKeys = defaults) =>
+    gridEdit({...makeFixture(), key, caret:{line:7,col}, keys, drafts:[], selections:[], cascade:true});
+  it('moves without touching text even over notes or virtual columns', () => {
+    for (const col of [0,4,5000]) {
+      expect(edit('space',col).tx).toMatchObject({ops:[],nextCaret:{line:7,col:col+1}});
+    }
+    expect(edit('backspace',5000).tx?.nextCaret?.col).toBe(4996);
+    expect(edit('backspace',5000,{...defaults,smart:false}).tx?.nextCaret?.col).toBe(4999);
+    expect(edit('backspace',1).tx?.ops[0]).toMatchObject({insert:' ', start:0});
+    expect(edit('space',0,{...defaults,space:'clear'}).tx?.ops[0]).toMatchObject({insert:' ', start:0});
+  });
+  it('moves a group once, protects directives and leaves other groups untouched', () => {
+    expect(edit('shiftSpace',6).tx!.ops.length).toBeGreaterThan(4);
+    expect(edit('shiftSpace',6,{...defaults,scope:'line'}).tx!.ops).toHaveLength(1);
+    expect(edit('shiftBackspace',10).warning).toBeTruthy();
+    const fixture = makeFixture();
+    fixture.ast.voices = [{line:10,id:'PNO',groupIdx:0,lyricLines:[],auxAboveLines:[],auxBelowLines:[],
+      notes:[{col:24,originKind:0,lyricSlot:-1}]}] as unknown as AstResponse['voices'];
+    const result = gridEdit({...fixture,key:'shiftBackspace',keys:defaults,caret:{line:7,col:25},
+      drafts:[],cascade:true,selections:[7,10].map(line=>({line,colStart:24,colEnd:25}))});
+    expect(result.confirm).toContain('PNO');
+    expect(result.tx!.ops.filter(x=>x.line===10)).toHaveLength(1);
+    expect(result.tx!.ops.every(x=>x.line!==9 && x.line<12)).toBe(true);
+  });
+  it('pairs voice insertion and deletion without shifting the tempo directive', () => {
+    const f = makeFixture();
+    f.ast.voices = [{line:7,groupIdx:0,lyricLines:[9],auxAboveLines:[6],auxBelowLines:[8],notes:[]}] as unknown as AstResponse['voices'];
+    const args = {...f,keys:{...defaults,scope:'voice' as const},selections:[],drafts:[],cascade:true};
+    const right = gridEdit({...args,caret:{line:7,col:6},key:'shiftSpace'}).tx!;
+    const content = applyTransactionText(f.content,right.ops);
+    expect(content.split('\n')[7]).toContain("||         '");
+    const left = gridEdit({...args,content,caret:right.nextCaret!,key:'shiftBackspace'}).tx!;
+    expect(applyTransactionText(content,left.ops).trimEnd()).toEqual(f.content.trimEnd());
+  });
+  it('merges overlapping rectangles before insertion and relocates sparse drafts once', () => {
+    const f = makeFixture();
+    const selections = [{line:7,colStart:4,colEnd:6},{line:10,colStart:5,colEnd:7},{line:7,colStart:14,colEnd:15}];
+    const tx = gridEdit({...f,keys:defaults,caret:{line:7,col:4},key:'shiftSpace',selections,
+      drafts:[{voiceLine:7,col:16,slot:4,text:'词'}],cascade:true}).tx!;
+    expect(tx.ops.filter(op=>op.line===7)).toMatchObject([{start:14,insert:' '},{start:4,insert:'   '}]);
+    expect(tx.nextDrafts?.[0]).toMatchObject({col:20,slot:4});
+    const content = applyTransactionText(f.content,tx.ops);
+    expect(content.split('\n')[6]).toContain('||1      2   3   4');
+  });
+  it('never maps shifted space to playback', () => {
+    const e = {key:' ',code:'Space',altKey:false,shiftKey:true,metaKey:false};
+    expect(isPlayKey(e)).toBe(false);
+    expect(isPlayKey({...e,altKey:true,shiftKey:false})).toBe(true);
+    expect(isPlayKey({...e,key:'F5'})).toBe(true);
   });
 });

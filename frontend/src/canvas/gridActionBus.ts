@@ -3,7 +3,7 @@ import type { AuxSym } from '../editor/auxTransaction';
 export type GridAction =
   | { kind: 'type'; text: string }
   | { kind: 'note_with_oct'; digit: string; octSym?: "'" | '.' }
-  | { kind: 'space' }
+  | { kind: 'space'; shift?: boolean }
   | { kind: 'tab'; shift?: boolean }
   | { kind: 'arrow'; dir: 'left' | 'right' | 'up' | 'down'; shift?: boolean }
   | { kind: 'backspace'; shift?: boolean }
