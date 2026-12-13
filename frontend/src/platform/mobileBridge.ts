@@ -536,8 +536,11 @@ export async function nativeInstallDownloadedApk(
 }
 
 export async function openExternalHttpsUrl(url: string): Promise<void> {
-  if (!url || !/^https:\/\//i.test(url)) {
-    throw new Error('仅允许打开 HTTPS 链接');
+  const isAllowedUrl =
+    /^https:\/\//i.test(url) ||
+    /^http:\/\/154\.8\.155\.71:27865\/api\/v1\/releases\//i.test(url);
+  if (!url || !isAllowedUrl) {
+    throw new Error('仅允许打开 HTTPS 或官方服务器分发链接');
   }
   const updater = getCap()?.Plugins?.TympAppUpdater;
   if (isCapacitorNative() && updater?.openExternalUrl) {

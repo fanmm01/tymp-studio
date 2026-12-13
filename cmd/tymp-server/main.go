@@ -40,6 +40,7 @@ type fileConfig struct {
 	Workspace              string `json:"workspace"`
 	CoreDir                string `json:"coreDir"`
 	WebDir                 string `json:"webDir"`
+	ReleasesDir            string `json:"releasesDir"`
 	MuseScore4Path         string `json:"musescore"`
 	SoundFontPath          string `json:"soundfont"`
 	Sv2BridgeDir           string `json:"sv2Bridge"`
@@ -68,6 +69,7 @@ type cliOptions struct {
 	workspace              string
 	coreDir                string
 	webDir                 string
+	releasesDir            string
 	ms4Path                string
 	sfPath                 string
 	sv2BridgeDir           string
@@ -132,6 +134,7 @@ func applyFileConfig(opts *cliOptions, fc fileConfig, setFlags map[string]bool) 
 	setStr("workspace", &opts.workspace, fc.Workspace)
 	setStr("core", &opts.coreDir, fc.CoreDir)
 	setStr("web-dir", &opts.webDir, fc.WebDir)
+	setStr("releases-dir", &opts.releasesDir, fc.ReleasesDir)
 	setStr("musescore", &opts.ms4Path, fc.MuseScore4Path)
 	setStr("soundfont", &opts.sfPath, fc.SoundFontPath)
 	setStr("sv2-bridge", &opts.sv2BridgeDir, fc.Sv2BridgeDir)
@@ -167,6 +170,7 @@ func parseOptions(args []string) (cliOptions, error) {
 	fs.StringVar(&o.workspace, "workspace", os.Getenv("TYMP_WORKSPACE"), "Workspace root directory for .tymp files")
 	fs.StringVar(&o.coreDir, "core", os.Getenv("TYMP_CORE_DIR"), "Optional C99 core directory (pass 'none' for pure zero-core sync mode)")
 	fs.StringVar(&o.webDir, "web-dir", os.Getenv("TYMP_WEB_DIR"), "Optional external static Web/PWA folder to serve (empty = pure headless API)")
+	fs.StringVar(&o.releasesDir, "releases-dir", os.Getenv("TYMP_RELEASES_DIR"), "Optional directory hosting latest.json + APK/client release binaries for /api/v1/releases/*")
 	fs.StringVar(&o.ms4Path, "musescore", "", "Optional MuseScore 4 executable path")
 	fs.StringVar(&o.sfPath, "soundfont", "", "Optional SoundFont .sf2/.sf3 file path")
 	fs.StringVar(&o.sv2BridgeDir, "sv2-bridge", "", "Optional sv2-realtime-bridge v2.0 directory")
@@ -465,6 +469,14 @@ func main() {
 
 	hs := server.New(svc, staticFS)
 	defer hs.Close()
+	if strings.TrimSpace(opts.releasesDir) != "" {
+		if absRel, rerr := filepath.Abs(opts.releasesDir); rerr == nil {
+			hs.SetReleasesDir(absRel)
+			log.Printf("[tymp-server] hosted release mirror enabled: %s (/api/v1/releases/latest)", absRel)
+		} else {
+			log.Printf("[tymp-server] WARNING: invalid --releases-dir %q: %v", opts.releasesDir, rerr)
+		}
+	}
 
 	// When TLS is enabled on the main listener, spin up a private loopback HTTP listener
 	// strictly for internal `tymp-server --mcp` proposal callbacks (guarded by InternalToken).

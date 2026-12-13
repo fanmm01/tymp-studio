@@ -13,6 +13,7 @@
   "secureCookie": false,
   "coreDir": "",
   "webDir": "",
+  "releasesDir": "",
   "tlsCert": "",
   "tlsKey": "",
   "printPair": true

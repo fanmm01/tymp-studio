@@ -42,6 +42,7 @@ type HTTPServer struct {
 	wsClients      map[*wsConn]struct{}
 	unsubEvent     func()
 	desktopToken   string
+	releasesDir    string
 	onDesktopDirty func(dirty bool, filePath string)
 	onDesktopClose func()
 }
@@ -238,6 +239,7 @@ func sessionOwner(sess *auth.Session) string {
 
 func (s *HTTPServer) routes() {
 	// Lightweight health check + latency & capability probe for mobile multi-server pairing
+	s.registerReleaseRoutes()
 	s.mux.HandleFunc("/api/v1/ping", func(w http.ResponseWriter, r *http.Request) {
 		sess, authed := s.svc.Auth.AuthenticateRequest(r)
 		resp := map[string]any{

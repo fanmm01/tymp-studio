@@ -1982,12 +1982,19 @@ const EditorSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose }) => 
               value={appUpdatePrefs.sourcePolicy}
               onChange={(e) =>
                 setAppUpdatePrefs({
-                  sourcePolicy: e.target.value as 'gitee-first' | 'gitee-only' | 'github-only',
+                  sourcePolicy: e.target.value as
+                    | 'server-first'
+                    | 'server-only'
+                    | 'gitee-first'
+                    | 'gitee-only'
+                    | 'github-only',
                 })
               }
               style={{ fontSize: 12 }}
             >
-              <option value="gitee-first">默认 Gitee（不可达回退 GitHub）</option>
+              <option value="server-first">默认官方服务器（回退 Gitee / GitHub）</option>
+              <option value="server-only">仅官方服务器</option>
+              <option value="gitee-first">Gitee 优先（回退 GitHub）</option>
               <option value="gitee-only">仅 Gitee 源</option>
               <option value="github-only">仅 GitHub 源</option>
             </select>

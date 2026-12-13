@@ -193,12 +193,111 @@ describe('appUpdater (Gitee primary + GitHub silent fallback)', () => {
     expect(resUpToDate.status).toBe('up-to-date');
   });
 
-  it('persists preferences, enforces 12h auto-check throttle, and safely subscribes to sync native progress listener', () => {
+  it('defaults to server-first (xingxu-fz.fun), resolves relative APK URL & inline SHA-256 without touching Gitee/GitHub', async () => {
     installMemoryLocalStorage();
+    const sha = '10c186546ee718720f7d9b87890509a69b39df5dd3b3dbeeb8b0e1cf972dad77';
+    const calledUrls: string[] = [];
+    const mockFetch: FetchTextFn = async (url) => {
+      calledUrls.push(url);
+      if (url === 'https://xingxu-fz.fun/api/v1/releases/latest') {
+        return {
+          status: 200,
+          text: JSON.stringify({
+            tag_name: 'v1.4.3',
+            name: 'Tymp Studio v1.4.3',
+            body: '- 服务器内部分发测试',
+            published_at: '2026-12-13T12:00:00+08:00',
+            assets: [
+              {
+                name: 'tymp-studio-android-release.apk',
+                browser_download_url: '/api/v1/releases/download/tymp-studio-android-release.apk',
+                size: 4164000,
+                sha256: sha,
+              },
+            ],
+          }),
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const res = await checkForAppUpdate({
+      currentVersion: '1.4.2',
+      fetchText: mockFetch,
+    });
+
+    expect(res.status).toBe('update-available');
+    expect(res.source).toBe('server');
+    expect(res.fallbackUsed).toBe(false);
+    expect(res.latestVersion).toBe('1.4.3');
+    expect(res.apkUrl).toBe('https://xingxu-fz.fun/api/v1/releases/download/tymp-studio-android-release.apk');
+    expect(res.expectedSha256).toBe(sha);
+    expect(calledUrls).toEqual(['https://xingxu-fz.fun/api/v1/releases/latest']);
+  });
+
+  it('falls back server-first -> Gitee -> GitHub cleanly and honors server-only', async () => {
+    installMemoryLocalStorage();
+    const mockServerDownGiteeOk: FetchTextFn = async (url) => {
+      if (url.includes('xingxu-fz.fun') || url.includes('154.8.155.71')) {
+        return { status: 503, text: '' };
+      }
+      if (url.includes('gitee.com/api/v5/repos/fan-yixu/tymp-studio/releases/latest')) {
+        return {
+          status: 200,
+          text: JSON.stringify({
+            tag_name: 'v1.4.3',
+            name: 'v1.4.3',
+            body: '',
+            assets: [
+              {
+                name: 'tymp-studio-android-release.apk',
+                browser_download_url: 'https://gitee.com/fan-yixu/tymp-studio/releases/download/v1.4.3/tymp-studio-android-release.apk',
+              },
+            ],
+          }),
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+    const resFallback = await checkForAppUpdate({
+      policy: 'server-first',
+      currentVersion: '1.4.2',
+      fetchText: mockServerDownGiteeOk,
+      serverBaseUrls: ['https://xingxu-fz.fun'],
+    });
+    expect(resFallback.status).toBe('update-available');
+    expect(resFallback.source).toBe('gitee');
+    expect(resFallback.fallbackUsed).toBe(true);
+
+    let touchedExternal = false;
+    const resServerOnly = await checkForAppUpdate({
+      policy: 'server-only',
+      currentVersion: '1.4.2',
+      serverBaseUrls: ['https://xingxu-fz.fun'],
+      fetchText: async (url) => {
+        if (url.includes('gitee.com') || url.includes('github.com')) touchedExternal = true;
+        return { status: 404, text: '' };
+      },
+    });
+    expect(resServerOnly.source).toBe('server');
+    expect(resServerOnly.status).toBe('error');
+    expect(touchedExternal).toBe(false);
+  });
+
+  it('persists preferences, migrates legacy gitee-first default to server-first, enforces 12h auto-check throttle, and safely subscribes to sync native progress listener', () => {
+    const mem = installMemoryLocalStorage();
     const initial = loadUpdatePrefs();
-    expect(initial.sourcePolicy).toBe('gitee-first');
+    expect(initial.sourcePolicy).toBe('server-first');
     expect(initial.autoCheckOnLaunch).toBe(true);
     expect(shouldAutoCheckNow(initial, 1000)).toBe(true);
+
+    // Legacy v1 stored default ('gitee-first' without policyVersion) auto-migrates to 'server-first'
+    mem.set('tymp_apk_update_prefs_v1', JSON.stringify({ sourcePolicy: 'gitee-first', autoCheckOnLaunch: true }));
+    expect(loadUpdatePrefs().sourcePolicy).toBe('server-first');
+    // Explicit legacy user override ('github-only') is preserved
+    mem.set('tymp_apk_update_prefs_v1', JSON.stringify({ sourcePolicy: 'github-only', autoCheckOnLaunch: true }));
+    expect(loadUpdatePrefs().sourcePolicy).toBe('github-only');
+    mem.delete('tymp_apk_update_prefs_v1');
 
     const updated = saveUpdatePrefs({ lastCheckedAt: 1000, skippedVersion: '1.3.4' });
     expect(shouldAutoCheckNow(updated, 1000 + AUTO_CHECK_INTERVAL_MS - 1)).toBe(false);

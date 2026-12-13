@@ -80,13 +80,13 @@ public class TympAppUpdaterPlugin extends Plugin {
     public void fetchText(PluginCall call) {
         final String urlStr = call.getString("url", "");
         if (!isAllowedReleaseUrl(urlStr)) {
-            call.reject("URL is not an allowed HTTPS release endpoint");
+            call.reject("URL is not an allowed release endpoint");
             return;
         }
         executor.execute(() -> {
             HttpURLConnection conn = null;
             try {
-                conn = openFollowedHttps(urlStr, "application/json, text/plain;q=0.9, */*;q=0.1", false);
+                conn = openFollowedRequest(urlStr, "application/json, text/plain;q=0.9, */*;q=0.1", false);
                 int code = conn.getResponseCode();
                 InputStream is = code >= 200 && code < 400 ? conn.getInputStream() : conn.getErrorStream();
                 byte[] body = readBounded(is, MAX_JSON_BYTES);
@@ -111,7 +111,7 @@ public class TympAppUpdaterPlugin extends Plugin {
         final String expectedSha256 = normalizeHexSha256(call.getString("expectedSha256", ""));
 
         if (!isAllowedDownloadUrl(urlStr)) {
-            call.reject("ERR_UNTRUSTED_URL: APK download URL must use HTTPS from Gitee or GitHub");
+            call.reject("ERR_UNTRUSTED_URL: APK download URL must use trusted official server, Gitee, or GitHub");
             return;
         }
         if (!downloadInFlight.compareAndSet(false, true)) {
@@ -134,7 +134,7 @@ public class TympAppUpdaterPlugin extends Plugin {
                 cleanupOldUpdates(updatesDir);
 
                 emitProgress("connecting", 0, -1, 0);
-                conn = openFollowedHttps(urlStr, "application/vnd.android.package-archive, application/octet-stream, */*", true);
+                conn = openFollowedRequest(urlStr, "application/vnd.android.package-archive, application/octet-stream, */*", true);
                 int status = conn.getResponseCode();
                 if (status < 200 || status >= 300) {
                     throw new IOException("ERR_HTTP_" + status + ": server returned HTTP " + status);
@@ -309,8 +309,8 @@ public class TympAppUpdaterPlugin extends Plugin {
     @PluginMethod
     public void openExternalUrl(PluginCall call) {
         String urlStr = call.getString("url", "");
-        if (!isHttpsUrl(urlStr)) {
-            call.reject("only https:// URLs can be opened externally");
+        if (!isHttpsUrl(urlStr) && !isAllowedDefaultServerHttpReleaseUrl(urlStr)) {
+            call.reject("only https:// or official server release URLs can be opened externally");
             return;
         }
         try {
@@ -347,8 +347,9 @@ public class TympAppUpdaterPlugin extends Plugin {
         notifyListeners("downloadProgress", ev);
     }
 
-    private HttpURLConnection openFollowedHttps(String startUrl, String acceptHeader, boolean forApkDownload) throws IOException {
+    private HttpURLConnection openFollowedRequest(String startUrl, String acceptHeader, boolean forApkDownload) throws IOException {
         String current = startUrl;
+        boolean startedHttps = isHttpsUrl(startUrl);
         for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
             boolean allowed = forApkDownload ? isAllowedDownloadUrl(current) : isAllowedReleaseUrl(current);
             if (!allowed) {
@@ -371,8 +372,11 @@ public class TympAppUpdaterPlugin extends Plugin {
                 }
                 URL nextUrl = new URL(url, loc);
                 current = nextUrl.toString();
-                if (!isHttpsUrl(current)) {
+                if (startedHttps && !isHttpsUrl(current)) {
                     throw new IOException("ERR_INSECURE_REDIRECT: refused HTTPS->HTTP downgrade");
+                }
+                if (isHttpsUrl(current)) {
+                    startedHttps = true;
                 }
                 continue;
             }
@@ -434,10 +438,30 @@ public class TympAppUpdaterPlugin extends Plugin {
         }
     }
 
+    private static boolean isAllowedDefaultServerHttpReleaseUrl(String urlStr) {
+        if (urlStr == null || urlStr.isEmpty()) return false;
+        try {
+            URI u = URI.create(urlStr.trim());
+            if (!"http".equalsIgnoreCase(u.getScheme())) return false;
+            String host = u.getHost();
+            int port = u.getPort();
+            String path = u.getPath();
+            return "154.8.155.71".equals(host)
+                && port == 27865
+                && path != null
+                && path.startsWith("/api/v1/releases/");
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     private static boolean isAllowedReleaseUrl(String urlStr) {
+        if (isAllowedDefaultServerHttpReleaseUrl(urlStr)) return true;
         if (!isHttpsUrl(urlStr)) return false;
         String host = URI.create(urlStr.trim()).getHost().toLowerCase(Locale.ROOT);
-        return host.equals("gitee.com")
+        return host.equals("xingxu-fz.fun")
+            || host.endsWith(".xingxu-fz.fun")
+            || host.equals("gitee.com")
             || host.endsWith(".gitee.com")
             || host.equals("api.github.com")
             || host.equals("github.com")
@@ -448,11 +472,11 @@ public class TympAppUpdaterPlugin extends Plugin {
     }
 
     private static boolean isAllowedDownloadUrl(String urlStr) {
-        // Gitee release attachments may redirect through gitee.com / *.gitee.com / *.giteeusercontent.com / oss CDN
+        // Official server (HTTPS or exact default IP release endpoint) plus Gitee/GitHub CDN redirects
+        if (isAllowedReleaseUrl(urlStr)) return true;
         if (!isHttpsUrl(urlStr)) return false;
         String host = URI.create(urlStr.trim()).getHost().toLowerCase(Locale.ROOT);
-        return isAllowedReleaseUrl(urlStr)
-            || host.endsWith(".giteeusercontent.com")
+        return host.endsWith(".giteeusercontent.com")
             || host.endsWith(".gitcdn.gitee.com");
     }
 

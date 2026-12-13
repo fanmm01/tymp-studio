@@ -1,27 +1,34 @@
 /**
  * Android APK automatic update checker & release resolver.
- * Default strategy: Gitee primary (fan-yixu/tymp-studio -> fan-yixu/tymp-studio.git),
- * silently falling back to GitHub (fanmm01/tymp-studio) if Gitee is unreachable / 404 / has no release.
+ * Default strategy: official self-hosted server primary (https://xingxu-fz.fun/api/v1/releases/latest),
+ * silently falling back to Gitee (fan-yixu/tymp-studio) and then GitHub (fanmm01/tymp-studio).
  */
 import pkg from '../../package.json';
-import { getNativeAppInfo, nativeFetchReleaseText } from './mobileBridge';
+import { getNativeAppInfo, isCapacitorNative, nativeFetchReleaseText } from './mobileBridge';
 
-export const APP_BUNDLE_VERSION: string = (pkg as { version?: string }).version || '1.3.3';
+export const APP_BUNDLE_VERSION: string = (pkg as { version?: string }).version || '1.4.2';
 
-export type UpdateSourcePolicy = 'gitee-first' | 'gitee-only' | 'github-only';
-export type ResolvedUpdateSource = 'gitee' | 'github';
+export type UpdateSourcePolicy =
+  | 'server-first'
+  | 'server-only'
+  | 'gitee-first'
+  | 'gitee-only'
+  | 'github-only';
+export type ResolvedUpdateSource = 'server' | 'gitee' | 'github';
 
 export interface UpdatePreferences {
   sourcePolicy: UpdateSourcePolicy;
   autoCheckOnLaunch: boolean;
   skippedVersion: string | null;
   lastCheckedAt: number;
+  policyVersion?: number;
 }
 
 export interface ReleaseAssetInfo {
   name: string;
   downloadUrl: string;
   size: number | null;
+  sha256?: string | null;
 }
 
 export interface UpdateCheckResult {
@@ -45,34 +52,54 @@ export interface UpdateCheckResult {
 }
 
 const PREFS_KEY = 'tymp_apk_update_prefs_v1';
+const CURRENT_POLICY_VERSION = 2;
 export const AUTO_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000; // 12 hours
 
+export const DEFAULT_UPDATE_SERVER_URL = 'https://xingxu-fz.fun';
+export const DEFAULT_UPDATE_SERVER_FALLBACK_URL = 'http://154.8.155.71:27865';
 export const GITEE_OWNER = 'fan-yixu';
 export const GITEE_REPO_CANDIDATES = ['tymp-studio', 'tymp-studio.git'] as const;
 export const GITHUB_OWNER = 'fanmm01';
 export const GITHUB_REPO = 'tymp-studio';
 
 const DEFAULT_PREFS: UpdatePreferences = {
-  sourcePolicy: 'gitee-first',
+  sourcePolicy: 'server-first',
   autoCheckOnLaunch: true,
   skippedVersion: null,
   lastCheckedAt: 0,
+  policyVersion: CURRENT_POLICY_VERSION,
 };
+
+function parseStoredPolicy(raw: unknown, policyVersion: unknown): UpdateSourcePolicy {
+  const ver = typeof policyVersion === 'number' ? policyVersion : 1;
+  // Migrate legacy untouched default ('gitee-first' saved before v2) to 'server-first'.
+  if (ver < CURRENT_POLICY_VERSION && raw === 'gitee-first') {
+    return 'server-first';
+  }
+  if (
+    raw === 'server-first' ||
+    raw === 'server-only' ||
+    raw === 'gitee-first' ||
+    raw === 'gitee-only' ||
+    raw === 'github-only'
+  ) {
+    return raw;
+  }
+  return 'server-first';
+}
 
 export function loadUpdatePrefs(): UpdatePreferences {
   try {
     const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(PREFS_KEY) : null;
     if (!raw) return { ...DEFAULT_PREFS };
     const parsed = JSON.parse(raw) as Partial<UpdatePreferences>;
-    const policy: UpdateSourcePolicy =
-      parsed.sourcePolicy === 'gitee-only' || parsed.sourcePolicy === 'github-only'
-        ? parsed.sourcePolicy
-        : 'gitee-first';
+    const policy = parseStoredPolicy(parsed.sourcePolicy, parsed.policyVersion);
     return {
       sourcePolicy: policy,
       autoCheckOnLaunch: parsed.autoCheckOnLaunch !== false,
       skippedVersion: typeof parsed.skippedVersion === 'string' && parsed.skippedVersion.trim() ? parsed.skippedVersion.trim() : null,
       lastCheckedAt: typeof parsed.lastCheckedAt === 'number' && Number.isFinite(parsed.lastCheckedAt) ? parsed.lastCheckedAt : 0,
+      policyVersion: CURRENT_POLICY_VERSION,
     };
   } catch {
     return { ...DEFAULT_PREFS };
@@ -80,7 +107,11 @@ export function loadUpdatePrefs(): UpdatePreferences {
 }
 
 export function saveUpdatePrefs(patch: Partial<UpdatePreferences>): UpdatePreferences {
-  const next: UpdatePreferences = { ...loadUpdatePrefs(), ...patch };
+  const next: UpdatePreferences = {
+    ...loadUpdatePrefs(),
+    ...patch,
+    policyVersion: CURRENT_POLICY_VERSION,
+  };
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem(PREFS_KEY, JSON.stringify(next));
@@ -177,8 +208,14 @@ export function isNewerVersion(remoteTag: string, currentVersion: string): boole
   return compareSemver(remoteTag, currentVersion) > 0;
 }
 
+export function isSafeReleaseDownloadUrl(url: string): boolean {
+  const trimmed = url.trim();
+  if (/^https:\/\//i.test(trimmed)) return true;
+  return trimmed.startsWith(`${DEFAULT_UPDATE_SERVER_FALLBACK_URL}/api/v1/releases/`);
+}
+
 export function pickPreferredApkAsset(assets: ReleaseAssetInfo[]): ReleaseAssetInfo | null {
-  const apks = assets.filter((a) => /\.apk$/i.test(a.name) && /^https:\/\//i.test(a.downloadUrl));
+  const apks = assets.filter((a) => /\.apk$/i.test(a.name) && isSafeReleaseDownloadUrl(a.downloadUrl));
   if (apks.length === 0) return null;
   const score = (name: string): number => {
     const n = name.toLowerCase();
@@ -253,6 +290,7 @@ interface RawReleaseRecord {
     name?: string;
     browser_download_url?: string;
     size?: number;
+    sha256?: string;
   }>;
 }
 
@@ -267,20 +305,102 @@ interface ParsedSourceRelease {
   assets: ReleaseAssetInfo[];
 }
 
-function normalizeAssets(rawAssets: RawReleaseRecord['assets']): ReleaseAssetInfo[] {
+function resolveMaybeRelativeUrl(rawUrl: string, baseUrl?: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (trimmed.startsWith('/') && baseUrl) {
+    return `${baseUrl.replace(/\/+$/, '')}${trimmed}`;
+  }
+  return trimmed;
+}
+
+function normalizeAssets(rawAssets: RawReleaseRecord['assets'], baseUrl?: string): ReleaseAssetInfo[] {
   if (!Array.isArray(rawAssets)) return [];
   const out: ReleaseAssetInfo[] = [];
   for (const a of rawAssets) {
     const name = typeof a?.name === 'string' ? a.name.trim() : '';
-    const downloadUrl = typeof a?.browser_download_url === 'string' ? a.browser_download_url.trim() : '';
+    const rawDownloadUrl = typeof a?.browser_download_url === 'string' ? a.browser_download_url.trim() : '';
+    const downloadUrl = resolveMaybeRelativeUrl(rawDownloadUrl, baseUrl);
     if (!name || !downloadUrl) continue;
+    const rawSha = typeof a?.sha256 === 'string' ? a.sha256.trim().toLowerCase() : '';
     out.push({
       name,
       downloadUrl,
       size: typeof a?.size === 'number' && Number.isFinite(a.size) ? a.size : null,
+      sha256: /^[0-9a-f]{64}$/.test(rawSha) ? rawSha : null,
     });
   }
   return out;
+}
+
+function buildServerReleaseCandidates(customServerUrls?: string[]): string[] {
+  if (customServerUrls && customServerUrls.length > 0) {
+    return customServerUrls.map((u) => u.trim().replace(/\/+$/, '')).filter(Boolean);
+  }
+  const out: string[] = [DEFAULT_UPDATE_SERVER_URL];
+  const allowHttpFallback =
+    typeof window !== 'undefined' &&
+    (isCapacitorNative() || window.location?.protocol !== 'https:');
+  if (allowHttpFallback) {
+    out.push(DEFAULT_UPDATE_SERVER_FALLBACK_URL);
+  }
+  return out;
+}
+
+async function fetchLatestFromServer(
+  fetchText: FetchTextFn,
+  customServerUrls?: string[]
+): Promise<{
+  release: ParsedSourceRelease | null;
+  noRelease: boolean;
+  error: string | null;
+}> {
+  let lastError: string | null = null;
+  let sawNoRelease = false;
+
+  for (const base of buildServerReleaseCandidates(customServerUrls)) {
+    const latestUrl = `${base}/api/v1/releases/latest`;
+    try {
+      const res = await fetchText(latestUrl);
+      if (res.status === 200) {
+        const rec = JSON.parse(res.text) as RawReleaseRecord;
+        if (rec && !rec.draft && typeof rec.tag_name === 'string' && rec.tag_name.trim()) {
+          const tag = rec.tag_name.trim();
+          const htmlUrl =
+            typeof rec.html_url === 'string' && isSafeReleaseDownloadUrl(rec.html_url)
+              ? rec.html_url.trim()
+              : `${base}/`;
+          return {
+            release: {
+              source: 'server',
+              tag,
+              version: normalizeVersionTag(tag),
+              name: (rec.name || tag).trim(),
+              body: typeof rec.body === 'string' ? rec.body : '',
+              publishedAt: rec.published_at || rec.created_at || null,
+              releasePageUrl: htmlUrl,
+              assets: normalizeAssets(rec.assets, base),
+            },
+            noRelease: false,
+            error: null,
+          };
+        }
+        sawNoRelease = true;
+        continue;
+      }
+      if (res.status === 404) {
+        sawNoRelease = true;
+        lastError = `官方服务器 (${base}) 暂无已分发 Release (HTTP 404)`;
+        continue;
+      }
+      lastError = `官方服务器 (${base}) 返回 HTTP ${res.status}`;
+    } catch (e) {
+      lastError = e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  return { release: null, noRelease: sawNoRelease, error: lastError };
 }
 
 async function fetchLatestFromGitee(fetchText: FetchTextFn): Promise<{
@@ -381,6 +501,9 @@ async function resolveExpectedSha256(
   apkAsset: ReleaseAssetInfo | null,
   fetchText: FetchTextFn
 ): Promise<string | null> {
+  if (apkAsset?.sha256 && /^[0-9a-f]{64}$/i.test(apkAsset.sha256)) {
+    return apkAsset.sha256.toLowerCase();
+  }
   const fromBody = extractSha256FromText(release.body, apkAsset?.name);
   if (fromBody) return fromBody;
   if (!apkAsset) return null;
@@ -392,7 +515,7 @@ async function resolveExpectedSha256(
   );
   const generalShaAsset = release.assets.find((a) => /sha256/i.test(a.name) && /\.txt$|\.sha256$/i.test(a.name));
   const shaAsset = exactShaAsset || generalShaAsset;
-  if (!shaAsset || !/^https:\/\//i.test(shaAsset.downloadUrl)) return null;
+  if (!shaAsset || !isSafeReleaseDownloadUrl(shaAsset.downloadUrl)) return null;
 
   try {
     const res = await fetchText(shaAsset.downloadUrl);
@@ -411,6 +534,7 @@ export async function checkForAppUpdate(opts?: {
   currentVersionCode?: number | null;
   fetchText?: FetchTextFn;
   recordTimestamp?: boolean;
+  serverBaseUrls?: string[];
 }): Promise<UpdateCheckResult> {
   const checkedAt = Date.now();
   const prefs = loadUpdatePrefs();
@@ -429,11 +553,46 @@ export async function checkForAppUpdate(opts?: {
 
   let resolved: ParsedSourceRelease | null = null;
   let fallbackUsed = false;
-  let lastSource: ResolvedUpdateSource = policy === 'github-only' ? 'github' : 'gitee';
+  let lastSource: ResolvedUpdateSource =
+    policy === 'github-only'
+      ? 'github'
+      : policy === 'gitee-first' || policy === 'gitee-only'
+        ? 'gitee'
+        : 'server';
   let noRelease = false;
   let errMsg: string | null = null;
 
-  if (policy === 'github-only') {
+  if (policy === 'server-first' || policy === 'server-only') {
+    const srv = await fetchLatestFromServer(fetchText, opts?.serverBaseUrls);
+    if (srv.release) {
+      resolved = srv.release;
+      lastSource = 'server';
+    } else if (policy === 'server-first') {
+      // Silent fallback chain: Official Server -> Gitee -> GitHub
+      const gitee = await fetchLatestFromGitee(fetchText);
+      if (gitee.release) {
+        resolved = gitee.release;
+        lastSource = 'gitee';
+        fallbackUsed = true;
+      } else {
+        const gh = await fetchLatestFromGitHub(fetchText);
+        if (gh.release) {
+          resolved = gh.release;
+          lastSource = 'github';
+          fallbackUsed = true;
+        } else {
+          lastSource = 'server';
+          noRelease = srv.noRelease || gitee.noRelease || gh.noRelease;
+          errMsg =
+            [srv.error, gitee.error, gh.error].filter(Boolean).join('；') || '暂未找到可用发行版';
+        }
+      }
+    } else {
+      lastSource = 'server';
+      noRelease = srv.noRelease;
+      errMsg = srv.error;
+    }
+  } else if (policy === 'github-only') {
     const gh = await fetchLatestFromGitHub(fetchText);
     resolved = gh.release;
     noRelease = gh.noRelease;
@@ -470,9 +629,11 @@ export async function checkForAppUpdate(opts?: {
   }
 
   const defaultReleasePage =
-    lastSource === 'github'
-      ? `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases`
-      : `https://gitee.com/${GITEE_OWNER}/${GITEE_REPO_CANDIDATES[0]}/releases`;
+    lastSource === 'server'
+      ? `${DEFAULT_UPDATE_SERVER_URL}/`
+      : lastSource === 'github'
+        ? `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases`
+        : `https://gitee.com/${GITEE_OWNER}/${GITEE_REPO_CANDIDATES[0]}/releases`;
 
   if (!resolved) {
     return {

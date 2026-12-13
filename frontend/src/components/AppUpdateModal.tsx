@@ -179,11 +179,15 @@ export const AppUpdateModal: React.FC<{ onClose: () => void }> = ({ onClose }) =
 
   const currentVer = result?.currentVersion || APP_BUNDLE_VERSION;
   const sourceLabel =
-    result?.source === 'github'
-      ? result.fallbackUsed
-        ? 'GitHub（Gitee 不可达自动回退）'
-        : 'GitHub'
-      : 'Gitee';
+    result?.source === 'server'
+      ? '官方服务器 (xingxu-fz.fun)'
+      : result?.source === 'github'
+        ? result.fallbackUsed
+          ? 'GitHub（自动回退）'
+          : 'GitHub'
+        : result?.fallbackUsed
+          ? 'Gitee（服务器不可达自动回退）'
+          : 'Gitee';
 
   const progressPhaseText = (() => {
     if (!progress) return '准备下载…';
@@ -254,6 +258,8 @@ export const AppUpdateModal: React.FC<{ onClose: () => void }> = ({ onClose }) =
               data-testid="update-source-select"
               style={{ flex: 1, minWidth: 180, fontSize: 12 }}
             >
+              <option value="server-first">官方服务器优先（自动回退 Gitee / GitHub）</option>
+              <option value="server-only">仅官方服务器（xingxu-fz.fun）</option>
               <option value="gitee-first">Gitee 优先（不可达自动回退 GitHub）</option>
               <option value="gitee-only">仅 Gitee 源</option>
               <option value="github-only">仅 GitHub 源</option>
@@ -280,7 +286,7 @@ export const AppUpdateModal: React.FC<{ onClose: () => void }> = ({ onClose }) =
               onChange={(e) => setAppUpdatePrefs({ autoCheckOnLaunch: e.target.checked })}
               data-testid="update-autocheck-toggle"
             />
-            <span>启动 APK 时自动静默检测新版本（每 12 小时一次，默认 Gitee 源）</span>
+            <span>启动 APK 时自动静默检测新版本（每 12 小时一次，默认官方服务器源）</span>
           </label>
 
           {/* Status Body */}
