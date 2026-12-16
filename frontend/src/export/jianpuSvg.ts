@@ -233,6 +233,8 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
     beats: number;
     beatType: number;
     showTimeSig: boolean;
+    showKeySig: boolean;
+    keyText: string;
   }
   const spans: MeasureSpan[] = [];
   {
@@ -240,10 +242,16 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
     let si = 0;
     let prevB = workSegs[0].beats;
     let prevBT = workSegs[0].beatType;
+    let prevF = workSegs[0].fifths;
+    let prevMin = workSegs[0].isMinor;
     for (let m = 0; m < totalMeasures; m++) {
       while (si + 1 < workSegs.length && workSegs[si + 1].measureBase <= m) {
         si++;
-        if (workSegs[si].startCol > curCol) curCol = workSegs[si].startCol;
+        if (workSegs[si].startCol > curCol && workSegs[si].beats !== prevB || workSegs[si].beatType !== prevBT) {
+          if (workSegs[si].startCol > curCol && (workSegs[si].beats !== prevB || workSegs[si].beatType !== prevBT)) {
+            curCol = workSegs[si].startCol;
+          }
+        }
       }
       const curSeg = workSegs[si];
       const mc = curSeg.mcols > 0 ? curSeg.mcols : 16;
@@ -251,12 +259,14 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
       if (
         si + 1 < workSegs.length &&
         workSegs[si + 1].measureBase === m + 1 &&
+        (workSegs[si + 1].beats !== curSeg.beats || workSegs[si + 1].beatType !== curSeg.beatType) &&
         workSegs[si + 1].startCol > curCol &&
         workSegs[si + 1].startCol < endC
       ) {
         endC = workSegs[si + 1].startCol;
       }
       const changed = m > 0 && (curSeg.beats !== prevB || curSeg.beatType !== prevBT);
+      const keyChanged = m > 0 && (curSeg.fifths !== prevF || curSeg.isMinor !== prevMin);
       spans.push({
         startCol: curCol,
         endCol: endC,
@@ -264,9 +274,13 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
         beats: curSeg.beats,
         beatType: curSeg.beatType,
         showTimeSig: changed,
+        showKeySig: keyChanged,
+        keyText: keyLabel(curSeg.fifths, curSeg.isMinor),
       });
       prevB = curSeg.beats;
       prevBT = curSeg.beatType;
+      prevF = curSeg.fifths;
+      prevMin = curSeg.isMinor;
       curCol = endC;
     }
   }
@@ -333,9 +347,18 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
         } else {
           parts.push(`<line x1="${f1(bx)}" y1="${f1(vy + 7)}" x2="${f1(bx)}" y2="${f1(vy + 27)}" class="jp-bar"/>`);
         }
-        if (m < mEnd && spans[m].showTimeSig && vi === 0) {
-          parts.push(`<rect x="${f1(bx + 1.5)}" y="${f1(vy - 7.5)}" width="21" height="12" rx="2.5" fill="#eef2ff" stroke="#6366f1" stroke-width="0.6"/>`);
-          parts.push(`<text x="${f1(bx + 12)}" y="${f1(vy + 1.5)}" text-anchor="middle" font-size="8" font-weight="700" fill="#4338ca">${spans[m].beats}/${spans[m].beatType}</text>`);
+        if (m < mEnd && vi === 0) {
+          let badgeX = bx + 1.5;
+          if (spans[m].showTimeSig) {
+            parts.push(`<rect x="${f1(badgeX)}" y="${f1(vy - 7.5)}" width="21" height="12" rx="2.5" fill="#eef2ff" stroke="#6366f1" stroke-width="0.6"/>`);
+            parts.push(`<text x="${f1(badgeX + 10.5)}" y="${f1(vy + 1.5)}" text-anchor="middle" font-size="8" font-weight="700" fill="#4338ca">${spans[m].beats}/${spans[m].beatType}</text>`);
+            badgeX += 23;
+          }
+          if (spans[m].showKeySig) {
+            const kw = Math.max(24, spans[m].keyText.length * 6.5 + 6);
+            parts.push(`<rect x="${f1(badgeX)}" y="${f1(vy - 7.5)}" width="${f1(kw)}" height="12" rx="2.5" fill="#ecfdf5" stroke="#10b981" stroke-width="0.6"/>`);
+            parts.push(`<text x="${f1(badgeX + kw / 2)}" y="${f1(vy + 1.5)}" text-anchor="middle" font-size="8" font-weight="700" fill="#047857">${escXML(spans[m].keyText)}</text>`);
+          }
         }
       }
 
@@ -382,10 +405,18 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
           const accOff = isFracGrp ? 6.2 : 7.6;
           parts.push(`<text x="${f1(nx - accOff)}" y="${f1(noteY - 6.2)}" text-anchor="middle" font-size="8" fill="#111827">${accStr}</text>`);
         }
-        // v1.5.0 Grace notes (small superscript digits before/after main note)
+        // v1.5.0 Grace notes (small superscript digits before/after main note; convert absolute degree=300 to movable-do)
         if (nt.graces && nt.graces.length > 0 && sp.startColF >= cLo - 1e-6) {
           const isPost = nt.graceKind === 'after';
-          const gStr = nt.graces.map((g) => String(g.degree || 1)).join('');
+          const gStr = nt.graces.map((g) => {
+            const gStep = g.step || 'C';
+            const gSI = stepIdx(gStep);
+            const mDeg = g.degree >= 1 && g.degree <= 8 ? g.degree : (((gSI - curRootSI) % 7) + 7) % 7 + 1;
+            const gDef = keyRootAlter(curSeg.fifths, gStep);
+            const diff = g.step ? (g.alter ?? 0) - gDef : 0;
+            const gAcc = diff === 1 ? '♯' : diff === -1 ? '♭' : diff >= 2 ? '𝄪' : diff <= -2 ? '𝄫' : '';
+            return `${gAcc}${mDeg}`;
+          }).join('');
           const gx = isPost ? nx + 10.5 : nx - 11.5;
           parts.push(`<text x="${f1(gx)}" y="${f1(noteY - 7.5)}" text-anchor="middle" font-size="8.5" class="jp-num">${escXML(gStr)}</text>`);
           if (nt.graceKind === 'acciaccatura') {
@@ -468,12 +499,13 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
         // v1.5.0 Ornaments & articulations above note
         if (nt.ornaments && nt.ornaments.length > 0 && sp.startColF >= cLo - 1e-6) {
           const ornMap: Record<string, string> = {
-            trill: nt.trillAlter && nt.trillAlter > 0 ? 'tr♯' : nt.trillAlter && nt.trillAlter < 0 ? 'tr♭' : 'tr',
+            trill: nt.trillAlter === 2 ? 'tr♮' : nt.trillAlter && nt.trillAlter > 0 ? 'tr♯' : nt.trillAlter && nt.trillAlter < 0 ? 'tr♭' : 'tr',
             mordent: '∿',
             'inverted-mordent': '∿̵',
             turn: '∽',
             'inverted-turn': '∽̵',
             arpeggio: '𝆃',
+            'arpeggio-up': '𝆃',
             'arpeggio-down': '↓𝆃',
             glissando: '〰',
             staccato: '▼',

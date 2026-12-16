@@ -101,12 +101,13 @@ enum {
     TYMP_ORN_MARCATO  = 1U << 11
 };
 typedef struct {
-    int  degree;    /* 1..8 或 300(绝对音) */
-    char step;      /* A~G */
-    int  alter;     /* -2..2 */
-    int  octave;    /* 0..9 */
-    int  oct_delta; /* 相对八度偏移 (' * .) */
-    int  acc_mode;  /* 0=无, +1=升, -1=降, 2=还原 */
+    int  degree;     /* 1..8 或 300(绝对音) */
+    char step;       /* A~G */
+    int  alter;      /* -2..2 */
+    int  octave;     /* 0..9 */
+    int  oct_delta;  /* 相对八度偏移 (' * .) */
+    int  acc_mode;   /* -2..+2 变音偏移 */
+    int  is_natural; /* 1=显式 ~ 还原至调内自然音 (不再与 ++=+2 冲突) */
 } GraceNote;
 
 /* ---------------- 音符 ---------------- */
@@ -284,6 +285,9 @@ typedef struct {
     double ratio_a;         /* 组头 |vsA-B 的 A */
     double ratio_b;         /* 组头 |vsA-B 的 B */
     int measure_base;       /* 段起始作品内小节号(0 基) */
+    int bar_origin_col;     /* 所属拍号小节网格的起点列(纯中途转调复用前段小节网格) */
+    int bar_measure_base;   /* 所属拍号小节网格的起始小节号 */
+    int key_only;           /* 1 = 仅调号变化(不重置小节线/不插入假休止) */
     int seg_group;
     int work;               /* 所属作品(隔离多作品时间轴) */
     int accu;               /* 每拍列数 (16 / beat_type) */

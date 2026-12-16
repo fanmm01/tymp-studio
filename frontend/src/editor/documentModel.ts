@@ -1,4 +1,4 @@
-import type { SparseLyricDraft } from '../api/types';
+import type { LyricPronunciation, SparseLyricDraft } from '../api/types';
 export interface Caret {
   line: number; // 1-based physical document line number
   col: number;  // 0-based column inside music zone (after '||')
@@ -37,6 +37,8 @@ export interface AppliedUndo {
   label: string;
   beforeDrafts?: SparseLyricDraft[];
   afterDrafts?: SparseLyricDraft[];
+  beforePronunciations?: LyricPronunciation[];
+  afterPronunciations?: LyricPronunciation[];
   beforeText: string;
   afterText: string;
   prevCaret: Caret;

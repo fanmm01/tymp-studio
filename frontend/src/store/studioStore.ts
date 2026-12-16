@@ -1223,7 +1223,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
       cancelPendingParse();
       audioEngine.stop(false);
       audioEngine.setMixer({});
-      audioEngine.setVocalConfig?.({}, {});
+      audioEngine.setVocalConfig?.({}, {}, []);
       set({
         filePath: '',
         fileDisplayPath: '',
@@ -1244,6 +1244,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         selection: null,
         selections: [],
         selectionAnchor: null,
+        lyricEditSession: null,
         playing: false,
         playCol: 0,
         playSec: 0,
@@ -1312,7 +1313,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
       const pitchMode = meta.pitchMode ?? get().pitchMode;
       const auxMode = meta.auxMode ?? get().auxMode;
       audioEngine.setMixer(meta.mixer ?? {});
-      audioEngine.setVocalConfig?.(meta.vocalEngineByVoice ?? {}, meta.vocalSingerByVoice ?? {});
+      audioEngine.setVocalConfig?.(
+        meta.vocalEngineByVoice ?? {},
+        meta.vocalSingerByVoice ?? {},
+        meta.lyricPronunciations ?? []
+      );
       // Restore any remote-mode unsaved draft stashed during an automatic expired-session logout
       let restoredContent = res.content;
       let restoredDirty = false;
@@ -1361,6 +1366,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         selection: null,
         selections: [],
         selectionAnchor: null,
+        lyricEditSession: null,
         pitchMode,
         auxMode,
         playing: false,
@@ -1469,9 +1475,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
       if (!isWailsDesktop()) return false;
       const st = get();
       if (!st.content && !st.filePath) return false;
+      await flushAllPendingMeta();
+      const latestMeta = get().meta;
       const base = (st.filePath.split('/').pop() || 'untitled.tymp').replace(/^@ext\/[^/]+\//, '');
       try {
-        const res = await desktopExternal.pickSaveAsTymp(base, st.content);
+        const res = await desktopExternal.pickSaveAsTymp(base, st.content, JSON.stringify(latestMeta));
         if (!res || !res.path) return false;
         get().loadOpenedResult(res);
         void get().refreshRecentExternalFiles();
@@ -1732,9 +1740,10 @@ export const useStudioStore = create<StudioState>((set, get) => {
       const autoLines = tx.autoCreatedAuxLine
         ? [...new Set([...st.autoCreatedAuxLines, tx.autoCreatedAuxLine])]
         : st.autoCreatedAuxLines;
-      // Keep sparse lyricDrafts voiceLine numbers aligned when a transaction inserts/deletes lines
+      // Keep sparse lyricDrafts & lyricPronunciations voiceLine numbers aligned when a transaction inserts/deletes lines
       let nextMeta = st.meta;
-      if (st.meta.lyricDrafts?.length && tx.ops.some((op) => op.kind === 'insert_line' || op.kind === 'delete_line')) {
+      const hasLineMut = tx.ops.some((op) => op.kind === 'insert_line' || op.kind === 'delete_line');
+      if (hasLineMut && st.meta.lyricDrafts?.length) {
         let shiftedDrafts = st.meta.lyricDrafts.map((d) => ({ ...d }));
         let draftsChanged = false;
         for (const op of tx.ops) {
@@ -1765,14 +1774,59 @@ export const useStudioStore = create<StudioState>((set, get) => {
           }
         }
         if (draftsChanged) {
-          nextMeta = { ...st.meta, lyricDrafts: shiftedDrafts };
+          nextMeta = { ...nextMeta, lyricDrafts: shiftedDrafts };
+        }
+      }
+      if (hasLineMut && st.meta.lyricPronunciations?.length) {
+        let shiftedPron = st.meta.lyricPronunciations.map((p) => ({ ...p }));
+        let pronChanged = false;
+        for (const op of tx.ops) {
+          if (op.kind === 'insert_line') {
+            shiftedPron = shiftedPron.map((p) => {
+              if (p.voiceLine >= op.line) {
+                pronChanged = true;
+                return { ...p, voiceLine: p.voiceLine + 1 };
+              }
+              return p;
+            });
+          } else if (op.kind === 'delete_line') {
+            shiftedPron = shiftedPron
+              .filter((p) => {
+                if (p.voiceLine === op.line) {
+                  pronChanged = true;
+                  return false;
+                }
+                return true;
+              })
+              .map((p) => {
+                if (p.voiceLine > op.line) {
+                  pronChanged = true;
+                  return { ...p, voiceLine: p.voiceLine - 1 };
+                }
+                return p;
+              });
+          }
+        }
+        if (pronChanged) {
+          nextMeta = { ...nextMeta, lyricPronunciations: shiftedPron };
         }
       }
       if (tx.nextDrafts && JSON.stringify(tx.nextDrafts) !== JSON.stringify(st.meta.lyricDrafts ?? []))
-        nextMeta = { ...st.meta, lyricDrafts: tx.nextDrafts };
+        nextMeta = { ...nextMeta, lyricDrafts: tx.nextDrafts };
       if (nextMeta !== st.meta) {
-        entry.beforeDrafts = st.meta.lyricDrafts ?? [];
-        entry.afterDrafts = nextMeta.lyricDrafts ?? [];
+        if (nextMeta.lyricDrafts !== st.meta.lyricDrafts) {
+          entry.beforeDrafts = st.meta.lyricDrafts ?? [];
+          entry.afterDrafts = nextMeta.lyricDrafts ?? [];
+        }
+        if (nextMeta.lyricPronunciations !== st.meta.lyricPronunciations) {
+          entry.beforePronunciations = st.meta.lyricPronunciations ?? [];
+          entry.afterPronunciations = nextMeta.lyricPronunciations ?? [];
+          audioEngine.setVocalConfig?.(
+            nextMeta.vocalEngineByVoice ?? {},
+            nextMeta.vocalSingerByVoice ?? {},
+            nextMeta.lyricPronunciations ?? []
+          );
+        }
         persistMetaDebounced(st.filePath, nextMeta);
       }
       set({
@@ -1837,8 +1891,14 @@ export const useStudioStore = create<StudioState>((set, get) => {
       editVersion++;
       const last = st.undoStack[st.undoStack.length - 1];
       const drafts = last.beforeDrafts;
-      const meta = drafts ? { ...st.meta, lyricDrafts: drafts } : st.meta;
-      if (drafts) persistMetaDebounced(st.filePath, meta);
+      const prons = last.beforePronunciations;
+      let meta = st.meta;
+      if (drafts) meta = { ...meta, lyricDrafts: drafts };
+      if (prons) {
+        meta = { ...meta, lyricPronunciations: prons };
+        audioEngine.setVocalConfig?.(meta.vocalEngineByVoice ?? {}, meta.vocalSingerByVoice ?? {}, prons);
+      }
+      if (meta !== st.meta) persistMetaDebounced(st.filePath, meta);
       set({
         meta,
         content: last.beforeText,
@@ -1857,8 +1917,14 @@ export const useStudioStore = create<StudioState>((set, get) => {
       editVersion++;
       const next = st.redoStack[st.redoStack.length - 1];
       const drafts = next.afterDrafts;
-      const meta = drafts ? { ...st.meta, lyricDrafts: drafts } : st.meta;
-      if (drafts) persistMetaDebounced(st.filePath, meta);
+      const prons = next.afterPronunciations;
+      let meta = st.meta;
+      if (drafts) meta = { ...meta, lyricDrafts: drafts };
+      if (prons) {
+        meta = { ...meta, lyricPronunciations: prons };
+        audioEngine.setVocalConfig?.(meta.vocalEngineByVoice ?? {}, meta.vocalSingerByVoice ?? {}, prons);
+      }
+      if (meta !== st.meta) persistMetaDebounced(st.filePath, meta);
       set({
         meta,
         content: next.afterText,
@@ -2087,6 +2153,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
       const cleanRuby = (entry.ruby || '').trim();
       const next = cleanRuby ? [...filtered, { ...entry, ruby: cleanRuby }] : filtered;
       const meta = { ...get().meta, lyricPronunciations: next };
+      audioEngine.setVocalConfig?.(meta.vocalEngineByVoice ?? {}, meta.vocalSingerByVoice ?? {}, next);
       set({ meta });
       persistMetaDebounced(get().filePath, meta);
     },

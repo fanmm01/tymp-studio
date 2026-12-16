@@ -58,7 +58,7 @@ declare global {
           PickAndImportFile: (parts: string) => Promise<{ file: FileReadResult; log: string } | null>;
           PickWorkspaceDir: () => Promise<string>;
           PickOpenExternalTymp?: () => Promise<FileReadResult | null>;
-          PickSaveAsExternalTymp?: (defaultName: string, content: string) => Promise<FileReadResult | null>;
+          PickSaveAsExternalTymp?: (defaultName: string, content: string, metaJSON?: string) => Promise<FileReadResult | null>;
           GetInitialExternalFile?: () => Promise<FileReadResult | null>;
           SaveExportDialog: (defName: string) => Promise<string>;
           SaveExportFile: (defName: string, reqJSON: string, content: string) => Promise<string>;
@@ -742,10 +742,10 @@ export const desktopExternal = {
     if (!fn) throw new Error('当前版本桌面宿主未提供外部 .tymp 打开能力');
     return fn();
   },
-  async pickSaveAsTymp(defaultName: string, content: string): Promise<FileReadResult | null> {
+  async pickSaveAsTymp(defaultName: string, content: string, metaJSON = ''): Promise<FileReadResult | null> {
     const fn = window.go?.main?.DesktopApp?.PickSaveAsExternalTymp;
     if (!fn) throw new Error('当前版本桌面宿主未提供另存为 .tymp 能力');
-    return fn(defaultName, content);
+    return fn(defaultName, content, metaJSON);
   },
   async getInitialExternalFile(): Promise<FileReadResult | null> {
     const fn = window.go?.main?.DesktopApp?.GetInitialExternalFile;
@@ -795,7 +795,13 @@ export const svsApi = {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return (await res.json()) as SvsStatus;
   },
+  assertOnlineOrDesktop(): void {
+    if (!isWailsDesktopEnv() && settings.mode === 'offline') {
+      throw new Error('纯离线模式不支持云端 DiffSinger 声库管理与渲染；请使用内置离线共振峰人声或连接服务端');
+    }
+  },
   async installPreset(presetId: string): Promise<{ ok: boolean; started?: boolean }> {
+    this.assertOnlineOrDesktop();
     const { baseUrl, headers } = await this.fetchBase();
     const res = await fetch(`${baseUrl}/api/v1/svs/voicebanks/install`, {
       method: 'POST',
@@ -808,6 +814,7 @@ export const svsApi = {
     return data as { ok: boolean; started?: boolean };
   },
   async importZip(file: File): Promise<{ ok: boolean; voicebank: SvsVoicebankInfo }> {
+    this.assertOnlineOrDesktop();
     const { baseUrl, headers } = await this.fetchBase();
     const fd = new FormData();
     fd.append('file', file);
@@ -822,6 +829,7 @@ export const svsApi = {
     return data as { ok: boolean; voicebank: SvsVoicebankInfo };
   },
   async deleteVoicebank(id: string): Promise<void> {
+    this.assertOnlineOrDesktop();
     const { baseUrl, headers } = await this.fetchBase();
     const res = await fetch(`${baseUrl}/api/v1/svs/voicebanks?id=${encodeURIComponent(id)}`, {
       method: 'DELETE',
@@ -834,19 +842,24 @@ export const svsApi = {
     }
   },
   async clearCache(): Promise<void> {
+    this.assertOnlineOrDesktop();
     const { baseUrl, headers } = await this.fetchBase();
     const res = await fetch(`${baseUrl}/api/v1/svs/cache/clear`, {
       method: 'POST',
       credentials: 'include',
       headers,
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+    }
   },
   async renderPhrase(req: {
     voicebankId: string;
     lang?: string;
     notes: SvsPhraseNote[];
   }): Promise<{ wav: ArrayBuffer; cacheHit: boolean; singer: string }> {
+    this.assertOnlineOrDesktop();
     const { baseUrl, headers } = await this.fetchBase();
     const res = await fetch(`${baseUrl}/api/v1/svs/render-phrase`, {
       method: 'POST',
@@ -859,10 +872,19 @@ export const svsApi = {
       throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
     }
     const wav = await res.arrayBuffer();
+    const rawSinger = res.headers.get('X-Tymp-SVS-Singer') || '';
+    let decodedSinger = req.voicebankId;
+    if (rawSinger) {
+      try {
+        decodedSinger = decodeURIComponent(rawSinger);
+      } catch {
+        decodedSinger = rawSinger;
+      }
+    }
     return {
       wav,
       cacheHit: res.headers.get('X-Tymp-SVS-Cache') === 'hit',
-      singer: res.headers.get('X-Tymp-SVS-Singer') || req.voicebankId,
+      singer: decodedSinger,
     };
   },
 };

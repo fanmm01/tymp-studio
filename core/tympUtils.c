@@ -202,15 +202,18 @@ const char *find_lyric_ctl(const char *s) {
     return NULL;
 }
 
-/* 判定块注释内容是否为历史保留歌词行标识 lyrics 或 lirics */
+/* 判定块注释内容是否为历史保留歌词行标识 lyrics / lyric / lirics / liric (可选末尾冒号) */
 static int tymp_is_magic_lyrics_block(const char *body, const char *end) {
     if (!body || !end || end <= body) return 0;
+    while (body < end && (*body == ' ' || *body == '\t')) body++;
+    while (end > body && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == ':')) end--;
     size_t len = (size_t)(end - body);
-    if (len >= 64) len = 63;
-    char buf[64];
+    if (len < 5 || len > 8) return 0;
+    char buf[16];
     for (size_t i = 0; i < len; i++) buf[i] = (char)tolower((unsigned char)body[i]);
     buf[len] = '\0';
-    return strstr(buf, "lyric") != NULL || strstr(buf, "liric") != NULL;
+    return !strcmp(buf, "lyrics") || !strcmp(buf, "lyric") ||
+           !strcmp(buf, "lirics") || !strcmp(buf, "liric");
 }
 
 /* 判定是否为纯注释行(整行仅由 // 或非 lyrics 块注释与空白组成) */
@@ -631,11 +634,21 @@ void parse_timesig(const char *tok, GroupState *g) {
     }
 }
 
-/* 匹配前缀/后缀升降记号: ASCII #/+ / b/- 及 UTF-8 ♯ (E2 99 AF) / ♭ (E2 99 AD) */
-static int match_key_accidental(const char *p, int allow_plus, int *out_alter) {
+/* 匹配前缀/后缀升降记号: ASCII #/+ / b/- 及 UTF-8 ♯ (E2 99 AF) / ♭ (E2 99 AD)
+ * is_prefix=1 时, 仅当 'b' 后紧跟音名 [A-Ga-g] 才视作降号前缀(确保 |=bm / |=b / |=b# 解析为 B 调而非 Cm!) */
+static int match_key_accidental(const char *p, int allow_plus, int is_prefix, int *out_alter) {
     if (!p || !*p) return 0;
     if (*p == '#' || (allow_plus && *p == '+')) { *out_alter = 1; return 1; }
-    if (*p == 'b' || *p == '-') { *out_alter = -1; return 1; }
+    if (*p == '-') { *out_alter = -1; return 1; }
+    if (*p == 'b') {
+        if (!is_prefix) { *out_alter = -1; return 1; }
+        unsigned char nxt = (unsigned char)p[1];
+        if ((nxt >= 'A' && nxt <= 'G') || (nxt >= 'a' && nxt <= 'g')) {
+            *out_alter = -1;
+            return 1;
+        }
+        return 0;
+    }
     if ((unsigned char)p[0] == 0xE2 && (unsigned char)p[1] == 0x99) {
         if ((unsigned char)p[2] == 0xAF) { *out_alter = 1; return 3; }  /* ♯ */
         if ((unsigned char)p[2] == 0xAD) { *out_alter = -1; return 3; } /* ♭ */
@@ -676,14 +689,14 @@ int tymp_is_keyspec_token(const char *tok) {
     else return 0;
     if (!*p) return 0;
     int alter = 0;
-    int adv = match_key_accidental(p, 0, &alter);
+    int adv = match_key_accidental(p, 0, 1, &alter);
     if (adv > 0) p += adv;
     if (!*p) return 0;
     char rc = (char)toupper((unsigned char)*p);
     if (rc < 'A' || rc > 'G') return 0;
     p++;
     if (alter == 0) {
-        adv = match_key_accidental(p, 1, &alter);
+        adv = match_key_accidental(p, 1, 0, &alter);
         if (adv > 0) p += adv;
     }
     if (*p == 'm' || *p == 'M') p++;
@@ -709,7 +722,7 @@ void parse_keyspec(const char *tok, GroupState *g) {
         return;
     }
     int alter = 0;
-    int adv = match_key_accidental(tok, 0, &alter);
+    int adv = match_key_accidental(tok, 0, 1, &alter);
     if (adv > 0) tok += adv;
     if (*tok && toupper((unsigned char)*tok) >= 'A' && toupper((unsigned char)*tok) <= 'G') {
         g->key_root = (char)toupper((unsigned char)*tok);
@@ -719,7 +732,7 @@ void parse_keyspec(const char *tok, GroupState *g) {
         alter = 0;
     }
     if (alter == 0) {
-        adv = match_key_accidental(tok, 1, &alter);
+        adv = match_key_accidental(tok, 1, 0, &alter);
         if (adv > 0) tok += adv;
     }
     g->key_alter = alter;

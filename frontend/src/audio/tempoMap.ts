@@ -131,15 +131,18 @@ function classifyDirectionKind(
   if (kind === 'fermata') {
     return { evKind: 'fermata', label: '𝄐' };
   }
-  if (kind !== 'tempo') return null;
   const tk = (tempoKind || '').trim().toLowerCase();
   const tx = (text || '').trim().toLowerCase();
+  // C99 core emits rit./rall./accel./ve/vr with kind="words" + tempoKind!
+  if (kind !== 'tempo' && !(kind === 'words' && (tk !== '' || /^\|?(rit\.?|rall\.?|accel\.?|vi[-+]|ve|vr|a\s*tempo|atempo)\b/.test(tx)))) {
+    return null;
+  }
   if (tk === 'rit' || tk === 'vi-') return { evKind: 'rit', label: 'rit.' };
   if (tk === 'rall') return { evKind: 'rall', label: 'rall.' };
   if (tk === 'accel' || tk === 'vi+') return { evKind: 'accel', label: 'accel.' };
   if (tk === 've') return { evKind: 've', label: 've' };
   if (tk === 'vr' || tk === 'atempo') return { evKind: 'vr', label: 'A tempo' };
-  if (tk === 'exact' || tk === 'vs' || tk === 'vbr') return { evKind: 'exact', label: '' };
+  if (tk === 'exact' || tk === 'vb' || tk === 'vs' || tk === 'vbr') return { evKind: 'exact', label: '' };
 
   // Fallback heuristics for older AST payloads without `tempoKind`
   if (/^\|?(rit\.?|ritard|vi-)\b/.test(tx)) return { evKind: 'rit', label: 'rit.' };
@@ -333,12 +336,18 @@ export function buildTempoTimeline(ast: AstResponse | null | undefined, workIdx 
           target = ev.bpm;
         }
       }
-      // Look ahead for explicit terminator; if none, span 1 full measure at this column
+      // Look ahead for explicit terminator; if same-direction exact BPM exists, ramp cleanly to it (docs_rule §2.3)
       const { measureCols } = measureColsAt(segs, ev.col);
       let nextStopCol = ev.col + measureCols;
       for (let j = i + 1; j < cleaned.length; j++) {
         if (cleaned[j].col > ev.col && cleaned[j].kind !== 'fermata') {
           nextStopCol = cleaned[j].col;
+          const term = cleaned[j];
+          if (term.kind === 'exact' && term.bpm > 0) {
+            if ((ev.kind === 'accel' && term.bpm > curBpm) || (ev.kind !== 'accel' && term.bpm < curBpm)) {
+              target = clampBpm(term.bpm);
+            }
+          }
           break;
         }
       }

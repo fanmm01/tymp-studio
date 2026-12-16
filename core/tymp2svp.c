@@ -118,6 +118,8 @@ static int is_strip_punct_cp(unsigned cp) {
         case 0x22EF: /* ⋯ */
         case 0x203B: /* ※ */
         case 0x00B7: /* · */
+        case 0x3016: /* 〖 */
+        case 0x3017: /* 〗 */
         case 0x301C: /* 〜 */
         case 0x30FB: /* ・ */
         case 0xFF01: /* ！ */
@@ -147,6 +149,12 @@ void svp_clean_lyric_utf8(const char *src, char *dst, size_t dst_sz) {
     if (!dst || dst_sz == 0) return;
     dst[0] = '\0';
     if (!src) return;
+    /* 独立全角连字符 － 统一视为延音符 "-"（与 C99 / TS 分词对齐） */
+    if ((unsigned char)src[0] == 0xEF && (unsigned char)src[1] == 0xBC &&
+        (unsigned char)src[2] == 0x8D && src[3] == '\0') {
+        if (dst_sz >= 2) { dst[0] = '-'; dst[1] = '\0'; }
+        return;
+    }
     size_t slen = strlen(src), i = 0, o = 0;
     while (i < slen && o + 4 < dst_sz) {
         int ul = utf8_len_of(src + i);
@@ -430,7 +438,8 @@ static int build_voice_notes(const Voice *v, const SvpExportOpts *opts, SvpRng *
 
     int arr_cap = v->n * 2 + 16;
     SvpNote *arr = (SvpNote *)malloc((size_t)arr_cap * sizeof(SvpNote));
-    if (!arr) { free(refs); return -1; }
+    const Note **gsrc_arr = (const Note **)calloc((size_t)arr_cap, sizeof(const Note *));
+    if (!arr || !gsrc_arr) { free(arr); free(gsrc_arr); free(refs); return -1; }
     int nn = 0;
 
     int cur_gid = 0;
@@ -527,86 +536,23 @@ static int build_voice_notes(const Voice *v, const SvpExportOpts *opts, SvpRng *
                 }
             }
 
-            /* v1.5 倚音簇实演为平滑连唱短音符(预留容量防止越界) */
+            /* 记录关联倚音源，待 Stage 2b <Tie> 合并完成后再展开(避免后倚音落于延音中点) */
             const Note *gsrc = (nt->n_graces > 0 && nt->grace_kind != TYMP_GRACE_NONE) ? nt :
                                ((pick->n_graces > 0 && pick->grace_kind != TYMP_GRACE_NONE) ? pick : NULL);
-            int ng = gsrc ? gsrc->n_graces : 0;
-            if (nn + ng + 2 >= arr_cap) {
-                arr_cap = (nn + ng + 16) * 2;
+            if (nn + 2 >= arr_cap) {
+                arr_cap = (nn + 16) * 2;
                 arr = (SvpNote *)realloc(arr, (size_t)arr_cap * sizeof(SvpNote));
-                if (!arr) { free(refs); return -1; }
+                gsrc_arr = (const Note **)realloc(gsrc_arr, (size_t)arr_cap * sizeof(const Note *));
+                if (!arr || !gsrc_arr) { free(arr); free(gsrc_arr); free(refs); return -1; }
             }
-            if (gsrc && ng > 0 && dur > SV_COL16_BLICKS / 4) {
-                int64_t steal = (gsrc->grace_kind == TYMP_GRACE_APPOGGIATURA)
-                                ? (dur / 2)
-                                : ((SV_COL16_BLICKS / 2) * (int64_t)ng);
-                int64_t max_steal = (gsrc->grace_kind == TYMP_GRACE_APPOGGIATURA)
-                                    ? (dur / 2)
-                                    : ((dur * 35) / 100);
-                if (steal > max_steal) steal = max_steal;
-                int64_t each = steal / (int64_t)ng;
-                if (each > 0 && dur - each * (int64_t)ng > 0) {
-                    int64_t total_g = each * (int64_t)ng;
-                    if (gsrc->grace_kind == TYMP_GRACE_AFTER) {
-                        sn.duration = dur - total_g;
-                        arr[nn++] = sn;
-                        int64_t go = sn.onset + sn.duration;
-                        for (int gi2 = 0; gi2 < ng; gi2++) {
-                            const GraceNote *gn = &gsrc->graces[gi2];
-                            SvpNote gs; memset(&gs, 0, sizeof(gs));
-                            gs.onset = go;
-                            gs.duration = each;
-                            gs.pitch = step_to_midi(gn->step ? gn->step : 'C', gn->alter, gn->octave);
-                            strcpy(gs.lyrics, "-");
-                            gs.is_extend = 1;
-                            gs.seq = sn.seq;
-                            gs.src_col = sn.src_col;
-                            arr[nn++] = gs;
-                            go += each;
-                        }
-                    } else {
-                        /* 前倚音承接歌词起音，主音与后续倚音使用 '-' 连唱实现自然滑音 */
-                        int64_t go = onset;
-                        for (int gi2 = 0; gi2 < ng; gi2++) {
-                            const GraceNote *gn = &gsrc->graces[gi2];
-                            SvpNote gs; memset(&gs, 0, sizeof(gs));
-                            gs.onset = go;
-                            gs.duration = each;
-                            gs.pitch = step_to_midi(gn->step ? gn->step : 'C', gn->alter, gn->octave);
-                            if (gi2 == 0) {
-                                strncpy(gs.lyrics, sn.lyrics, sizeof(gs.lyrics) - 1);
-                                strncpy(gs.phonemes, sn.phonemes, sizeof(gs.phonemes) - 1);
-                                strncpy(gs.ruby, sn.ruby, sizeof(gs.ruby) - 1);
-                                gs.is_extend = sn.is_extend;
-                            } else {
-                                strcpy(gs.lyrics, "-");
-                                gs.is_extend = 1;
-                            }
-                            gs.seq = sn.seq;
-                            gs.src_col = sn.src_col;
-                            arr[nn++] = gs;
-                            go += each;
-                        }
-                        sn.onset = onset + total_g;
-                        sn.duration = dur - total_g;
-                        strcpy(sn.lyrics, "-");
-                        sn.phonemes[0] = '\0';
-                        sn.ruby[0] = '\0';
-                        sn.is_extend = 1;
-                        arr[nn++] = sn;
-                    }
-                } else {
-                    arr[nn++] = sn;
-                }
-            } else {
-                arr[nn++] = sn;
-            }
+            gsrc_arr[nn] = gsrc;
+            arr[nn++] = sn;
         }
         i = j;
     }
     free(refs);
 
-    /* Stage 2b: 合并跨小节/同音高 <Tie> 延音 */
+    /* Stage 2b: 先合并跨小节/同音高 <Tie> 延音 */
     int m = 0;
     for (int k = 0; k < nn; k++) {
         if (m > 0) {
@@ -616,11 +562,101 @@ static int build_voice_notes(const Voice *v, const SvpExportOpts *opts, SvpRng *
                 (prev->tie_start || arr[k].tie_stop)) {
                 prev->duration = (arr[k].onset + arr[k].duration) - prev->onset;
                 prev->tie_start = arr[k].tie_start;
+                if (gsrc_arr[k] && gsrc_arr[k]->n_graces > 0 &&
+                    (gsrc_arr[k]->grace_kind == TYMP_GRACE_AFTER || !gsrc_arr[m - 1])) {
+                    gsrc_arr[m - 1] = gsrc_arr[k];
+                }
                 continue;
             }
         }
+        gsrc_arr[m] = gsrc_arr[k];
         arr[m++] = arr[k];
     }
+
+    /* Stage 2c: 在合并后的完整时值上展开前倚音 / 后倚音 */
+    int exp_cap = m * 2 + 16;
+    SvpNote *exp_arr = (SvpNote *)malloc((size_t)exp_cap * sizeof(SvpNote));
+    if (!exp_arr) { free(gsrc_arr); free(arr); return -1; }
+    int em = 0;
+    for (int k = 0; k < m; k++) {
+        SvpNote sn = arr[k];
+        const Note *gsrc = gsrc_arr[k];
+        int ng = (gsrc && gsrc->n_graces > 0 && gsrc->grace_kind != TYMP_GRACE_NONE) ? gsrc->n_graces : 0;
+        if (em + ng + 2 >= exp_cap) {
+            exp_cap = (em + ng + 16) * 2;
+            exp_arr = (SvpNote *)realloc(exp_arr, (size_t)exp_cap * sizeof(SvpNote));
+            if (!exp_arr) { free(gsrc_arr); free(arr); return -1; }
+        }
+        if (ng > 0 && sn.duration > SV_COL16_BLICKS / 4) {
+            int64_t dur = sn.duration;
+            int64_t onset = sn.onset;
+            int64_t steal = (gsrc->grace_kind == TYMP_GRACE_APPOGGIATURA)
+                            ? (dur / 2)
+                            : ((SV_COL16_BLICKS / 2) * (int64_t)ng);
+            int64_t max_steal = (gsrc->grace_kind == TYMP_GRACE_APPOGGIATURA)
+                                ? (dur / 2)
+                                : ((dur * 35) / 100);
+            if (steal > max_steal) steal = max_steal;
+            int64_t each = steal / (int64_t)ng;
+            if (each > 0 && dur - each * (int64_t)ng > 0) {
+                int64_t total_g = each * (int64_t)ng;
+                if (gsrc->grace_kind == TYMP_GRACE_AFTER) {
+                    sn.duration = dur - total_g;
+                    exp_arr[em++] = sn;
+                    int64_t go = sn.onset + sn.duration;
+                    for (int gi2 = 0; gi2 < ng; gi2++) {
+                        const GraceNote *gn = &gsrc->graces[gi2];
+                        SvpNote gs; memset(&gs, 0, sizeof(gs));
+                        gs.onset = go;
+                        gs.duration = each;
+                        gs.pitch = step_to_midi(gn->step ? gn->step : 'C', gn->alter, gn->octave);
+                        strcpy(gs.lyrics, "-");
+                        gs.is_extend = 1;
+                        gs.seq = sn.seq;
+                        gs.src_col = sn.src_col;
+                        exp_arr[em++] = gs;
+                        go += each;
+                    }
+                    continue;
+                } else {
+                    int64_t go = onset;
+                    for (int gi2 = 0; gi2 < ng; gi2++) {
+                        const GraceNote *gn = &gsrc->graces[gi2];
+                        SvpNote gs; memset(&gs, 0, sizeof(gs));
+                        gs.onset = go;
+                        gs.duration = each;
+                        gs.pitch = step_to_midi(gn->step ? gn->step : 'C', gn->alter, gn->octave);
+                        if (gi2 == 0) {
+                            strncpy(gs.lyrics, sn.lyrics, sizeof(gs.lyrics) - 1);
+                            strncpy(gs.phonemes, sn.phonemes, sizeof(gs.phonemes) - 1);
+                            strncpy(gs.ruby, sn.ruby, sizeof(gs.ruby) - 1);
+                            gs.is_extend = sn.is_extend;
+                        } else {
+                            strcpy(gs.lyrics, "-");
+                            gs.is_extend = 1;
+                        }
+                        gs.seq = sn.seq;
+                        gs.src_col = sn.src_col;
+                        exp_arr[em++] = gs;
+                        go += each;
+                    }
+                    sn.onset = onset + total_g;
+                    sn.duration = dur - total_g;
+                    strcpy(sn.lyrics, "-");
+                    sn.phonemes[0] = '\0';
+                    sn.ruby[0] = '\0';
+                    sn.is_extend = 1;
+                    exp_arr[em++] = sn;
+                    continue;
+                }
+            }
+        }
+        exp_arr[em++] = sn;
+    }
+    free(gsrc_arr);
+    free(arr);
+    arr = exp_arr;
+    m = em;
 
     /* Stage 3: 单音轨零重叠守卫 */
     int z = 0;
@@ -753,13 +789,17 @@ static void build_time_axis(const TympParsedView *view, const SvpExportOpts *opt
         if (ev->is_seg) {
             double seg_bpm = svp_safe_bpm(ev->seg_bpm);
             if (ramp_dir != 0 && pos > ramp_start) {
+                /* 仅当目标速度与渐变速方向一致时线性过渡至 seg_bpm；否则按默认系数渐变后于终止处跳变(rule §2.3) */
+                double ramp_dst = ((ramp_dir < 0 && seg_bpm < cur_bpm) || (ramp_dir > 0 && seg_bpm > cur_bpm))
+                                  ? seg_bpm
+                                  : ((ramp_dir < 0) ? cur_bpm * 0.78 : cur_bpm * 1.18);
                 int steps = (int)((pos - ramp_start) / SV_QUARTER_BLICKS);
                 if (steps > 64) steps = 64;
                 for (int k = 1; k < steps; k++) {
                     double frac = (double)k / (double)steps;
                     if (nt >= cap) { cap *= 2; tr_arr = (SvpTempoRanked *)realloc(tr_arr, (size_t)cap * sizeof(SvpTempoRanked)); }
                     tr_arr[nt].t.position = ramp_start + (int64_t)k * SV_QUARTER_BLICKS;
-                    tr_arr[nt].t.bpm = svp_safe_bpm(cur_bpm + frac * (seg_bpm - cur_bpm));
+                    tr_arr[nt].t.bpm = svp_safe_bpm(cur_bpm + frac * (ramp_dst - cur_bpm));
                     tr_arr[nt].seq = nt;
                     nt++;
                 }
@@ -774,16 +814,36 @@ static void build_time_axis(const TympParsedView *view, const SvpExportOpts *opt
             continue;
         }
         const DirEv *de = &ev->ev;
+        if (de->kind == 5) {
+            /* 延长号 |。 / |vt: 该拍降速至 cur_bpm / 1.65，下一拍(钳位至下一事件前)恢复 */
+            int64_t ferm_end = pos + SV_QUARTER_BLICKS;
+            if (i + 1 < nevs && evs[i + 1].pos > pos && evs[i + 1].pos < ferm_end) {
+                ferm_end = evs[i + 1].pos;
+            }
+            if (nt + 2 >= cap) { cap = (nt + 8) * 2; tr_arr = (SvpTempoRanked *)realloc(tr_arr, (size_t)cap * sizeof(SvpTempoRanked)); }
+            tr_arr[nt].t.position = pos;
+            tr_arr[nt].t.bpm = svp_safe_bpm(cur_bpm / 1.65);
+            tr_arr[nt].seq = nt;
+            nt++;
+            tr_arr[nt].t.position = ferm_end;
+            tr_arr[nt].t.bpm = svp_safe_bpm(cur_bpm);
+            tr_arr[nt].seq = nt;
+            nt++;
+            continue;
+        }
         if (de->kind == 1 && de->tempo > 0) {
             double dst_bpm = svp_safe_bpm(de->tempo);
             if (ramp_dir != 0 && pos > ramp_start) {
+                double ramp_dst = ((ramp_dir < 0 && dst_bpm < cur_bpm) || (ramp_dir > 0 && dst_bpm > cur_bpm))
+                                  ? dst_bpm
+                                  : ((ramp_dir < 0) ? cur_bpm * 0.78 : cur_bpm * 1.18);
                 int steps = (int)((pos - ramp_start) / SV_QUARTER_BLICKS);
                 if (steps > 64) steps = 64;
                 for (int k = 1; k < steps; k++) {
                     double frac = (double)k / (double)steps;
                     if (nt >= cap) { cap *= 2; tr_arr = (SvpTempoRanked *)realloc(tr_arr, (size_t)cap * sizeof(SvpTempoRanked)); }
                     tr_arr[nt].t.position = ramp_start + (int64_t)k * SV_QUARTER_BLICKS;
-                    tr_arr[nt].t.bpm = svp_safe_bpm(cur_bpm + frac * (dst_bpm - cur_bpm));
+                    tr_arr[nt].t.bpm = svp_safe_bpm(cur_bpm + frac * (ramp_dst - cur_bpm));
                     tr_arr[nt].seq = nt;
                     nt++;
                 }

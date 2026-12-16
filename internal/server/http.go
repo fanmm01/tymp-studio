@@ -153,7 +153,7 @@ func (s *HTTPServer) Handler() http.Handler {
 				w.Header().Set("Access-Control-Allow-Origin", orig)
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, If-Match, If-None-Match, X-Tymp-Desktop-Token, X-Filename, X-Parts, X-Target-Path, Range")
-				w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, Content-Length, Content-Range, Accept-Ranges, ETag")
+				w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, Content-Length, Content-Range, Accept-Ranges, ETag, X-Tymp-SVS-Cache, X-Tymp-SVS-Singer")
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
 				w.Header().Set("Vary", "Origin")
 			}
@@ -182,7 +182,7 @@ func (s *HTTPServer) Handler() http.Handler {
 				w.Header().Set("Access-Control-Allow-Origin", orig)
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, If-Match, If-None-Match, X-Filename, X-Parts, X-Target-Path, Range")
-				w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, Content-Length, Content-Range, Accept-Ranges, ETag")
+				w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, Content-Length, Content-Range, Accept-Ranges, ETag, X-Tymp-SVS-Cache, X-Tymp-SVS-Singer")
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
 				w.Header().Set("Vary", "Origin")
 			}
@@ -1000,7 +1000,7 @@ func (s *HTTPServer) routes() {
 	}))
 
 	// Open-source DiffSinger ONNX Singing Voice Synthesis (SVS) endpoints
-	s.mux.HandleFunc("/api/v1/svs/status", s.requireAuth(func(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
+	s.mux.HandleFunc("/api/v1/svs/status", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
 		if r.Method != http.MethodGet {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
@@ -1009,8 +1009,19 @@ func (s *HTTPServer) routes() {
 			writeJSON(w, 200, svs.Status{Available: false, Voicebanks: svs.PresetVoicebanks()})
 			return
 		}
-		refresh := r.URL.Query().Get("refresh") == "1"
-		writeJSON(w, 200, s.svc.SVS.Status(r.Context(), refresh))
+		isPriv := s.svc.Opts.IsDesktop || sess == nil || sess.Role != auth.RoleUser
+		refresh := isPriv && r.URL.Query().Get("refresh") == "1"
+		st := s.svc.SVS.Status(r.Context(), refresh)
+		if !isPriv {
+			// Redact host filesystem paths from unprivileged multi-user accounts
+			st.WorkerScript = ""
+			st.PythonPath = ""
+			st.VoicebanksDir = ""
+			for i := range st.Voicebanks {
+				st.Voicebanks[i].InstallDir = ""
+			}
+		}
+		writeJSON(w, 200, st)
 	}))
 
 	s.mux.HandleFunc("/api/v1/svs/voicebanks/install", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
@@ -1028,9 +1039,13 @@ func (s *HTTPServer) routes() {
 		}
 		ct := strings.ToLower(r.Header.Get("Content-Type"))
 		if strings.HasPrefix(ct, "multipart/form-data") {
+			r.Body = http.MaxBytesReader(w, r.Body, svs.MaxZipExtractBytes+(4<<20))
 			if err := r.ParseMultipartForm(64 << 20); err != nil {
 				writeErr(w, 400, err)
 				return
+			}
+			if r.MultipartForm != nil {
+				defer r.MultipartForm.RemoveAll()
 			}
 			f, hdr, err := r.FormFile("file")
 			if err != nil {
@@ -1094,9 +1109,13 @@ func (s *HTTPServer) routes() {
 		writeJSON(w, 200, map[string]any{"ok": true})
 	}))
 
-	s.mux.HandleFunc("/api/v1/svs/cache/clear", s.requireAuth(func(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
+	s.mux.HandleFunc("/api/v1/svs/cache/clear", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if !s.svc.Opts.IsDesktop && sess != nil && sess.Role == auth.RoleUser {
+			writeErr(w, http.StatusForbidden, fmt.Errorf("仅管理员或桌面端可清空服务端 SVS 缓存"))
 			return
 		}
 		if s.svc.SVS != nil {
@@ -1121,6 +1140,10 @@ func (s *HTTPServer) routes() {
 		}
 		wav, hit, singer, err := s.svc.SVS.RenderPhrase(r.Context(), req)
 		if err != nil {
+			if errors.Is(err, svs.ErrInvalidRenderRequest) {
+				writeErr(w, http.StatusBadRequest, err)
+				return
+			}
 			writeErr(w, 500, err)
 			return
 		}
@@ -1131,7 +1154,7 @@ func (s *HTTPServer) routes() {
 			w.Header().Set("X-Tymp-SVS-Cache", "miss")
 		}
 		if singer != "" {
-			w.Header().Set("X-Tymp-SVS-Singer", singer)
+			w.Header().Set("X-Tymp-SVS-Singer", url.PathEscape(singer))
 		}
 		w.WriteHeader(200)
 		_, _ = w.Write(wav)
@@ -1168,7 +1191,7 @@ func (s *HTTPServer) routes() {
 			writeErr(w, code, err)
 			return
 		}
-		if s.svc.Cloud != nil && s.svc.Opts.IsDesktop {
+		if s.svc.Cloud != nil && s.svc.Opts.IsDesktop && !app.IsExternalHandle(body.Path) {
 			s.svc.Cloud.AutoPushMetaIfTracked(usvc.Store, body.Path)
 		}
 		writeJSON(w, 200, map[string]bool{"ok": true})
@@ -2321,7 +2344,7 @@ func (s *HTTPServer) routes() {
 					return
 				}
 				// Apply accepted proposal atomically to the local desktop workspace (with snapshot) so local disk stays consistent!
-				if p.FilePath != "" && p.ProposedText != "" && st != nil {
+				if p.FilePath != "" && !app.IsExternalHandle(p.FilePath) && p.ProposedText != "" && st != nil {
 					localSHA, werr := st.AtomicWrite(p.FilePath, p.ProposedText, true, "cloud-ai-accept")
 					if werr != nil {
 						writeErr(w, 500, fmt.Errorf("云端已接受补丁，但写入本地工作区失败: %w", werr))

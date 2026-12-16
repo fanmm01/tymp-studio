@@ -24,7 +24,7 @@ import (
 )
 
 // Version identifies the Tymp Studio / tymp-server application release version.
-const Version = "1.5.0"
+const Version = "1.5.1"
 
 type Options struct {
 	WorkspaceDir      string
@@ -235,7 +235,7 @@ func NewService(opts Options) (*Service, error) {
 				pcancel()
 			}
 			// Mirror remote workspace-auto edits onto the local desktop workspace with a pre-write snapshot.
-			if ev.Type == "turn_applied" && ev.Turn != nil && ev.Turn.Changed && ev.Turn.FilePath != "" && ev.Turn.AfterText != "" {
+			if ev.Type == "turn_applied" && ev.Turn != nil && ev.Turn.Changed && ev.Turn.FilePath != "" && !IsExternalHandle(ev.Turn.FilePath) && ev.Turn.AfterText != "" {
 				if st := s.currentStore(); st != nil {
 					if sha, err := st.AtomicWrite(ev.Turn.FilePath, ev.Turn.AfterText, true, "cloud-ai-auto"); err == nil {
 						if s.Cloud != nil {
@@ -705,6 +705,9 @@ func (s *Service) SaveScoreChecked(rel, content, expectedSHA, workspaceRoot, rea
 // Used by hybrid/mobile sync (`If-None-Match: *` / `createOnly: true`) so creating a score with the same
 // path never overwrites an existing remote original.
 func (s *Service) CreateScoreRawExclusive(rel, content, workspaceRoot string) (string, error) {
+	if IsExternalHandle(rel) {
+		return "", workspace.ErrPathEscape
+	}
 	st := s.currentStore()
 	if strings.TrimSpace(workspaceRoot) != "" && !sameWorkspaceRoot(workspaceRoot, st.Root()) {
 		return "", fmt.Errorf("%w: 请求工作区 %q 与当前活动工作区 %q 不一致，已拒绝创建", ErrWorkspaceMismatch, workspaceRoot, st.Root())
@@ -724,6 +727,9 @@ func (s *Service) CreateScoreRawExclusive(rel, content, workspaceRoot string) (s
 
 // DeleteScoreChecked removes a file after validating optional workspaceRoot and expectedSHA.
 func (s *Service) DeleteScoreChecked(rel, expectedSHA, workspaceRoot string) error {
+	if IsExternalHandle(rel) {
+		return workspace.ErrPathEscape
+	}
 	st := s.currentStore()
 	if strings.TrimSpace(workspaceRoot) != "" && !sameWorkspaceRoot(workspaceRoot, st.Root()) {
 		return fmt.Errorf("%w: 请求工作区 %q 与当前活动工作区 %q 不一致，已拒绝删除", ErrWorkspaceMismatch, workspaceRoot, st.Root())
@@ -742,6 +748,9 @@ func (s *Service) DeleteScoreChecked(rel, expectedSHA, workspaceRoot string) err
 func (s *Service) CreateScore(ctx context.Context, rel string, spec engine.NewScoreSpec) (*FileReadResult, error) {
 	if strings.TrimSpace(rel) == "" {
 		return nil, fmt.Errorf("文件名不能为空")
+	}
+	if IsExternalHandle(rel) {
+		return nil, workspace.ErrPathEscape
 	}
 	if !strings.HasSuffix(strings.ToLower(rel), ".tymp") && !strings.HasSuffix(strings.ToLower(rel), ".txt") {
 		rel += ".tymp"

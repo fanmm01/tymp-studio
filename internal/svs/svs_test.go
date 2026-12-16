@@ -72,8 +72,8 @@ func TestV150PresetsAndZipSlipGuard(t *testing.T) {
 func TestV150PhraseCacheLRUPrune(t *testing.T) {
 	dir := t.TempDir()
 	c := NewPhraseCache(dir, 150) // tiny 150-byte cap to force LRU eviction
-	k1 := CacheKeyForRequest("chiaki", "mandarin", []PhraseNote{{Midi: 60, StartSec: 0, DurSec: 0.5, Lyric: "一"}})
-	k2 := CacheKeyForRequest("chiaki", "mandarin", []PhraseNote{{Midi: 62, StartSec: 0, DurSec: 0.5, Lyric: "二"}})
+	k1 := CacheKeyForRequest("chiaki", "v1", "mandarin", []PhraseNote{{Midi: 60, StartSec: 0, DurSec: 0.5, Lyric: "一"}})
+	k2 := CacheKeyForRequest("chiaki", "v1", "mandarin", []PhraseNote{{Midi: 62, StartSec: 0, DurSec: 0.5, Lyric: "二"}})
 
 	buf := make([]byte, 100)
 	_ = os.WriteFile(c.PathForKey(k1), buf, 0o644)
@@ -111,4 +111,78 @@ func TestV150WorkerPingProbe(t *testing.T) {
 	if len(st.Voicebanks) < 2 {
 		t.Fatalf("expected preset voicebanks in status, got %d", len(st.Voicebanks))
 	}
+}
+
+func TestV151_ReviewRegressions(t *testing.T) {
+	// P0-2: ValidateRenderRequest rejects OOM-inducing time spans, bad dur, and out-of-range MIDI
+	t.Run("P0-2 ValidateRenderRequest guards", func(t *testing.T) {
+		badCases := []RenderRequest{
+			{Notes: nil},
+			{Notes: []PhraseNote{{Midi: -1, StartSec: 0, DurSec: 0.5, Lyric: "a"}}},
+			{Notes: []PhraseNote{{Midi: 128, StartSec: 0, DurSec: 0.5, Lyric: "a"}}},
+			{Notes: []PhraseNote{{Midi: 60, StartSec: -1, DurSec: 0.5, Lyric: "a"}}},
+			{Notes: []PhraseNote{{Midi: 60, StartSec: 0, DurSec: 99, Lyric: "a"}}},
+			{Notes: []PhraseNote{
+				{Midi: 60, StartSec: 0, DurSec: 0.5, Lyric: "a"},
+				{Midi: 62, StartSec: 999999, DurSec: 0.5, Lyric: "b"},
+			}},
+		}
+		for i, req := range badCases {
+			if err := ValidateRenderRequest(req); err == nil {
+				t.Fatalf("case %d: expected validation error, got nil", i)
+			}
+		}
+		if err := ValidateRenderRequest(RenderRequest{
+			Notes: []PhraseNote{{Midi: 60, StartSec: 0, DurSec: 1.0, Lyric: "你"}},
+		}); err != nil {
+			t.Fatalf("valid render request rejected: %v", err)
+		}
+	})
+
+	// P1-12: Curated presets use verified live download URLs
+	t.Run("P1-12 preset download URLs", func(t *testing.T) {
+		presets := PresetVoicebanks()
+		if presets[0].DownloadURL != "https://huggingface.co/chiakic/chiaki-diffsinger/resolve/main/Chiaki.zip" {
+			t.Fatalf("unexpected CHiAKi URL: %s", presets[0].DownloadURL)
+		}
+		if presets[1].DownloadURL != "https://github.com/yqzhishen/qixuan-diffsinger/releases/download/v2.7.0/Qixuan_v2.7.0_DiffSinger_OpenUtau.zip" {
+			t.Fatalf("unexpected Qixuan URL: %s", presets[1].DownloadURL)
+		}
+	})
+
+	// P1-14: InspectDir must not misclassify linguistic.onnx alone as an acoustic model
+	t.Run("P1-14 InspectDir ignores linguistic.onnx", func(t *testing.T) {
+		dir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(dir, "dsconfig.yaml"), []byte("sample_rate: 44100\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(dir, "linguistic.onnx"), []byte("fake-ling"), 0o644)
+		_ = os.WriteFile(filepath.Join(dir, "vocoder.onnx"), []byte("fake-voc"), 0o644)
+		ready, _, _ := InspectDir(dir)
+		if ready {
+			t.Fatalf("voicebank with only linguistic.onnx must NOT be marked Ready")
+		}
+	})
+
+	// P2-8: ExtractZipSafe atomic staging preserves existing voicebank on corrupt zip; cache key reflects stamp
+	t.Run("P2-8 atomic staging & cache key stamp", func(t *testing.T) {
+		dest := filepath.Join(t.TempDir(), "existing_vb")
+		_ = os.MkdirAll(dest, 0o755)
+		sentinel := filepath.Join(dest, "keep.txt")
+		_ = os.WriteFile(sentinel, []byte("precious"), 0o644)
+
+		badZip := createTestZip(t, map[string]string{"../escape.txt": "bad"})
+		if err := ExtractZipSafe(badZip, dest); err == nil {
+			t.Fatalf("expected zip-slip error")
+		}
+		got, err := os.ReadFile(sentinel)
+		if err != nil || string(got) != "precious" {
+			t.Fatalf("existing voicebank was wiped by failed ExtractZipSafe: err=%v got=%q", err, string(got))
+		}
+
+		notes := []PhraseNote{{Midi: 60, StartSec: 0, DurSec: 0.5, Lyric: "风"}}
+		kA := CacheKeyForRequest("vb1", "stamp-A", "mandarin", notes)
+		kB := CacheKeyForRequest("vb1", "stamp-B", "mandarin", notes)
+		if kA == kB {
+			t.Fatalf("cache key must differ when voicebank stamp changes")
+		}
+	})
 }

@@ -428,6 +428,25 @@ Linux / macOS 用户可直接使用根目录 [`Makefile`](Makefile)：`make all`
 
 ## 版本更新日志（Changelog）
 
+### v1.5.1（2026-12-16）
+
+- **全栈独立 Code Review 41 项缺陷闭环修复（2 P0 · 22 P1 · 16 P2 · 1 P3）**：
+  - **P0 致命缺陷清零**：
+    - 修复窄屏与手机端行内歌词编辑栏给 `<input>` 施加巨额左右 `padding` 导致输入内容被裁切至 0–13px 不可见的故障，重构为外层滚动容器 + 动态首尾 Spacer 居中对齐，且打字不再与画布中心锁互相抢焦点。
+    - 封堵 DiffSinger SVS 乐句渲染 OOM 攻击面：Go 侧 `ValidateRenderRequest`（HTTP `400`）与 Python Worker `MAX_PHRASE_FRAMES = 4096` / `MAX_PHRASE_SPAN_SEC = 30s` / `MAX_NOTE_DUR_SEC = 20s` 在加载声库前即拦截极端时值、非法 MIDI 与非有限数。
+  - **C99 核心、WASM、连续变速与导出一致性（16 项）**：
+    - 修复前端 `tempoMap.ts` 与 Go `pipeline.go` 忽略 C99 真实 `kind: "words"` 渐变速方向事件（`|rit.`/`|rall.`/`|accel.`/`|ve`/`|vr`/`|a tempo`）及 `|ve` 误覆盖 `pre_ramp_qbpm` 导致 `|a tempo` 无法恢复原速的缺陷，并修正反向目标速度与渐变速中延音记号切分。
+    - 修复 `|=bm` 被误判为降号调、中途非小节边界转调（如 `|=G`）分裂小节与生成幽灵休止、附加行 `|=bA` 未同步转调 `chords:` 行、文件前导 `//` 注释分裂空作品 0、多行 `/* ... */` 块注释遗漏及 `/* TODO: check lyrics */` 误判为歌词行。
+    - 修复 `|arp` 未传播至和弦所有音符、`AudioEngine` / 简谱漏匹配 `arpeggio-up`、`|gp21` 后倚音遇和弦/`_` 延音链错位及 SVP 合并连音顺序颠倒、`|g3++`/`|g3--`/`|g3~` 倚音重升降与还原丢失、`|gliss` 缺 `<glissando type="stop"/>`、裸行 `海[p:h ai]` 含空格注音被误判非歌词、C99/TS/SVP 标点与全角 `－` 延音统一、绝对音名倚音（`|gG`）在简谱漏转首调、`|tr~` 渲染 `tr♮` 与简谱中途转调徽章及 Ruby 行距。
+  - **开源歌声合成（SVS）、安全鉴权、外部文件与 SV2 桥接（12 项）**：
+    - 修正 CHiAKi（HuggingFace）与 Qixuan（GitHub v2.7.0）预置声库实时可访问下载链接；补齐 Python DiffSinger Worker 真实 OpenUtau 多模块协议支持（`languages` 张量、rank-0/rank-1 与 `int64`/`float32` `depth`/`steps`/`speedup`、`mel_base` `e↔10`、`.emb` 说话人嵌入、`dsdict*.yaml`、`yue:`/`ja:`/`en:` 前缀保留、三音素以上元音核分配、同起音去重、`stdout` 专用协议 fd 隔离与 `HideWindow` 无黑框）。
+    - 限制普通用户调用 `/api/v1/svs/cache/clear`（`403`）并对其 `/api/v1/svs/status` 脱敏宿主机路径；完善 SVS 解压原子替换、缓存声库时间戳键、上传体积上限与 CORS `Access-Control-Expose-Headers`（`X-Tymp-SVS-Cache` / `X-Tymp-SVS-Singer` 百分号编码）。
+    - 全链路封禁 `@ext/` 外部句柄误入工作区新建/删除/AI 编辑与云同步镜像；修复桌面端「另存为外部 `.tymp`」丢失 `.tympproj.json` 侧车元数据与云同步弹窗误显外部文件推拉按钮。
+    - 修复 SV2 桥接超时残留 `req_*.json` 与 30s 锁一致性、`ScanPolyphones` 仅在具备 `Phonemes` 时跳过告警，以及 `<dir>/runtime/` 子目录心跳发现与推送。
+  - **前端编辑器、实时试听与移动端体验（11 项）**：
+    - 升级 `AudioEngine`：颤音/波音/回音改为按当前调号计算调内上下邻音并正确演奏 `|tr~` 还原颤音、保留装饰音歌词与 Ruby、新增 `|gliss` 阶梯滑音；DiffSinger 升级为按乐句范围逐句回退共振峰、引入播放代际号修复拖拽/循环/实时倍速错位并提供 `clearSvsCache()`。
+    - 修复 `<#4>` / `<b7>` / `<3#4>` 前置变音倚音捕获、手机歌词符号条对 `LyricPill` 全量生效及切谱清理残留弹窗、侧车 `lyricPronunciations` 随增删行移位与撤销重做同步、`graceCap`/`keyPop` 点击失焦收起、`Ctrl+/` 注释组头与删除纯注释行及 `RawSplitPane` 第 0 列注释 bug，以及纯离线模式下 SVS 远端操作守卫；Android `versionCode` 升级至 `14`。
+
 ### v1.5.0（2026-12-16）
 
 - **开源歌声合成（OpenVPI DiffSinger ONNX + 离线三共振峰）与 Apache-2.0 许可证**：

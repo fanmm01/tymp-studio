@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -17,7 +18,14 @@ import (
 	"time"
 )
 
-const DefaultIdleUnloadTimeout = 120 * time.Second
+const (
+	DefaultIdleUnloadTimeout = 120 * time.Second
+	MaxPhraseNotes           = 256
+	MaxNoteDurSec            = 20.0
+	MaxPhraseSpanSec         = 30.0
+)
+
+var ErrInvalidRenderRequest = errors.New("invalid SVS render request")
 
 type PhraseNote struct {
 	Midi     int     `json:"midi"`
@@ -81,7 +89,11 @@ type Manager struct {
 	stdout     *bufio.Reader
 	reqSeq     int
 	idleTimer  *time.Timer
+	idleGen    uint64
 	closed     bool
+
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
 
 	probeMu        sync.Mutex
 	probed         bool
@@ -181,6 +193,7 @@ func NewManager(opts Options) *Manager {
 	if idle <= 0 {
 		idle = DefaultIdleUnloadTimeout
 	}
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &Manager{
 		dataDir:      dir,
 		vbDir:        vbDir,
@@ -188,6 +201,8 @@ func NewManager(opts Options) *Manager {
 		pythonPath:   resolvePython(opts.PythonPath, dir),
 		workerScript: resolveWorkerScript(opts.WorkerScript),
 		idleTimeout:  idle,
+		bgCtx:        bgCtx,
+		bgCancel:     bgCancel,
 	}
 }
 
@@ -196,6 +211,9 @@ func (m *Manager) HasWorker() bool {
 }
 
 func (m *Manager) Close() {
+	if m.bgCancel != nil {
+		m.bgCancel()
+	}
 	m.renderMu.Lock()
 	m.closed = true
 	m.stopWorkerLocked()
@@ -203,6 +221,7 @@ func (m *Manager) Close() {
 }
 
 func (m *Manager) stopWorkerLocked() {
+	m.idleGen++
 	if m.idleTimer != nil {
 		m.idleTimer.Stop()
 		m.idleTimer = nil
@@ -222,12 +241,17 @@ func (m *Manager) stopWorkerLocked() {
 }
 
 func (m *Manager) resetIdleTimerLocked() {
+	m.idleGen++
+	gen := m.idleGen
 	if m.idleTimer != nil {
 		m.idleTimer.Stop()
 	}
 	m.idleTimer = time.AfterFunc(m.idleTimeout, func() {
 		m.renderMu.Lock()
 		defer m.renderMu.Unlock()
+		if m.idleGen != gen {
+			return
+		}
 		m.stopWorkerLocked()
 	})
 }
@@ -243,6 +267,7 @@ func (m *Manager) ensureWorkerLocked() error {
 		return errors.New("未找到 Python 或 svs_worker/tymp_svs_worker.py，请先安装 Python 与 onnxruntime")
 	}
 	cmd := exec.Command(m.pythonPath, "-u", m.workerScript)
+	hideWindow(cmd)
 	inPipe, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -267,6 +292,12 @@ func (m *Manager) ensureWorkerLocked() error {
 func (m *Manager) callWorkerLocked(ctx context.Context, payload map[string]any) (map[string]any, error) {
 	if err := m.ensureWorkerLocked(); err != nil {
 		return nil, err
+	}
+	// Cancel pending idle unload while an active request is running
+	m.idleGen++
+	if m.idleTimer != nil {
+		m.idleTimer.Stop()
+		m.idleTimer = nil
 	}
 	m.reqSeq++
 	id := fmt.Sprintf("%d", m.reqSeq)
@@ -301,7 +332,12 @@ func (m *Manager) callWorkerLocked(ctx context.Context, payload map[string]any) 
 		}
 		var resp map[string]any
 		if err := json.Unmarshal(rr.raw, &resp); err != nil {
-			return nil, err
+			m.stopWorkerLocked()
+			return nil, fmt.Errorf("SVS worker NDJSON framing error: %w", err)
+		}
+		if gotID := fmt.Sprint(resp["id"]); gotID != id {
+			m.stopWorkerLocked()
+			return nil, fmt.Errorf("SVS worker response id mismatch: got %q want %q", gotID, id)
 		}
 		m.resetIdleTimerLocked()
 		return resp, nil
@@ -328,9 +364,12 @@ func (m *Manager) probeRuntime(ctx context.Context, force bool) {
 	pctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	m.renderMu.Lock()
+	wasRunning := m.proc != nil
 	resp, err := m.callWorkerLocked(pctx, map[string]any{"cmd": "ping"})
-	// Unload immediately after initial ping probe so idle memory stays zero!
-	m.stopWorkerLocked()
+	// Unload immediately only if probeRuntime itself spawned the worker (never kill an active warm worker!)
+	if !wasRunning {
+		m.stopWorkerLocked()
+	}
 	m.renderMu.Unlock()
 
 	m.probeMu.Lock()
@@ -409,14 +448,43 @@ func (m *Manager) findInstalledVoicebank(id string) (VoicebankInfo, bool) {
 	return VoicebankInfo{}, false
 }
 
+func ValidateRenderRequest(req RenderRequest) error {
+	if len(req.Notes) == 0 {
+		return fmt.Errorf("%w: 乐句音符为空", ErrInvalidRenderRequest)
+	}
+	if len(req.Notes) > MaxPhraseNotes {
+		return fmt.Errorf("%w: 单次乐句渲染音符数超过 %d 上限", ErrInvalidRenderRequest, MaxPhraseNotes)
+	}
+	minStart := math.Inf(1)
+	maxEnd := math.Inf(-1)
+	for i, n := range req.Notes {
+		if n.Midi < 0 || n.Midi > 127 {
+			return fmt.Errorf("%w: 音符 #%d MIDI 音高 %d 超出 [0, 127]", ErrInvalidRenderRequest, i, n.Midi)
+		}
+		if math.IsNaN(n.StartSec) || math.IsInf(n.StartSec, 0) || n.StartSec < 0 {
+			return fmt.Errorf("%w: 音符 #%d 起始时间非法", ErrInvalidRenderRequest, i)
+		}
+		if math.IsNaN(n.DurSec) || math.IsInf(n.DurSec, 0) || n.DurSec <= 0 || n.DurSec > MaxNoteDurSec {
+			return fmt.Errorf("%w: 音符 #%d 时值 %.2fs 超出 (0, %.0fs] 范围", ErrInvalidRenderRequest, i, n.DurSec, MaxNoteDurSec)
+		}
+		if n.StartSec < minStart {
+			minStart = n.StartSec
+		}
+		if end := n.StartSec + n.DurSec; end > maxEnd {
+			maxEnd = end
+		}
+	}
+	if maxEnd-minStart > MaxPhraseSpanSec {
+		return fmt.Errorf("%w: 单次乐句跨度 %.1fs 超过 %.0fs 安全上限", ErrInvalidRenderRequest, maxEnd-minStart, MaxPhraseSpanSec)
+	}
+	return nil
+}
+
 // RenderPhrase synthesizes a vocal phrase to WAV using the installed DiffSinger voicebank,
 // checking the SHA-256 disk cache first and serializing worker calls under renderMu.
 func (m *Manager) RenderPhrase(ctx context.Context, req RenderRequest) (wav []byte, cacheHit bool, singer string, err error) {
-	if len(req.Notes) == 0 {
-		return nil, false, "", errors.New("乐句音符为空")
-	}
-	if len(req.Notes) > 256 {
-		return nil, false, "", errors.New("单次乐句渲染音符数超过 256 上限")
+	if err := ValidateRenderRequest(req); err != nil {
+		return nil, false, "", err
 	}
 	vb, ok := m.findInstalledVoicebank(req.VoicebankID)
 	if !ok {
@@ -429,14 +497,21 @@ func (m *Manager) RenderPhrase(ctx context.Context, req RenderRequest) (wav []by
 	if lang == "" {
 		lang = "mandarin"
 	}
-	key := CacheKeyForRequest(vb.ID, lang, req.Notes)
+	vbStamp := fmt.Sprintf("%s|%d", vb.InstalledAt, vb.SizeBytes)
+	key := CacheKeyForRequest(vb.ID, vbStamp, lang, req.Notes)
 	if hit, ok := m.cache.Get(key); ok {
 		return hit, true, vb.Name, nil
 	}
 
 	m.renderMu.Lock()
 	defer m.renderMu.Unlock()
-	// Double-check cache after acquiring concurrency-1 lock
+	// Re-verify voicebank exists after acquiring renderMu (prevents delete/upgrade race)
+	vb, ok = m.findInstalledVoicebank(vb.ID)
+	if !ok || !vb.Ready {
+		return nil, false, "", fmt.Errorf("声库 %q 当前不可用或已被移除", req.VoicebankID)
+	}
+	vbStamp = fmt.Sprintf("%s|%d", vb.InstalledAt, vb.SizeBytes)
+	key = CacheKeyForRequest(vb.ID, vbStamp, lang, req.Notes)
 	if hit, ok := m.cache.Get(key); ok {
 		return hit, true, vb.Name, nil
 	}
@@ -460,9 +535,9 @@ func (m *Manager) RenderPhrase(ctx context.Context, req RenderRequest) (wav []by
 		}
 		return nil, false, vb.Name, errors.New(msg)
 	}
-	b, rerr := os.ReadFile(outWav)
-	if rerr != nil {
-		return nil, false, vb.Name, rerr
+	b, ok := m.cache.Get(key)
+	if !ok {
+		return nil, false, vb.Name, errors.New("渲染产物读取失败（可能已被并发清理）")
 	}
 	go m.cache.Prune()
 	return b, false, vb.Name, nil
@@ -473,7 +548,11 @@ func (m *Manager) ImportZipFile(name, zipPath string) (VoicebankInfo, error) {
 	base := strings.TrimSuffix(filepath.Base(strings.TrimSpace(name)), filepath.Ext(strings.TrimSpace(name)))
 	id := SanitizeVoicebankID(base)
 	dstDir := filepath.Join(m.vbDir, id)
-	if err := ExtractZipSafe(zipPath, dstDir); err != nil {
+	m.renderMu.Lock()
+	m.stopWorkerLocked()
+	err := ExtractZipSafe(zipPath, dstDir)
+	m.renderMu.Unlock()
+	if err != nil {
 		return VoicebankInfo{}, err
 	}
 	dispName := parseCharacterName(dstDir)
@@ -489,7 +568,7 @@ func (m *Manager) ImportZipFile(name, zipPath string) (VoicebankInfo, error) {
 		Languages:   []string{"mandarin"},
 		License:     "用户本地导入的 OpenUtau DiffSinger 声库（请遵循原声库许可协议）",
 		Attribution: fmt.Sprintf("Vocals: %s (DiffSinger)", dispName),
-		InstalledAt: time.Now().UTC().Format(time.RFC3339),
+		InstalledAt: time.Now().UTC().Format(time.RFC3339Nano),
 	})
 	vb, _ := m.findInstalledVoicebank(id)
 	return vb, nil
@@ -539,13 +618,15 @@ func (m *Manager) StartInstallPreset(presetID string) error {
 		tmpZip := filepath.Join(m.dataDir, fmt.Sprintf(".dl_%s_%d.zip", vb.ID, time.Now().UnixNano()))
 		defer os.Remove(tmpZip)
 
-		client := &http.Client{Timeout: 30 * time.Minute}
-		req, err := http.NewRequest(http.MethodGet, vb.DownloadURL, nil)
+		dlCtx, dlCancel := context.WithTimeout(m.bgCtx, 30*time.Minute)
+		defer dlCancel()
+		client := &http.Client{}
+		req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, vb.DownloadURL, nil)
 		if err != nil {
 			setProg("error", 0, 0, 0, err.Error())
 			return
 		}
-		req.Header.Set("User-Agent", "TympStudio-SVS/1.5.0")
+		req.Header.Set("User-Agent", "TympStudio-SVS/1.5.1")
 		resp, err := client.Do(req)
 		if err != nil {
 			setProg("error", 0, 0, 0, fmt.Sprintf("下载失败（可在网页手动下载压缩包后点击「导入本地 .zip」）：%v", err))
@@ -554,6 +635,10 @@ func (m *Manager) StartInstallPreset(presetID string) error {
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			setProg("error", 0, 0, 0, fmt.Sprintf("上游返回 HTTP %d（可打开 %s 手动下载 .zip 后本地导入）", resp.StatusCode, vb.Homepage))
+			return
+		}
+		if resp.ContentLength > MaxZipExtractBytes {
+			setProg("error", 0, 0, resp.ContentLength, "声库压缩包体积超过 1.6 GiB 安全上限")
 			return
 		}
 
@@ -565,9 +650,15 @@ func (m *Manager) StartInstallPreset(presetID string) error {
 		total := resp.ContentLength
 		var dl int64
 		buf := make([]byte, 64*1024)
+		limBody := io.LimitReader(resp.Body, MaxZipExtractBytes+1)
 		for {
-			n, rerr := resp.Body.Read(buf)
+			n, rerr := limBody.Read(buf)
 			if n > 0 {
+				if dl+int64(n) > MaxZipExtractBytes {
+					_ = out.Close()
+					setProg("error", 0, dl, total, "声库下载体积超过 1.6 GiB 安全上限")
+					return
+				}
 				if _, werr := out.Write(buf[:n]); werr != nil {
 					_ = out.Close()
 					setProg("error", 0, dl, total, werr.Error())
@@ -593,8 +684,12 @@ func (m *Manager) StartInstallPreset(presetID string) error {
 
 		setProg("extracting", 90, dl, total, "正在安全校验并解压声库…")
 		dstDir := filepath.Join(m.vbDir, vb.ID)
-		if err := ExtractZipSafe(tmpZip, dstDir); err != nil {
-			setProg("error", 0, dl, total, err.Error())
+		m.renderMu.Lock()
+		m.stopWorkerLocked()
+		extErr := ExtractZipSafe(tmpZip, dstDir)
+		m.renderMu.Unlock()
+		if extErr != nil {
+			setProg("error", 0, dl, total, extErr.Error())
 			return
 		}
 		_ = writeVoicebankMeta(dstDir, localVoicebankMeta{
@@ -605,7 +700,7 @@ func (m *Manager) StartInstallPreset(presetID string) error {
 			License:     vb.License,
 			Attribution: vb.Attribution,
 			Description: vb.Description,
-			InstalledAt: time.Now().UTC().Format(time.RFC3339),
+			InstalledAt: time.Now().UTC().Format(time.RFC3339Nano),
 		})
 		setProg("done", 100, dl, total, fmt.Sprintf("%s 安装完成", vb.Name))
 	}(*target)
@@ -621,8 +716,10 @@ func (m *Manager) DeleteVoicebank(id string) error {
 	target := filepath.Join(m.vbDir, clean)
 	m.renderMu.Lock()
 	m.stopWorkerLocked()
+	err := os.RemoveAll(target)
 	m.renderMu.Unlock()
-	return os.RemoveAll(target)
+	_ = m.cache.Clear()
+	return err
 }
 
 func (m *Manager) ClearCache() error {

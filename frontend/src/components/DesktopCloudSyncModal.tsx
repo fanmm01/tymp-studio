@@ -26,6 +26,7 @@ import { useStudioStore } from '../store/studioStore';
 export const DesktopCloudSyncModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   const showToast = useStudioStore((s) => s.showToast);
   const filePath = useStudioStore((s) => s.filePath);
+  const fileIsExternal = useStudioStore((s) => s.fileIsExternal);
   const dirty = useStudioStore((s) => s.dirty);
   const guardUnsavedChanges = useStudioStore((s) => s.guardUnsavedChanges);
   const refreshFiles = useStudioStore((s) => s.refreshFiles);
@@ -533,7 +534,7 @@ export const DesktopCloudSyncModal: React.FC<{ onClose: () => void }> = ({ onClo
                   <RefreshCw size={13} className={syncBusy ? 'spin' : undefined} />
                   {syncBusy ? '双向同步中…' : '立即双向同步整个工作区'}
                 </button>
-                {filePath && (
+                {filePath && !fileIsExternal && (
                   <>
                     <button
                       type="button"
@@ -554,6 +555,11 @@ export const DesktopCloudSyncModal: React.FC<{ onClose: () => void }> = ({ onClo
                       <ArrowDownToLine size={13} /> 仅拉取当前谱面
                     </button>
                   </>
+                )}
+                {filePath && fileIsExternal && (
+                  <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                    当前为工作区外本地文件（仅原位保存，不参与云同步）
+                  </span>
                 )}
                 <button
                   type="button"

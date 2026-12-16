@@ -12,12 +12,14 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 	"tymp-studio/internal/app"
 	"tymp-studio/internal/converter"
 	"tymp-studio/internal/desktopwin"
 	"tymp-studio/internal/server"
+	"tymp-studio/internal/workspace"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
@@ -252,8 +254,8 @@ func (d *DesktopApp) PickOpenExternalTymp() (*app.FileReadResult, error) {
 	return d.svc.OpenExternalFile(ctx, picked)
 }
 
-// PickSaveAsExternalTymp saves the current score to any local `.tymp` path and binds the editor to that file.
-func (d *DesktopApp) PickSaveAsExternalTymp(defaultName, content string) (*app.FileReadResult, error) {
+// PickSaveAsExternalTymp saves the current score (and optional ProjectMeta JSON) to any local `.tymp` path.
+func (d *DesktopApp) PickSaveAsExternalTymp(defaultName, content, metaJSON string) (*app.FileReadResult, error) {
 	if defaultName == "" {
 		defaultName = "untitled.tymp"
 	}
@@ -271,9 +273,16 @@ func (d *DesktopApp) PickSaveAsExternalTymp(defaultName, content string) (*app.F
 	if dst == "" {
 		return nil, nil
 	}
+	var meta *workspace.ProjectMeta
+	if trimmed := strings.TrimSpace(metaJSON); trimmed != "" && trimmed != "null" {
+		var m workspace.ProjectMeta
+		if json.Unmarshal([]byte(trimmed), &m) == nil {
+			meta = &m
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	return d.svc.SaveAsExternalFile(ctx, dst, content, nil)
+	return d.svc.SaveAsExternalFile(ctx, dst, content, meta)
 }
 
 // GetInitialExternalFile returns and consumes the positional `.tymp` file passed via CLI / OS file association.

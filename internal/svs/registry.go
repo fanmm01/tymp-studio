@@ -58,9 +58,9 @@ func PresetVoicebanks() []VoicebankInfo {
 			ID:           "chiaki-diffsinger",
 			Name:         "CHiAKi 千亞紀",
 			Languages:    []string{"mandarin", "cantonese", "japanese", "english"},
-			ApproxSizeMB: 451,
-			Homepage:     "https://github.com/chiakic/chiaki-diffsinger",
-			DownloadURL:  "https://github.com/chiakic/chiaki-diffsinger/releases/latest/download/CHiAKi_DiffSinger.zip",
+			ApproxSizeMB: 430,
+			Homepage:     "https://huggingface.co/chiakic/chiaki-diffsinger",
+			DownloadURL:  "https://huggingface.co/chiakic/chiaki-diffsinger/resolve/main/Chiaki.zip",
 			License:      "OpenVPI DiffSinger · chiaki_vocoder (Apache-2.0) · 免费使用需署名",
 			Attribution:  "Vocals: CHiAKi (DiffSinger)",
 			Description:  "多语种（中文普通话/粤语/日语/英语等）高质量开源 DiffSinger 声库，内置 Apache-2.0 声码器。",
@@ -70,9 +70,9 @@ func PresetVoicebanks() []VoicebankInfo {
 			ID:           "qixuan-diffsinger",
 			Name:         "绮萱 Qixuan",
 			Languages:    []string{"mandarin"},
-			ApproxSizeMB: 220,
+			ApproxSizeMB: 401,
 			Homepage:     "https://github.com/yqzhishen/qixuan-diffsinger",
-			DownloadURL:  "https://github.com/yqzhishen/qixuan-diffsinger/releases/latest/download/Qixuan_DiffSinger.zip",
+			DownloadURL:  "https://github.com/yqzhishen/qixuan-diffsinger/releases/download/v2.7.0/Qixuan_v2.7.0_DiffSinger_OpenUtau.zip",
 			License:      "OpenVPI DiffSinger · 免费使用需署名 绮萱 Qixuan",
 			Attribution:  "Vocals: 绮萱 Qixuan (DiffSinger)",
 			Description:  "轻量化中文普通话清亮女声 DiffSinger 声库，适合流行与国风清唱试听。",
@@ -120,7 +120,7 @@ func InspectDir(dir string) (ready bool, sizeBytes int64, missingReason string) 
 		if strings.HasSuffix(nameLow, ".onnx") {
 			if strings.Contains(relLow, "vocoder") || strings.Contains(relLow, "hifigan") || strings.Contains(relLow, "nsf") {
 				hasVocoder = true
-			} else if strings.Contains(relLow, "acoustic") || (!strings.Contains(relLow, "dur") && !strings.Contains(relLow, "pitch") && !strings.Contains(relLow, "variance")) {
+			} else if strings.Contains(relLow, "acoustic") || (!strings.Contains(relLow, "dur") && !strings.Contains(relLow, "pitch") && !strings.Contains(relLow, "variance") && !strings.Contains(relLow, "linguistic") && !strings.Contains(relLow, "f0") && !strings.Contains(relLow, "spk")) {
 				hasAcoustic = true
 			}
 		}
@@ -160,7 +160,8 @@ func parseCharacterName(dir string) string {
 	return found
 }
 
-// ExtractZipSafe extracts a DiffSinger voicebank archive into dstDir with strict zip-slip and size guards.
+// ExtractZipSafe extracts a DiffSinger voicebank archive into dstDir using a temporary
+// staging directory so any zip-slip, I/O, or size-limit error never destroys an existing voicebank.
 func ExtractZipSafe(zipPath, dstDir string) error {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
@@ -171,13 +172,22 @@ func ExtractZipSafe(zipPath, dstDir string) error {
 	if len(zr.File) > MaxZipFiles {
 		return fmt.Errorf("声库压缩包内文件过多（>%d）", MaxZipFiles)
 	}
-	if err := os.RemoveAll(dstDir); err != nil {
+	parentDir := filepath.Dir(filepath.Clean(dstDir))
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+	stageDir, err := os.MkdirTemp(parentDir, ".staging-vb-*")
+	if err != nil {
 		return err
 	}
-	cleanRoot := filepath.Clean(dstDir) + string(os.PathSeparator)
+	cleanupStage := true
+	defer func() {
+		if cleanupStage {
+			_ = os.RemoveAll(stageDir)
+		}
+	}()
+
+	cleanRoot := filepath.Clean(stageDir) + string(os.PathSeparator)
 	var totalWritten int64
 
 	for _, f := range zr.File {
@@ -185,8 +195,8 @@ func ExtractZipSafe(zipPath, dstDir string) error {
 		if name == "" || strings.HasPrefix(name, string(os.PathSeparator)) || strings.Contains(name, "..") {
 			return fmt.Errorf("检测到非法压缩包路径（zip-slip 防护拦截）: %q", f.Name)
 		}
-		target := filepath.Clean(filepath.Join(dstDir, name))
-		if !strings.HasPrefix(target, cleanRoot) && target != filepath.Clean(dstDir) {
+		target := filepath.Clean(filepath.Join(stageDir, name))
+		if !strings.HasPrefix(target, cleanRoot) && target != filepath.Clean(stageDir) {
 			return fmt.Errorf("检测到压缩包路径越界: %q", f.Name)
 		}
 		if f.FileInfo().IsDir() {
@@ -219,9 +229,27 @@ func ExtractZipSafe(zipPath, dstDir string) error {
 		}
 		totalWritten += n
 		if totalWritten > MaxZipExtractBytes {
-			_ = os.RemoveAll(dstDir)
 			return errors.New("声库解压体积超过 1.6 GiB 安全上限")
 		}
+	}
+
+	// Atomically swap staging directory into dstDir (backup old copy in case Rename fails).
+	var backupDir string
+	if _, statErr := os.Stat(dstDir); statErr == nil {
+		backupDir = filepath.Join(parentDir, fmt.Sprintf(".old-vb-%d", time.Now().UnixNano()))
+		if err := os.Rename(dstDir, backupDir); err != nil {
+			return err
+		}
+	}
+	if err := os.Rename(stageDir, dstDir); err != nil {
+		if backupDir != "" {
+			_ = os.Rename(backupDir, dstDir)
+		}
+		return err
+	}
+	cleanupStage = false
+	if backupDir != "" {
+		_ = os.RemoveAll(backupDir)
 	}
 	return nil
 }

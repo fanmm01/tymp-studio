@@ -1170,6 +1170,9 @@ export function naturalize(
  *   `<3>`    -> `|g3`   (acciaccatura)
  *   `<32>`   -> `|g32`  (multi-note acciaccatura)
  *   `<3+'>`  -> `|g3+'` (accidental + octave grace)
+ *   `<#4>`   -> `|g4+`  (prefix accidental normalized to canonical suffix)
+ *   `<b7>`   -> `|g7-`  (prefix flat normalized to canonical suffix)
+ *   `<3#4>`  -> `|g34+` (mid-sequence prefix accidental attaches to following note)
  *   `<=3>`   -> `|ga3`  (appoggiatura)
  *   `</21>`  -> `|gp21` (after-grace)
  */
@@ -1185,9 +1188,54 @@ export function parseGraceCaptureInput(body: string): string | null {
     prefix = '|gp';
     rest = rest.slice(1).trim();
   }
-  if (!rest || !/[1-7]/.test(rest)) return null;
-  if (!/^[1-7+\-~'.*#b]+$/.test(rest)) return null;
-  return prefix + rest;
+  if (!rest || !/^[1-8+\-~'.*#b]+$/.test(rest)) return null;
+
+  const normAcc = (s: string): string =>
+    s.replace(/#/g, '+').replace(/b/g, '-');
+
+  let i = 0;
+  const out: string[] = [];
+  while (i < rest.length) {
+    // Optional prefix accidentals before a degree digit (e.g. #4, b7, ##4, ~4, +4, -7)
+    let leadAcc = '';
+    while (i < rest.length && (rest[i] === '#' || rest[i] === 'b' || rest[i] === '+' || rest[i] === '-' || rest[i] === '~')) {
+      leadAcc += rest[i++];
+    }
+    if (i >= rest.length || rest[i] < '1' || rest[i] > '8') {
+      // Dangling accidental or non-digit with no target degree
+      return null;
+    }
+    const deg = rest[i++];
+    let trailAcc = '';
+    let trailOct = '';
+    while (i < rest.length) {
+      const ch = rest[i];
+      if (ch === '\'' || ch === '.' || ch === '*') {
+        trailOct += ch;
+        i++;
+        continue;
+      }
+      if (ch === '+' || ch === '-' || ch === '~') {
+        trailAcc += ch;
+        i++;
+        continue;
+      }
+      if (ch === '#' || ch === 'b') {
+        // If `#`/`b` starts a prefix accidental run directly before the next degree digit (e.g. `3#4`, `3b7`, `3##4`),
+        // leave it for the next token; otherwise treat as trailing accidental on the current note (e.g. `4#`).
+        let j = i;
+        while (j < rest.length && (rest[j] === '#' || rest[j] === 'b')) j++;
+        if (j < rest.length && rest[j] >= '1' && rest[j] <= '8') break;
+        trailAcc += ch;
+        i++;
+        continue;
+      }
+      break;
+    }
+    out.push(deg + normAcc(leadAcc) + normAcc(trailAcc) + trailOct);
+  }
+  if (out.length === 0 || out.length > 8) return null;
+  return prefix + out.join('');
 }
 
 /**

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import type { LyricAction } from '../canvas/gridActionBus';
 import { getVisualViewportBounds } from '../hooks/useViewportMode';
 
 export interface LyricPillState {
@@ -7,6 +8,7 @@ export interface LyricPillState {
   targetCol: number;
   initialText: string;
   initialRuby?: string;
+  initialRubyStorage?: 'inline' | 'sidecar';
   x: number;
   y: number;
   hasLeadingGap: boolean;
@@ -96,6 +98,7 @@ interface Props {
     rubyInfo?: { ruby: string; storage: 'inline' | 'sidecar' }
   ) => void;
   onClose: () => void;
+  actionRef?: React.MutableRefObject<((action: LyricAction) => void) | null>;
 }
 
 export const LyricPill: React.FC<Props> = ({
@@ -105,26 +108,31 @@ export const LyricPill: React.FC<Props> = ({
   onChangeGapStrategy,
   onCommit,
   onClose,
+  actionRef,
 }) => {
   const parsedInit = useMemo(() => stripInlineRuby(pill.initialText), [pill.initialText]);
   const [val, setVal] = useState(parsedInit.base);
   const [ruby, setRuby] = useState(pill.initialRuby ?? parsedInit.ruby);
-  const [rubyStorage, setRubyStorage] = useState<'inline' | 'sidecar'>('inline');
+  const [rubyStorage, setRubyStorage] = useState<'inline' | 'sidecar'>(pill.initialRubyStorage ?? 'inline');
   const [showRubyRow, setShowRubyRow] = useState(Boolean(pill.initialRuby || parsedInit.ruby));
   const composingRef = useRef(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const rubyInputRef = useRef<HTMLInputElement>(null);
+  const activeFieldRef = useRef<'lyric' | 'ruby'>('lyric');
 
   useEffect(() => {
     const p = stripInlineRuby(pill.initialText);
     setVal(p.base);
     setRuby(pill.initialRuby ?? p.ruby);
+    setRubyStorage(pill.initialRubyStorage ?? 'inline');
     setShowRubyRow(Boolean(pill.initialRuby || p.ruby));
+    activeFieldRef.current = 'lyric';
     const id = requestAnimationFrame(() => {
       inputRef.current?.focus();
       inputRef.current?.select();
     });
     return () => cancelAnimationFrame(id);
-  }, [pill.voiceLine, pill.targetSlot, pill.initialText, pill.initialRuby]);
+  }, [pill.voiceLine, pill.targetSlot, pill.initialText, pill.initialRuby, pill.initialRubyStorage]);
 
   const firstHanzi = useMemo(() => {
     for (const ch of val) {
@@ -144,6 +152,66 @@ export const LyricPill: React.FC<Props> = ({
     const outText = rubyStorage === 'inline' && cleanRuby ? combineLyricWithRuby(trimmed, cleanRuby) : trimmed;
     onCommit(outText, mode, advance, { ruby: cleanRuby, storage: rubyStorage });
   };
+
+  useEffect(() => {
+    if (!actionRef) return;
+    actionRef.current = (action: LyricAction) => {
+      if (action.kind === 'commit') {
+        doCommit('overwrite', 0);
+        return;
+      }
+      if (action.kind === 'cancel') {
+        onClose();
+        return;
+      }
+      if (action.kind === 'insert_ruby') {
+        setShowRubyRow(true);
+        activeFieldRef.current = 'ruby';
+        requestAnimationFrame(() => {
+          const el = rubyInputRef.current;
+          if (el) {
+            el.focus();
+            const len = el.value.length;
+            try { el.setSelectionRange(len, len); } catch { /* ignore */ }
+          }
+        });
+        return;
+      }
+      const isRuby = activeFieldRef.current === 'ruby' && showRubyRow;
+      const el = isRuby ? rubyInputRef.current : inputRef.current;
+      const curStr = el ? el.value : isRuby ? ruby : val;
+      const start = el?.selectionStart ?? curStr.length;
+      const end = el?.selectionEnd ?? start;
+      let nextStr = curStr;
+      let nextPos = start;
+      if (action.kind === 'insert_text') {
+        nextStr = curStr.slice(0, start) + action.text + curStr.slice(end);
+        nextPos = start + action.text.length;
+      } else if (action.kind === 'backspace') {
+        if (end > start) {
+          nextStr = curStr.slice(0, start) + curStr.slice(end);
+          nextPos = start;
+        } else if (start > 0) {
+          nextStr = curStr.slice(0, start - 1) + curStr.slice(end);
+          nextPos = start - 1;
+        }
+      } else if (action.kind === 'move_caret') {
+        nextPos = Math.max(0, Math.min(curStr.length, start + action.delta));
+      }
+      if (isRuby) setRuby(nextStr);
+      else setVal(nextStr);
+      requestAnimationFrame(() => {
+        const target = isRuby ? rubyInputRef.current : inputRef.current;
+        if (target) {
+          target.focus();
+          try { target.setSelectionRange(nextPos, nextPos); } catch { /* ignore */ }
+        }
+      });
+    };
+    return () => {
+      if (actionRef) actionRef.current = null;
+    };
+  });
 
   const posX = livePos ? livePos.x : pill.x;
   const posY = livePos ? livePos.y : pill.y;
@@ -178,6 +246,7 @@ export const LyricPill: React.FC<Props> = ({
           value={val}
           placeholder="输入歌词 / -"
           style={{ flex: 1, minWidth: 90 }}
+          onFocus={() => { activeFieldRef.current = 'lyric'; }}
           onChange={(e) => setVal(e.target.value)}
           onCompositionStart={() => {
             composingRef.current = true;
@@ -270,9 +339,11 @@ export const LyricPill: React.FC<Props> = ({
             <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
               <span style={{ fontSize: 10.5, color: 'var(--text-muted)', flexShrink: 0 }}>读音</span>
               <input
+                ref={rubyInputRef}
                 value={ruby}
                 placeholder="如 cháng / hang2 / yue:fut3 / p:t u i"
                 style={{ flex: 1, fontSize: 11, height: 22, fontFamily: 'var(--font-mono)' }}
+                onFocus={() => { activeFieldRef.current = 'ruby'; }}
                 onChange={(e) => setRuby(e.target.value)}
                 onKeyDown={(e) => {
                   e.stopPropagation();

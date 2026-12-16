@@ -161,3 +161,116 @@ func TestV150_DesktopBridgeDirResolution(t *testing.T) {
 		t.Fatalf("expected explicit override, got %q", expGot)
 	}
 }
+
+func TestV151_SV2BridgeReviewRegressions(t *testing.T) {
+	// P1-18: ScanPolyphones must STILL warn when Ruby is set without Phonemes, and skip only when Phonemes != ""
+	t.Run("P1-18 ScanPolyphones ruby without phonemes", func(t *testing.T) {
+		pl := &Payload{
+			Tracks: []PayloadTrack{{
+				VoiceIndex: 0,
+				Name:       "Lead",
+				Notes: []PayloadNote{
+					{Onset: 0, Duration: 705600000, Pitch: 60, Lyrics: "长", Ruby: "cháng", Phonemes: ""},
+					{Onset: 705600000, Duration: 705600000, Pitch: 62, Lyrics: "行", Ruby: "p:x i N", Phonemes: "x i N"},
+				},
+			}},
+		}
+		hints := ScanPolyphones(pl)
+		if len(hints) != 1 || hints[0].Lyric != "长" {
+			t.Fatalf("expected 1 polyphone warning for '长' (no phonemes), got %+v", hints)
+		}
+	})
+
+	// P1-17: ConfirmPush timeout removes req_<id>.json and releases lock
+	t.Run("P1-17 timeout removes stale req file", func(t *testing.T) {
+		dir := t.TempDir()
+		now := float64(time.Now().Unix())
+		hb := fmt.Sprintf(`{"alive":true,"enabled":true,"allow_eval":true,"instance_id":"sv2-to","timestamp":%.0f}`, now)
+		_ = os.WriteFile(filepath.Join(dir, "hb_sv2-to.json"), []byte(hb), 0o644)
+
+		bc := NewBridgeClient(dir, nil)
+		plan := &PushPlan{
+			ConfirmToken:  "tok_timeout",
+			InstanceID:    "sv2-to",
+			TotalNotes:    1,
+			expTime:       time.Now().Add(time.Minute),
+			TrackMappings: []TrackMapping{{SourceVoiceIndex: 0, SourceName: "Lead", TargetTrackIndex: 1, NoteCount: 1}},
+			payload: &Payload{
+				Meters: []PayloadMeter{{Index: 0, Numerator: 4, Denominator: 4}},
+				Tempos: []PayloadTempo{{Position: 0, BPM: 120}},
+				Tracks: []PayloadTrack{{VoiceIndex: 0, Name: "Lead", Notes: []PayloadNote{{Onset: 0, Duration: 705600000, Pitch: 60, Lyrics: "a"}}}},
+			},
+		}
+		bc.mu.Lock()
+		bc.pending[plan.ConfirmToken] = plan
+		bc.mu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		if _, err := bc.ConfirmPush(ctx, plan.ConfirmToken); err == nil {
+			t.Fatalf("expected timeout error from ConfirmPush")
+		}
+		if _, err := os.Stat(filepath.Join(dir, "req_sv2-to.json")); !os.IsNotExist(err) {
+			t.Fatalf("expected stale req_sv2-to.json to be removed on timeout")
+		}
+		if _, err := os.Stat(filepath.Join(dir, "lock_sv2-to.lock")); !os.IsNotExist(err) {
+			t.Fatalf("expected lock_sv2-to.lock to be released on timeout")
+		}
+	})
+
+	// P2-11: Heartbeat in <dir>/runtime/ subdirectory dispatches req/res in the exact same runtime/ directory
+	t.Run("P2-11 runtime subdirectory discovery and push", func(t *testing.T) {
+		dir := t.TempDir()
+		rtDir := filepath.Join(dir, "runtime")
+		_ = os.MkdirAll(rtDir, 0o755)
+		now := float64(time.Now().Unix())
+		hb := fmt.Sprintf(`{"alive":true,"enabled":true,"allow_eval":true,"instance_id":"sv2-rt","timestamp":%.0f}`, now)
+		_ = os.WriteFile(filepath.Join(rtDir, "hb_sv2-rt.json"), []byte(hb), 0o644)
+
+		bc := NewBridgeClient(dir, nil)
+		insts, err := bc.ListInstances()
+		if err != nil || len(insts) != 1 || insts[0].InstanceID != "sv2-rt" || !insts[0].Online {
+			t.Fatalf("expected runtime subdir instance discovered online, got %+v err=%v", insts, err)
+		}
+
+		plan := &PushPlan{
+			ConfirmToken:  "tok_rt",
+			InstanceID:    "sv2-rt",
+			TotalNotes:    1,
+			expTime:       time.Now().Add(time.Minute),
+			TrackMappings: []TrackMapping{{SourceVoiceIndex: 0, SourceName: "Lead", TargetTrackIndex: 1, NoteCount: 1}},
+			payload: &Payload{
+				Meters: []PayloadMeter{{Index: 0, Numerator: 4, Denominator: 4}},
+				Tempos: []PayloadTempo{{Position: 0, BPM: 120}},
+				Tracks: []PayloadTrack{{VoiceIndex: 0, Name: "Lead", Notes: []PayloadNote{{Onset: 0, Duration: 705600000, Pitch: 60, Lyrics: "a"}}}},
+			},
+		}
+		bc.mu.Lock()
+		bc.pending[plan.ConfirmToken] = plan
+		bc.mu.Unlock()
+
+		reqPath := filepath.Join(rtDir, "req_sv2-rt.json")
+		resPath := filepath.Join(rtDir, "res_sv2-rt.json")
+		go func() {
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				raw, err := os.ReadFile(reqPath)
+				if err != nil || len(raw) == 0 {
+					time.Sleep(20 * time.Millisecond)
+					continue
+				}
+				var req struct{ ID string `json:"id"` }
+				if json.Unmarshal(raw, &req) == nil && req.ID != "" {
+					respBytes, _ := json.Marshal(map[string]any{"id": req.ID, "instance_id": "sv2-rt", "ok": true})
+					_ = os.WriteFile(resPath, respBytes, 0o644)
+					return
+				}
+			}
+		}()
+
+		res, err := bc.ConfirmPush(context.Background(), plan.ConfirmToken)
+		if err != nil || !res.OK {
+			t.Fatalf("runtime subdir ConfirmPush failed: res=%+v err=%v", res, err)
+		}
+	})
+}

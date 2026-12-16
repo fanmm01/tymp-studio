@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Download, ExternalLink, Mic2, RefreshCw, Trash2, Upload, Volume2, X } from 'lucide-react';
-import { svsApi } from '../api/client';
+import { engineController, isWailsDesktop, svsApi } from '../api/client';
+import { audioEngine } from '../audio/AudioEngine';
 import type { SvsStatus } from '../api/types';
 import { useStudioStore } from '../store/studioStore';
 
@@ -51,6 +52,7 @@ export const VocalSynthModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
 
   const vocalVoices = (ast?.voices ?? []).filter((v) => !v.isEmpty && (v.isMelody || v.isHarmony || v.lyricLines.length > 0));
   const installedVbs = (status?.voicebanks ?? []).filter((vb) => vb.installed && vb.ready);
+  const isOfflineMode = !isWailsDesktop() && engineController.getMode() === 'offline';
 
   const handleInstallPreset = async (id: string, name: string) => {
     setBusyId(id);
@@ -71,6 +73,7 @@ export const VocalSynthModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
     setErr('');
     try {
       const res = await svsApi.importZip(file);
+      audioEngine.clearSvsCache();
       showToast(`已导入声库: ${res.voicebank.name}`, 'success');
       await refresh(true);
     } catch (e) {
@@ -83,8 +86,10 @@ export const VocalSynthModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
   const handleDeleteVb = async (id: string, name: string) => {
     if (!confirm(`确定删除已下载的声库「${name}」？`)) return;
     setBusyId(id);
+    setErr('');
     try {
       await svsApi.deleteVoicebank(id);
+      audioEngine.clearSvsCache();
       showToast(`已删除声库 ${name}`, 'info');
       await refresh(false);
     } catch (e) {
@@ -140,9 +145,9 @@ export const VocalSynthModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
                 </button>
                 <button
                   className="btn btn-sm btn-ghost-border"
-                  disabled={busyId === 'import'}
+                  disabled={busyId === 'import' || isOfflineMode}
                   onClick={() => zipInputRef.current?.click()}
-                  title="导入任意 OpenUtau DiffSinger .zip 声库"
+                  title={isOfflineMode ? '纯离线模式不可上传声库，请先连接桌面/远程服务端' : '导入任意 OpenUtau DiffSinger .zip 声库'}
                 >
                   <Upload size={12} /> 导入本地 .zip
                 </button>
@@ -171,14 +176,20 @@ export const VocalSynthModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
                 <span>
                   乐句缓存：{status.cacheCount} 条（{formatBytes(status.cacheBytes)} / {formatBytes(status.maxCacheBytes)}）
                 </span>
-                {status.cacheCount > 0 && (
+                {status.cacheCount > 0 && !isOfflineMode && (
                   <button
                     className="btn btn-sm btn-ghost-border"
                     style={{ height: 22, fontSize: 10.5 }}
                     onClick={async () => {
-                      await svsApi.clearCache();
-                      showToast('已清空歌声乐句 WAV 缓存', 'info');
-                      await refresh(false);
+                      setErr('');
+                      try {
+                        await svsApi.clearCache();
+                        audioEngine.clearSvsCache();
+                        showToast('已清空歌声乐句 WAV 缓存', 'info');
+                        await refresh(false);
+                      } catch (e) {
+                        setErr(e instanceof Error ? e.message : String(e));
+                      }
                     }}
                   >
                     清空缓存
@@ -214,7 +225,7 @@ export const VocalSynthModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
               {vocalVoices.map((v) => {
                 const key = String(v.index);
                 const eng = meta.vocalEngineByVoice?.[key] ?? 'instrument';
-                const singer = meta.vocalSingerByVoice?.[key] ?? (installedVbs[0]?.id ?? 'chiaki-diffsinger');
+                const singer = meta.vocalSingerByVoice?.[key] ?? (installedVbs[0]?.id ?? status?.voicebanks?.[0]?.id ?? '');
                 const vLabel = v.isMelody ? '主唱 Melody' : v.isHarmony ? `和声 ${v.id}` : v.nameZh || v.id;
                 return (
                   <div
@@ -316,7 +327,7 @@ export const VocalSynthModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
                     {!vb.installed && vb.preset && (
                       <button
                         className="btn btn-sm btn-primary"
-                        disabled={busyId === vb.id}
+                        disabled={busyId === vb.id || isOfflineMode}
                         onClick={() => void handleInstallPreset(vb.id, vb.name)}
                       >
                         <Download size={12} /> 下载 (~{vb.approxSizeMb || 250} MB)
@@ -326,7 +337,7 @@ export const VocalSynthModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
                       <button
                         className="btn btn-sm btn-ghost-border"
                         style={{ color: 'var(--danger)' }}
-                        disabled={busyId === vb.id}
+                        disabled={busyId === vb.id || isOfflineMode}
                         onClick={() => void handleDeleteVb(vb.id, vb.name)}
                       >
                         <Trash2 size={12} /> 删除

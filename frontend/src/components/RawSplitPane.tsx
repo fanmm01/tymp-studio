@@ -32,7 +32,7 @@ export const RawSplitPane: React.FC<RawSplitPaneProps> = ({
     const val = el.value;
     const selStart = el.selectionStart;
     const selEnd = el.selectionEnd;
-    const lineStart = val.lastIndexOf('\n', Math.max(0, selStart - 1)) + 1;
+    const lineStart = selStart === 0 ? 0 : val.lastIndexOf('\n', selStart - 1) + 1;
     const endNl = val.indexOf('\n', selEnd);
     const lineEnd = endNl < 0 ? val.length : endNl;
     const block = val.slice(lineStart, lineEnd).split('\n');

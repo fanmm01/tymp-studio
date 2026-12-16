@@ -80,9 +80,11 @@ type AstVoice struct {
 }
 
 type AstGraceNote struct {
-	Degree int `json:"degree"`
-	Midi   int `json:"midi"`
-	Octave int `json:"octave"`
+	Degree int    `json:"degree"`
+	Step   string `json:"step"`
+	Alter  int    `json:"alter"`
+	Midi   int    `json:"midi"`
+	Octave int    `json:"octave"`
 }
 
 type AstNote struct {
@@ -412,13 +414,30 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 		pageH      = 1123.0
 		marginL    = 52.0
 		marginR    = 38.0
-		marginTop  = 44.0
-		marginBot  = 46.0
-		labelW     = 58.0
-		staffH     = 56.0
-		chordRowH  = 18.0
-		sysGap     = 26.0
+		marginTop = 44.0
+		marginBot = 46.0
+		labelW    = 58.0
+		chordRowH = 18.0
+		sysGap    = 26.0
 	)
+	hasAnyRuby := false
+	if opts.ShowLyrics {
+		for _, v := range voices {
+			for _, nt := range v.Notes {
+				if nt.LyricRuby != "" {
+					hasAnyRuby = true
+					break
+				}
+			}
+			if hasAnyRuby {
+				break
+			}
+		}
+	}
+	staffH := 56.0
+	if hasAnyRuby {
+		staffH = 66.0
+	}
 	contentW := pageW - marginL - marginR - labelW
 	sysH := float64(len(voices))*staffH + sysGap
 	if opts.ShowChords {
@@ -461,16 +480,19 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 		beats       int
 		beatType    int
 		showTimeSig bool
+		showKeySig  bool
+		keyText     string
 	}
 	spans := make([]measureSpan, totalMeasures)
 	{
 		curCol := workSegs[0].StartCol
 		si := 0
 		prevB, prevBT := workSegs[0].Beats, workSegs[0].BeatType
+		prevF, prevMin := workSegs[0].Fifths, workSegs[0].IsMinor
 		for m := 0; m < totalMeasures; m++ {
 			for si+1 < len(workSegs) && workSegs[si+1].MeasureBase <= m {
 				si++
-				if workSegs[si].StartCol > curCol {
+				if workSegs[si].StartCol > curCol && (workSegs[si].Beats != prevB || workSegs[si].BeatType != prevBT) {
 					curCol = workSegs[si].StartCol
 				}
 			}
@@ -480,10 +502,13 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 				mc = 16
 			}
 			endC := curCol + mc
-			if si+1 < len(workSegs) && workSegs[si+1].MeasureBase == m+1 && workSegs[si+1].StartCol > curCol && workSegs[si+1].StartCol < endC {
+			if si+1 < len(workSegs) && workSegs[si+1].MeasureBase == m+1 &&
+				(workSegs[si+1].Beats != curSeg.Beats || workSegs[si+1].BeatType != curSeg.BeatType) &&
+				workSegs[si+1].StartCol > curCol && workSegs[si+1].StartCol < endC {
 				endC = workSegs[si+1].StartCol
 			}
 			changed := m > 0 && (curSeg.Beats != prevB || curSeg.BeatType != prevBT)
+			keyChanged := m > 0 && (curSeg.Fifths != prevF || curSeg.IsMinor != prevMin)
 			spans[m] = measureSpan{
 				startCol:    curCol,
 				endCol:      endC,
@@ -491,8 +516,11 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 				beats:       curSeg.Beats,
 				beatType:    curSeg.BeatType,
 				showTimeSig: changed,
+				showKeySig:  keyChanged,
+				keyText:     keyLabel(curSeg.Fifths, curSeg.IsMinor),
 			}
 			prevB, prevBT = curSeg.Beats, curSeg.BeatType
+			prevF, prevMin = curSeg.Fifths, curSeg.IsMinor
 			curCol = endC
 		}
 	}
@@ -597,10 +625,21 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 				} else {
 					cur.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" class="jp-bar"/>`, bx, vy+7, bx, vy+27))
 				}
-				if m < mEnd && spans[m].showTimeSig && vi == 0 {
-					// Stacked inline time-signature badge right above the staff at meter change barline
-					cur.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="21" height="12" rx="2.5" fill="#eef2ff" stroke="#6366f1" stroke-width="0.6"/>`, bx+1.5, vy-7.5))
-					cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" font-size="8" font-weight="700" fill="#4338ca">%d/%d</text>`, bx+12, vy+1.5, spans[m].beats, spans[m].beatType))
+				if m < mEnd && vi == 0 {
+					badgeX := bx + 1.5
+					if spans[m].showTimeSig {
+						cur.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="21" height="12" rx="2.5" fill="#eef2ff" stroke="#6366f1" stroke-width="0.6"/>`, badgeX, vy-7.5))
+						cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" font-size="8" font-weight="700" fill="#4338ca">%d/%d</text>`, badgeX+10.5, vy+1.5, spans[m].beats, spans[m].beatType))
+						badgeX += 23
+					}
+					if spans[m].showKeySig {
+						kw := float64(len([]rune(spans[m].keyText)))*6.5 + 6.0
+						if kw < 24.0 {
+							kw = 24.0
+						}
+						cur.WriteString(fmt.Sprintf(`<rect x="%.1f" y="%.1f" width="%.1f" height="12" rx="2.5" fill="#ecfdf5" stroke="#10b981" stroke-width="0.6"/>`, badgeX, vy-7.5, kw))
+						cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" font-size="8" font-weight="700" fill="#047857">%s</text>`, badgeX+kw/2, vy+1.5, escXML(spans[m].keyText)))
+					}
 				}
 			}
 
@@ -806,15 +845,33 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 					cur.WriteString(fmt.Sprintf(`<path d="M %.1f %.1f Q %.1f %.1f %.1f %.1f" class="jp-tie"/>`,
 						nx+3, noteY-12, (nx+tx2)/2, noteY-19, tx2-2, noteY-12))
 				}
-				// Grace notes (v1.5.0)
+				// Grace notes (v1.5.0; convert absolute degree=300 to movable-do)
 				if len(nt.Graces) > 0 && sp.startColF >= float64(cLo)-1e-6 {
 					var gb strings.Builder
 					for _, g := range nt.Graces {
-						deg := g.Degree
-						if deg <= 0 {
-							deg = 1
+						gStep := g.Step
+						if gStep == "" {
+							gStep = "C"
 						}
-						gb.WriteString(fmt.Sprintf("%d", deg))
+						gSI := stepIdx(gStep)
+						mDeg := g.Degree
+						if mDeg < 1 || mDeg > 8 {
+							mDeg = (((gSI - curRootSI) % 7) + 7)%7 + 1
+						}
+						if g.Step != "" {
+							diff := g.Alter - keyRootAlter(curSeg.Fifths, gStep[0])
+							switch {
+							case diff == 1:
+								gb.WriteString("♯")
+							case diff == -1:
+								gb.WriteString("♭")
+							case diff >= 2:
+								gb.WriteString("𝄪")
+							case diff <= -2:
+								gb.WriteString("𝄫")
+							}
+						}
+						gb.WriteString(fmt.Sprintf("%d", mDeg))
 					}
 					gx := nx - 11.5
 					if nt.GraceKind == "after" {
@@ -833,7 +890,9 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 					for _, o := range nt.Ornaments {
 						switch o {
 						case "trill":
-							if nt.TrillAlter > 0 {
+							if nt.TrillAlter == 2 {
+								obs = append(obs, "tr♮")
+							} else if nt.TrillAlter > 0 {
 								obs = append(obs, "tr♯")
 							} else if nt.TrillAlter < 0 {
 								obs = append(obs, "tr♭")
@@ -848,7 +907,7 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 							obs = append(obs, "∽")
 						case "inverted-turn":
 							obs = append(obs, "∽̵")
-						case "arpeggio":
+						case "arpeggio", "arpeggio-up":
 							obs = append(obs, "𝆃")
 						case "arpeggio-down":
 							obs = append(obs, "↓𝆃")
@@ -879,15 +938,17 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 						lyr = "—"
 					}
 					if lyr != "" {
+						rubyY := noteY + 21
+						lyrY := noteY + 25
+						if hasAnyRuby {
+							lyrY = noteY + 32
+						}
 						if nt.LyricRuby != "" {
 							cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" font-size="7.5" fill="#4b5563">%s</text>`,
-								nx, noteY+21, escXML(nt.LyricRuby)))
-							cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="jp-lyr">%s</text>`,
-								nx, noteY+31, escXML(lyr)))
-						} else {
-							cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="jp-lyr">%s</text>`,
-								nx, noteY+25, escXML(lyr)))
+								nx, rubyY, escXML(nt.LyricRuby)))
 						}
+						cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="jp-lyr">%s</text>`,
+							nx, lyrY, escXML(lyr)))
 					}
 				}
 			}

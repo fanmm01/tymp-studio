@@ -1,4 +1,4 @@
-import type { AstNote, AstResponse, AstVoice, MixerChannel, SvsPhraseNote } from '../api/types';
+import type { AstNote, AstResponse, AstVoice, LyricPronunciation, MixerChannel, SvsPhraseNote } from '../api/types';
 import { getBeatMetrics } from '../editor/beatNavigation';
 import { scheduleFormantVocalNote } from './FormantVocalSynth';
 import {
@@ -346,8 +346,76 @@ function getDynamicVel(ast: AstResponse, voice: AstVoice, col: number): number {
   return Math.max(20, Math.min(122, base));
 }
 
-export function extractNotes(ast: AstResponse, colToSec: (col: number) => number, workIdx = 0): ScheduledNote[] {
+const STEP_NAMES = ['C', 'D', 'E', 'F', 'G', 'A', 'B'] as const;
+const STEP_SEMITONES: Record<string, number> = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+const SHARP_ORDER = 'FCGDAEB';
+const FLAT_ORDER = 'BEADGCF';
+
+function getActiveKeyFifths(ast: AstResponse, workIdx: number, col: number): number {
+  let fifths = 0;
+  for (const seg of ast.timeSegs ?? []) {
+    if (seg.work !== workIdx) continue;
+    if (seg.startCol <= col) fifths = seg.fifths ?? 0;
+  }
+  return fifths;
+}
+
+function diatonicAlterForStep(fifths: number, step: string): number {
+  if (fifths > 0) {
+    for (let i = 0; i < fifths && i < 7; i++) {
+      if (SHARP_ORDER[i] === step) return 1;
+    }
+  } else if (fifths < 0) {
+    for (let i = 0; i < -fifths && i < 7; i++) {
+      if (FLAT_ORDER[i] === step) return -1;
+    }
+  }
+  return 0;
+}
+
+function computeDiatonicNeighborSemi(
+  midi: number,
+  step: string | undefined,
+  fifths: number,
+  dir: 1 | -1,
+  trillAlter?: number
+): number {
+  const s = (step ?? '').toUpperCase();
+  const curIdx = STEP_NAMES.indexOf(s as (typeof STEP_NAMES)[number]);
+  if (curIdx < 0) {
+    if (dir > 0 && trillAlter === 1) return 2;
+    if (dir > 0 && trillAlter === -1) return 1;
+    return 2;
+  }
+  const nxtIdx = (curIdx + dir + 7) % 7;
+  const nxtStep = STEP_NAMES[nxtIdx];
+  const curBase = STEP_SEMITONES[s];
+  const nxtBase = STEP_SEMITONES[nxtStep];
+  const rawDelta = dir > 0 ? (nxtBase - curBase + 12) % 12 : (curBase - nxtBase + 12) % 12;
+  const curAlter = (((midi % 12) - curBase + 18) % 12) - 6;
+  let nxtAlter = diatonicAlterForStep(fifths, nxtStep);
+  if (dir > 0 && trillAlter !== undefined && trillAlter !== 0) {
+    nxtAlter = trillAlter === 2 ? 0 : trillAlter; // 2 = explicit natural (`|tr~`)
+  }
+  const semi = dir > 0 ? rawDelta + nxtAlter - curAlter : rawDelta + curAlter - nxtAlter;
+  return Math.max(1, Math.min(3, semi));
+}
+
+export function extractNotes(
+  ast: AstResponse,
+  colToSec: (col: number) => number,
+  workIdx = 0,
+  pronunciations?: readonly LyricPronunciation[]
+): ScheduledNote[] {
   const out: ScheduledNote[] = [];
+  const rubyByLineSlot = new Map<string, string>();
+  if (pronunciations) {
+    for (const p of pronunciations) {
+      if (p.ruby && p.ruby.trim()) {
+        rubyByLineSlot.set(`${p.voiceLine}:${p.slot}`, p.ruby.trim());
+      }
+    }
+  }
 
   for (const v of ast.voices ?? []) {
     if (v.isEmpty || v.workIdx !== workIdx) continue;
@@ -384,12 +452,20 @@ export function extractNotes(ast: AstResponse, colToSec: (col: number) => number
           if (prev.midi === midi && prev.tieStart && Math.abs(sp.startTick60 - prev.endTick60) <= 0.25) {
             prev.endTick60 = sp.endTick60;
             prev.tieStart = n.tieStart;
+            if (n.graceKind === 'after' && n.graces?.length) {
+              prev.graceKind = n.graceKind;
+              prev.graces = n.graces;
+            }
             combined = true;
             break;
           }
         }
       }
       if (!combined) {
+        const resolvedRuby =
+          (n.lyricRuby && n.lyricRuby.trim()) ||
+          (n.lyricSlot >= 0 ? rubyByLineSlot.get(`${v.line}:${n.lyricSlot}`) : undefined) ||
+          undefined;
         merged.push({
           col: n.col,
           startTick60: sp.startTick60,
@@ -402,7 +478,7 @@ export function extractNotes(ast: AstResponse, colToSec: (col: number) => number
           trillAlter: n.trillAlter,
           step: n.step,
           lyric: n.lyric ?? undefined,
-          lyricRuby: n.lyricRuby ?? undefined,
+          lyricRuby: resolvedRuby,
         });
       }
     }
@@ -418,7 +494,7 @@ export function extractNotes(ast: AstResponse, colToSec: (col: number) => number
     const arpOffsetMap = new Map<MergedSpan, number>();
     for (const grp of arpGroups.values()) {
       if (grp.length <= 1) continue;
-      const hasUp = grp.some((x) => x.ornaments?.includes('arpeggio'));
+      const hasUp = grp.some((x) => x.ornaments?.includes('arpeggio') || x.ornaments?.includes('arpeggio-up'));
       const hasDown = grp.some((x) => x.ornaments?.includes('arpeggio-down'));
       if (hasUp || hasDown) {
         const sorted = [...grp].sort((a, b) => (hasDown ? b.midi - a.midi : a.midi - b.midi));
@@ -442,7 +518,8 @@ export function extractNotes(ast: AstResponse, colToSec: (col: number) => number
       });
     };
 
-    for (const ms of merged) {
+    for (let mi = 0; mi < merged.length; mi++) {
+      const ms = merged[mi];
       const startCol = ms.startTick60 / TICK60_PER_COL;
       const endCol = ms.endTick60 / TICK60_PER_COL;
       let startSec = colToSec(startCol) + (arpOffsetMap.get(ms) ?? 0);
@@ -495,31 +572,33 @@ export function extractNotes(ast: AstResponse, colToSec: (col: number) => number
       }
 
       const dur = Math.max(0.025, endSec - startSec);
-      const upperSemi =
-        ms.trillAlter && ms.trillAlter > 0
-          ? 2
-          : ms.trillAlter && ms.trillAlter < 0
-          ? 1
-          : ms.step === 'E' || ms.step === 'B'
-          ? 1
-          : 2;
-      const lowerSemi = ms.step === 'C' || ms.step === 'F' ? 1 : 2;
+      const fifths = getActiveKeyFifths(ast, workIdx, ms.col);
+      const upperSemi = computeDiatonicNeighborSemi(ms.midi, ms.step, fifths, 1, ms.trillAlter);
+      const lowerSemi = computeDiatonicNeighborSemi(ms.midi, ms.step, fifths, -1);
 
-      // 2. Melodic ornaments (trill / mordent / turn)
+      // 2. Melodic ornaments (trill / mordent / turn / glissando) — always preserve lyric & ruby on first sub-note!
       if (!isPerc && orns.includes('trill') && dur >= 0.14) {
         const stepSec = Math.max(0.055, Math.min(0.085, dur / 4));
         let t = startSec;
         let toggle = 0;
         while (t < endSec - 0.02) {
           const nxt = Math.min(endSec, t + stepSec);
-          pushNote(t, nxt - 0.005, ms.col, toggle % 2 === 0 ? ms.midi : ms.midi + upperSemi, vel * (toggle === 0 ? 1 : 0.9));
+          pushNote(
+            t,
+            nxt - 0.005,
+            ms.col,
+            toggle % 2 === 0 ? ms.midi : ms.midi + upperSemi,
+            vel * (toggle === 0 ? 1 : 0.9),
+            toggle === 0 ? ms.lyric : undefined,
+            toggle === 0 ? ms.lyricRuby : undefined
+          );
           t = nxt;
           toggle++;
         }
       } else if (!isPerc && (orns.includes('mordent') || orns.includes('inverted-mordent')) && dur >= 0.12) {
         const snap = Math.min(0.06, dur * 0.2);
         const neighbor = orns.includes('inverted-mordent') ? ms.midi - lowerSemi : ms.midi + upperSemi;
-        pushNote(startSec, startSec + snap, ms.col, ms.midi, vel);
+        pushNote(startSec, startSec + snap, ms.col, ms.midi, vel, ms.lyric, ms.lyricRuby);
         pushNote(startSec + snap, startSec + snap * 2, ms.col, neighbor, vel * 0.9);
         pushNote(startSec + snap * 2, endSec, ms.col, ms.midi, vel * 0.95);
       } else if (!isPerc && (orns.includes('turn') || orns.includes('inverted-turn')) && dur >= 0.16) {
@@ -531,7 +610,41 @@ export function extractNotes(ast: AstResponse, colToSec: (col: number) => number
         for (let k = 0; k < 4; k++) {
           const s0 = startSec + k * segDur;
           const e0 = k === 3 ? endSec : s0 + segDur * 0.95;
-          pushNote(s0, e0, ms.col, seq[k], vel * (k === 0 ? 0.95 : 0.9));
+          pushNote(
+            s0,
+            e0,
+            ms.col,
+            seq[k],
+            vel * (k === 0 ? 0.95 : 0.9),
+            k === 0 ? ms.lyric : undefined,
+            k === 0 ? ms.lyricRuby : undefined
+          );
+        }
+      } else if (!isPerc && orns.includes('glissando') && dur >= 0.16) {
+        let nextTarget: MergedSpan | null = null;
+        for (let j = mi + 1; j < merged.length; j++) {
+          if (merged[j].startTick60 > ms.startTick60 + 0.25) {
+            nextTarget = merged[j];
+            break;
+          }
+        }
+        const diff = nextTarget ? nextTarget.midi - ms.midi : 0;
+        if (nextTarget && Math.abs(diff) >= 2) {
+          const dir = diff > 0 ? 1 : -1;
+          const totalSemi = Math.abs(diff);
+          const steps = Math.min(12, Math.max(2, totalSemi - 1));
+          const holdEnd = startSec + dur * 0.45;
+          pushNote(startSec, holdEnd, ms.col, ms.midi, vel, ms.lyric, ms.lyricRuby);
+          const glideDur = Math.max(0.06, endSec - holdEnd);
+          const stepDur = glideDur / steps;
+          for (let k = 1; k <= steps; k++) {
+            const pMidi = ms.midi + Math.round((dir * totalSemi * k) / (steps + 1));
+            const s0 = holdEnd + (k - 1) * stepDur;
+            const e0 = k === steps ? endSec : s0 + stepDur * 0.96;
+            pushNote(s0, e0, ms.col, pMidi, vel * 0.86);
+          }
+        } else {
+          pushNote(startSec, endSec, ms.col, ms.midi, vel, ms.lyric, ms.lyricRuby);
         }
       } else {
         pushNote(startSec, endSec, ms.col, ms.midi, vel, ms.lyric, ms.lyricRuby);
@@ -583,10 +696,13 @@ class TympAudioEngine {
   private mixer: Record<string, MixerChannel> = {};
   private vocalEngines: Record<string, 'instrument' | 'diffsinger' | 'formant'> = {};
   private vocalSingers: Record<string, string> = {};
+  private lyricPronunciations: LyricPronunciation[] = [];
   private svsFetcher: ((req: { voicebankId: string; lang?: string; notes: SvsPhraseNote[] }) => Promise<{ wav: ArrayBuffer }>) | null = null;
   private svsBufferCache = new Map<string, AudioBuffer>();
   private svsInflight = new Set<string>();
-  private svsScheduledVoices = new Set<number>();
+  private svsScheduledRanges = new Map<number, Array<{ startSec: number; endSec: number }>>();
+  private svsVocalNodes = new Set<ActiveVoiceNode>();
+  private playbackGen = 0;
   private onTickCb: ((col: number, sec: number, playing: boolean) => void) | null = null;
   private activeWebNodes = new Set<ActiveVoiceNode>();
   private pendingOffTimers: number[] = [];
@@ -819,18 +935,32 @@ class TympAudioEngine {
     metronome?: boolean;
     keepAliveDither?: boolean;
   }) {
+    let needReprimeSvs = false;
     if (opts.tempoScale !== undefined && opts.tempoScale !== this.tempoScale) {
       if (this.playing && this.ctx) {
         const curScoreSec = this.getCurrentScoreSec();
         this.scoreStartSec = curScoreSec;
         this.ctxStartTime = this.ctx.currentTime;
+        needReprimeSvs = true;
       }
       this.tempoScale = Math.max(0.4, Math.min(2.0, opts.tempoScale));
     }
-    if (opts.loopEnabled !== undefined) this.loopEnabled = opts.loopEnabled;
+    if (opts.loopEnabled !== undefined && opts.loopEnabled !== this.loopEnabled) {
+      this.loopEnabled = opts.loopEnabled;
+      if (this.playing && this.svsVocalNodes.size > 0) needReprimeSvs = true;
+    }
     if (opts.loopRange) {
-      this.loopStartCol = Math.min(opts.loopRange[0], opts.loopRange[1]);
-      this.loopEndCol = Math.max(opts.loopRange[0] + 4, opts.loopRange[1]);
+      const nextStart = Math.min(opts.loopRange[0], opts.loopRange[1]);
+      const nextEnd = Math.max(opts.loopRange[0] + 4, opts.loopRange[1]);
+      if (nextStart !== this.loopStartCol || nextEnd !== this.loopEndCol) {
+        this.loopStartCol = nextStart;
+        this.loopEndCol = nextEnd;
+        if (this.playing && this.loopEnabled && this.svsVocalNodes.size > 0) needReprimeSvs = true;
+      }
+    }
+    if (needReprimeSvs && this.playing && this.ctx) {
+      this.playbackGen++;
+      this.primeDiffSingerPhrases(this.ctx);
     }
     if (opts.metronome !== undefined) this.metronome = opts.metronome;
     if (opts.keepAliveDither !== undefined) {
@@ -1143,10 +1273,20 @@ class TympAudioEngine {
 
   public setVocalConfig(
     engines?: Record<string, 'instrument' | 'diffsinger' | 'formant'>,
-    singers?: Record<string, string>
+    singers?: Record<string, string>,
+    pronunciations?: LyricPronunciation[]
   ): void {
     this.vocalEngines = { ...(engines ?? {}) };
     this.vocalSingers = { ...(singers ?? {}) };
+    if (pronunciations !== undefined) {
+      this.lyricPronunciations = [...pronunciations];
+    }
+  }
+
+  public clearSvsCache(): void {
+    this.svsBufferCache.clear();
+    this.svsInflight.clear();
+    this.svsScheduledRanges.clear();
   }
 
   public setSvsFetcher(
@@ -1159,13 +1299,43 @@ class TympAudioEngine {
     return this.vocalEngines[String(voiceIdx)] ?? 'instrument';
   }
 
+  private stopSvsVocalNodes(): void {
+    this.svsVocalNodes.forEach((n) => {
+      n.stop();
+      this.activeWebNodes.delete(n);
+    });
+    this.svsVocalNodes.clear();
+    this.svsScheduledRanges.clear();
+  }
+
+  private isCoveredBySvs(voiceIdx: number, startSec: number): boolean {
+    const ranges = this.svsScheduledRanges.get(voiceIdx);
+    if (!ranges || ranges.length === 0) return false;
+    for (const r of ranges) {
+      if (startSec >= r.startSec - 0.02 && startSec <= r.endSec + 0.02) return true;
+    }
+    return false;
+  }
+
+  private addSvsCoveredRange(voiceIdx: number, startSec: number, endSec: number): void {
+    const arr = this.svsScheduledRanges.get(voiceIdx);
+    if (arr) arr.push({ startSec, endSec });
+    else this.svsScheduledRanges.set(voiceIdx, [{ startSec, endSec }]);
+  }
+
   private primeDiffSingerPhrases(ctx: AudioContext) {
-    this.svsScheduledVoices.clear();
-    if (!this.svsFetcher || !this.activeAst) return;
+    this.stopSvsVocalNodes();
+    if (!this.svsFetcher || !this.activeAst || !this.timeline) return;
+    const gen = this.playbackGen;
+    const curScoreSec = this.getCurrentScoreSec();
+    const loopEndSec =
+      this.loopEnabled && this.loopEndCol > this.loopStartCol
+        ? this.timeline.colToSec(this.loopEndCol)
+        : Infinity;
     const notesByVoice = new Map<number, ScheduledNote[]>();
     for (const n of this.notes) {
       if (this.getVocalEngineForVoice(n.voiceIdx) !== 'diffsinger') continue;
-      if (n.endSec <= this.scoreStartSec) continue;
+      if (n.endSec <= curScoreSec || n.startSec >= loopEndSec) continue;
       const arr = notesByVoice.get(n.voiceIdx);
       if (arr) arr.push(n);
       else notesByVoice.set(n.voiceIdx, [n]);
@@ -1173,7 +1343,7 @@ class TympAudioEngine {
     for (const [voiceIdx, vNotes] of notesByVoice.entries()) {
       const mix = this.getVoiceMix(voiceIdx);
       if (!mix.audible) continue;
-      const singerId = this.vocalSingers[String(voiceIdx)] || 'chiaki-diffsinger';
+      const singerId = this.vocalSingers[String(voiceIdx)] || '';
       // Split into breath-separated phrases (gap > 0.75s or > 20 notes)
       const phrases: ScheduledNote[][] = [];
       let cur: ScheduledNote[] = [];
@@ -1186,9 +1356,9 @@ class TympAudioEngine {
       }
       if (cur.length > 0) phrases.push(cur);
 
-      let anyCachedReady = false;
       for (const ph of phrases) {
         const phStart = ph[0].startSec;
+        const phEnd = ph[ph.length - 1].endSec;
         const payload: SvsPhraseNote[] = ph.map((x) => ({
           midi: x.midi,
           startSec: Math.round((x.startSec - phStart) * 1000) / 1000,
@@ -1199,8 +1369,8 @@ class TympAudioEngine {
         const key = `${singerId}|${JSON.stringify(payload)}`;
         const cached = this.svsBufferCache.get(key);
         if (cached) {
-          anyCachedReady = true;
-          this.scheduleVocalAudioBuffer(ctx, cached, phStart - 0.06, mix);
+          this.addSvsCoveredRange(voiceIdx, phStart, phEnd);
+          this.scheduleVocalAudioBuffer(ctx, cached, phStart - 0.06, mix, loopEndSec);
         } else if (!this.svsInflight.has(key)) {
           this.svsInflight.add(key);
           void this.svsFetcher({ voicebankId: singerId, lang: 'mandarin', notes: payload })
@@ -1211,15 +1381,24 @@ class TympAudioEngine {
                 if (oldest) this.svsBufferCache.delete(oldest);
               }
               this.svsBufferCache.set(key, decoded);
+              // If still on the same playback generation and this phrase has not yet entered lookahead, schedule it live!
+              if (
+                this.playing &&
+                this.playbackGen === gen &&
+                this.ctx === ctx &&
+                phStart > this.getCurrentScoreSec() + 0.16 &&
+                phStart < loopEndSec &&
+                !this.isCoveredBySvs(voiceIdx, phStart)
+              ) {
+                this.addSvsCoveredRange(voiceIdx, phStart, phEnd);
+                this.scheduleVocalAudioBuffer(ctx, decoded, phStart - 0.06, mix, loopEndSec);
+              }
             })
-            .catch(() => { /* silently fall back to Formant synth */ })
+            .catch(() => { /* silently fall back per-phrase to Formant synth */ })
             .finally(() => {
               this.svsInflight.delete(key);
             });
         }
-      }
-      if (anyCachedReady) {
-        this.svsScheduledVoices.add(voiceIdx);
       }
     }
   }
@@ -1228,7 +1407,8 @@ class TympAudioEngine {
     ctx: AudioContext,
     buf: AudioBuffer,
     phraseStartScoreSec: number,
-    mix: { gain: number; pan: number }
+    mix: { gain: number; pan: number },
+    loopEndSec = Infinity
   ) {
     if (!this.masterGain) return;
     const nowCtx = ctx.currentTime;
@@ -1241,6 +1421,14 @@ class TympAudioEngine {
       when = nowCtx;
     }
     if (offset >= buf.duration) return;
+
+    let maxScoreDur = buf.duration - offset;
+    if (Number.isFinite(loopEndSec)) {
+      const scoreStartAtPlay = phraseStartScoreSec + offset;
+      if (scoreStartAtPlay >= loopEndSec) return;
+      maxScoreDur = Math.min(maxScoreDur, loopEndSec - scoreStartAtPlay);
+      if (maxScoreDur <= 0.01) return;
+    }
 
     const src = ctx.createBufferSource();
     src.buffer = buf;
@@ -1256,14 +1444,22 @@ class TympAudioEngine {
     } else {
       gn.connect(this.masterGain);
     }
-    src.start(when, offset);
+    if (Number.isFinite(loopEndSec)) {
+      src.start(when, offset, maxScoreDur);
+    } else {
+      src.start(when, offset);
+    }
     const handle: ActiveVoiceNode = {
       stop: () => {
         try { src.stop(); } catch { /* ignore */ }
       },
     };
     this.activeWebNodes.add(handle);
-    src.onended = () => this.activeWebNodes.delete(handle);
+    this.svsVocalNodes.add(handle);
+    src.onended = () => {
+      this.activeWebNodes.delete(handle);
+      this.svsVocalNodes.delete(handle);
+    };
   }
 
   public getCurrentScoreSec(): number {
@@ -1285,7 +1481,7 @@ class TympAudioEngine {
     this.activeAst = ast;
     this.activeWorkIdx = workIdx;
     this.timeline = buildTimeline(ast, workIdx);
-    this.notes = extractNotes(ast, this.timeline.colToSec, workIdx);
+    this.notes = extractNotes(ast, this.timeline.colToSec, workIdx, this.lyricPronunciations);
     this.onTickCb = onTick;
 
     const clampedCol = Math.max(0, Math.min(startCol, this.timeline.totalCols));
@@ -1302,6 +1498,7 @@ class TympAudioEngine {
       else hi = mid;
     }
     this.nextIdx = lo;
+    this.playbackGen++;
     this.playing = true;
     this.primeDiffSingerPhrases(ctx);
     const workTitle = ast.works?.find((w) => w.index === workIdx)?.title || 'Tymp Score';
@@ -1329,6 +1526,7 @@ class TympAudioEngine {
 
   public seekToCol(col: number) {
     if (!this.timeline || !this.ctx) return;
+    this.playbackGen++;
     this.silenceAllVoices();
     this.scoreStartSec = this.timeline.colToSec(Math.max(0, col));
     this.ctxStartTime = this.ctx.currentTime + 0.015;
@@ -1341,6 +1539,9 @@ class TympAudioEngine {
       else hi = mid;
     }
     this.nextIdx = lo;
+    if (this.playing) {
+      this.primeDiffSingerPhrases(this.ctx);
+    }
     this.onTickCb?.(col, this.scoreStartSec, this.playing);
   }
 
@@ -1368,8 +1569,8 @@ class TympAudioEngine {
       const durReal = Math.max(0.04, (n.endSec - n.startSec) / this.tempoScale);
 
       const vocalEng = !n.isPerc ? this.getVocalEngineForVoice(n.voiceIdx) : 'instrument';
-      if (vocalEng === 'diffsinger' && this.svsScheduledVoices.has(n.voiceIdx)) {
-        // Cached DiffSinger WAV AudioBuffer is already playing cleanly for this voice!
+      if (vocalEng === 'diffsinger' && this.isCoveredBySvs(n.voiceIdx, n.startSec)) {
+        // Cached DiffSinger WAV AudioBuffer is already playing cleanly for this phrase!
         continue;
       }
       if ((vocalEng === 'formant' || vocalEng === 'diffsinger') && this.masterGain) {
@@ -1452,6 +1653,8 @@ class TympAudioEngine {
     this.pendingOffTimers = [];
     this.activeWebNodes.forEach((n) => n.stop());
     this.activeWebNodes.clear();
+    this.svsVocalNodes.clear();
+    this.svsScheduledRanges.clear();
     try { this.sfSynth?.stopAll(true); } catch { /* ignore */ }
   }
 
@@ -1460,6 +1663,7 @@ class TympAudioEngine {
     keepPosition = false,
     preserveKeepAlive = false
   ): { col: number; sec: number } {
+    this.playbackGen++;
     const wasPlaying = this.playing;
     const rawSec = wasPlaying ? this.getCurrentScoreSec() : this.scoreStartSec;
     const maxSec = this.timeline ? this.timeline.totalSec : rawSec;

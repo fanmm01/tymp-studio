@@ -98,6 +98,7 @@ type Instance struct {
 	HostVersion   string  `json:"hostVersion,omitempty"`
 	BridgeVersion string  `json:"bridgeVersion,omitempty"`
 	UpdatedAt     float64 `json:"updatedAt"`
+	baseDir       string
 }
 
 type PushPlan struct {
@@ -114,6 +115,7 @@ type PushPlan struct {
 	Warnings      []string       `json:"warnings"`
 	payload       *Payload
 	expTime       time.Time
+	baseDir       string
 }
 
 type TrackMapping struct {
@@ -166,26 +168,43 @@ func (b *BridgeClient) SetDir(dir string) {
 	b.mu.Unlock()
 }
 
-// safeBridgeFile resolves prefix_<instanceID>.json strictly inside b.dir.
-func (b *BridgeClient) safeBridgeFile(prefix, instanceID string) (string, error) {
-	dir := b.Dir()
-	if strings.TrimSpace(dir) == "" {
+// safeBridgeFileIn resolves prefix_<instanceID>.json strictly inside baseDir (which itself must be b.dir or b.dir/runtime).
+func (b *BridgeClient) safeBridgeFileIn(baseDir, prefix, instanceID string) (string, error) {
+	rootDir := b.Dir()
+	if strings.TrimSpace(rootDir) == "" {
 		return "", ErrBridgeUnavailable
 	}
 	if !IsValidInstanceID(instanceID) {
 		return "", ErrInvalidInstanceID
 	}
-	absDir, err := filepath.Abs(dir)
+	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
 		return "", err
 	}
+	useDir := absRoot
+	if strings.TrimSpace(baseDir) != "" {
+		cand, err := filepath.Abs(baseDir)
+		if err != nil {
+			return "", err
+		}
+		if cand == absRoot || cand == filepath.Join(absRoot, "runtime") {
+			useDir = cand
+		} else {
+			return "", ErrInvalidInstanceID
+		}
+	}
 	name := fmt.Sprintf("%s_%s.json", prefix, instanceID)
-	target := filepath.Join(absDir, name)
-	rel, err := filepath.Rel(absDir, target)
+	target := filepath.Join(useDir, name)
+	rel, err := filepath.Rel(useDir, target)
 	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || strings.ContainsAny(rel, `/\`) {
 		return "", ErrInvalidInstanceID
 	}
 	return target, nil
+}
+
+// safeBridgeFile resolves prefix_<instanceID>.json strictly inside b.dir.
+func (b *BridgeClient) safeBridgeFile(prefix, instanceID string) (string, error) {
+	return b.safeBridgeFileIn("", prefix, instanceID)
 }
 
 // ListInstances inspects v2.0 hb_<id>.json heartbeat files (read-only, always safe).
@@ -275,6 +294,7 @@ func (b *BridgeClient) ListInstancesDetailed() ([]Instance, int, error) {
 			HostVersion:   hostVer,
 			BridgeVersion: bridgeVer,
 			UpdatedAt:     ts,
+			baseDir:       filepath.Dir(m),
 		}
 		if prevIdx, dup := seen[id]; dup {
 			if inst.UpdatedAt >= out[prevIdx].UpdatedAt {
@@ -323,7 +343,15 @@ func ScanPolyphones(p *Payload) []PolyphoneHit {
 	var hits []PolyphoneHit
 	for _, tr := range p.Tracks {
 		for i, n := range tr.Notes {
-			if strings.TrimSpace(n.Phonemes) != "" || strings.TrimSpace(n.Ruby) != "" {
+			if strings.TrimSpace(n.Phonemes) != "" {
+				continue
+			}
+			rb := strings.TrimSpace(n.Ruby)
+			if rb != "" {
+				hits = append(hits, PolyphoneHit{
+					Track: tr.Name, Index: i, Lyric: n.Lyrics,
+					Hint: fmt.Sprintf("已标注读音 [%s]（非 p: 音素直写，SV2 未自动覆写音素，请在 SV2 核验或改用 [p:...]）", rb),
+				})
 				continue
 			}
 			for _, r := range n.Lyrics {
@@ -374,6 +402,7 @@ func (b *BridgeClient) PreparePush(ctx context.Context, tympText string, opts Ex
 		TempoCount:   len(payload.Tempos),
 		expTime:      time.Now().Add(5 * time.Minute),
 		payload:      payload,
+		baseDir:      matched.baseDir,
 	}
 	plan.ExpiresAt = plan.expTime.Format(time.RFC3339)
 	plan.Label = matched.Label
@@ -500,27 +529,43 @@ func (b *BridgeClient) ConfirmPush(ctx context.Context, confirmToken string) (*P
 	if _, err := os.Stat(dir); err != nil {
 		return nil, ErrBridgeUnavailable
 	}
-	reqPath, err := b.safeBridgeFile("req", plan.InstanceID)
+	targetDir := plan.baseDir
+	if strings.TrimSpace(targetDir) == "" {
+		if insts, ierr := b.ListInstances(); ierr == nil {
+			for _, inst := range insts {
+				if inst.InstanceID == plan.InstanceID && inst.baseDir != "" {
+					targetDir = inst.baseDir
+					break
+				}
+			}
+		}
+	}
+	reqPath, err := b.safeBridgeFileIn(targetDir, "req", plan.InstanceID)
 	if err != nil {
 		return nil, err
 	}
-	resPath, err := b.safeBridgeFile("res", plan.InstanceID)
+	resPath, err := b.safeBridgeFileIn(targetDir, "res", plan.InstanceID)
 	if err != nil {
 		return nil, err
 	}
-	lockBase, err := b.safeBridgeFile("lock", plan.InstanceID)
+	lockBase, err := b.safeBridgeFileIn(targetDir, "lock", plan.InstanceID)
 	if err != nil {
 		return nil, err
 	}
 	lockPath := strings.TrimSuffix(lockBase, ".json") + ".lock"
+	var ltokB [12]byte
+	_, _ = rand.Read(ltokB[:])
+	lockToken := fmt.Sprintf("tymp-%d-%s", os.Getpid(), hex.EncodeToString(ltokB[:]))
 	lockDeadline := time.Now().Add(5 * time.Second)
 	for {
 		lf, lerr := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if lerr == nil {
+			_, _ = lf.WriteString(lockToken)
 			_ = lf.Close()
 			break
 		}
-		if st, serr := os.Stat(lockPath); serr == nil && time.Since(st.ModTime()) > 15*time.Second {
+		// Match sv2-realtime-bridge client.py stale lock threshold (30s > 15s wait deadline)
+		if st, serr := os.Stat(lockPath); serr == nil && time.Since(st.ModTime()) > 30*time.Second {
 			_ = os.Remove(lockPath)
 			continue
 		}
@@ -533,7 +578,11 @@ func (b *BridgeClient) ConfirmPush(ctx context.Context, confirmToken string) (*P
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	defer os.Remove(lockPath)
+	defer func() {
+		if cur, rerr := os.ReadFile(lockPath); rerr == nil && string(cur) == lockToken {
+			_ = os.Remove(lockPath)
+		}
+	}()
 
 	lua := BuildSafeLua(plan)
 	reqID := fmt.Sprintf("tymp_%d", time.Now().UnixNano())
@@ -563,8 +612,10 @@ func (b *BridgeClient) ConfirmPush(ctx context.Context, confirmToken string) (*P
 	for {
 		select {
 		case <-ctx.Done():
+			_ = os.Remove(reqPath)
 			return nil, ctx.Err()
 		case <-deadline.C:
+			_ = os.Remove(reqPath)
 			return nil, errors.New("timed out waiting for SV2 bridge response")
 		case <-tick.C:
 			raw, err := os.ReadFile(resPath)

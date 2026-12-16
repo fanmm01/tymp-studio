@@ -26,7 +26,7 @@ The project integrates or optionally interoperates with the following open-sourc
 Tymp Studio does **not** bundle any neural voicebank weights in source control, desktop installers, or Android APKs. Users download voicebanks on demand from their upstream maintainers and agree to each voicebank's terms of use:
 
 1. **CHiAKi 千亞紀 (OpenVPI DiffSinger)**
-   - Upstream: https://github.com/chiakic/chiaki-diffsinger
+   - Upstream: https://huggingface.co/chiakic/chiaki-diffsinger (Homepage: https://chiaki.ch/en/character/chiaki)
    - Vocoder (`chiaki_vocoder`): Apache-2.0
    - Usage terms: Free for personal / non-commercial and derivative creative use with explicit attribution (`Vocals: CHiAKi (DiffSinger)`). Please consult the upstream repository `README` / `character.txt` for full character & commercial terms.
 

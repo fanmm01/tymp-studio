@@ -66,6 +66,7 @@ export function isLyricClosePunct(cp: number): boolean {
     cp === 0x5d || // ]
     cp === 0x7d || // }
     cp === 0x2f || // /
+    cp === 0x5c || // \
     cp === 0x7e || // ~
     cp === 0x27 || // '
     cp === 0x22 || // "
@@ -78,17 +79,25 @@ export function isLyricClosePunct(cp: number): boolean {
     cp === 0x3011 || // 】
     cp === 0x3015 || // 〕
     cp === 0x3017 || // 〗
+    cp === 0x2013 || // –
     cp === 0x2014 || // —
     cp === 0x2015 || // ―
     cp === 0x2019 || // ’
     cp === 0x201d || // ”
     cp === 0x2026 || // …
+    cp === 0x22ef || // ⋯
     cp === 0x00b7 || // ·
     cp === 0x2022 || // •
+    cp === 0x301c || // 〜
+    cp === 0x30fb || // ・
+    cp === 0x203b || // ※
     cp === 0xff01 || // ！
+    cp === 0xff02 || // ＂
+    cp === 0xff07 || // ＇
     cp === 0xff09 || // ）
     cp === 0xff0c || // ，
     cp === 0xff0e || // ．
+    cp === 0xff0f || // ／
     cp === 0xff1a || // ：
     cp === 0xff1b || // ；
     cp === 0xff1f || // ？
@@ -217,12 +226,12 @@ function tokenizeRange(
 
     const tokStart = i;
 
-    // 2. Leading '-' = hold/extend syllable (1 '-' per slot)
-    if (music[i] === '-') {
+    // 2. Leading '-' or fullwidth '－' = hold/extend syllable (1 per slot)
+    if (music[i] === '-' || music.codePointAt(i) === 0xff0d) {
       out.push({
         slot: slot++,
         text: '-',
-        rawText: '-',
+        rawText: music[i],
         isHold: true,
         startOffset: i,
         endOffset: i + 1,
@@ -247,7 +256,7 @@ function tokenizeRange(
       // Isolated opening punctuation (e.g. `「 」` or `(` before space) — do NOT allocate a slot!
       continue;
     }
-    if (music[i] === '-') {
+    if (music[i] === '-' || afterOpenCp === 0xff0d) {
       // Opening punct immediately before '-' hold: ignore punct, let '-' be parsed next
       continue;
     }
@@ -317,6 +326,14 @@ function tokenizeRange(
         if (!/[\r\n]/.test(inner)) {
           ruby = inner.trim();
           i = closeIdx + 1;
+          // Consume any remaining closing punctuation right after `[ruby]` (e.g. `〖海，[yue:hoi2]〗`)
+          while (i < end) {
+            const c = music.codePointAt(i)!;
+            if (!isLyricClosePunct(c)) break;
+            const cl = c > 0xffff ? 2 : 1;
+            closeSuffix += music.slice(i, i + cl);
+            i += cl;
+          }
         }
       }
     }

@@ -212,7 +212,8 @@ func (s *Store) SafePath(rel string) (string, error) {
 			return "", ErrPathEscape
 		}
 		// Block all hidden/system dot-prefixed segments (.agents, .tymp-*, .git, .gemini, etc.)
-		if strings.HasPrefix(seg, ".") {
+		// and reserved virtual-handle segments (@ext/*).
+		if strings.HasPrefix(seg, ".") || strings.HasPrefix(seg, "@") {
 			return "", ErrPathEscape
 		}
 		// Block Windows NTFS trailing dot/space normalization bypasses (e.g. ".tymp-users.json.")

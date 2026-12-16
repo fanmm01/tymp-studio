@@ -818,6 +818,10 @@ func (o *Orchestrator) AcceptProposal(propID, sessionID string) (*PatchProposal,
 		o.mu.Unlock()
 		return nil, fmt.Errorf("%w: 提案缺少基线版本校验信息", ErrProposalConflict)
 	}
+	if strings.HasPrefix(strings.ReplaceAll(strings.TrimSpace(filePath), "\\", "/"), "@ext/") {
+		o.mu.Unlock()
+		return nil, fmt.Errorf("%w: 外部路径文件（@ext/）不能通过工作区 AI 补丁写回，请先另存或导入到工作区", ErrProposalConflict)
+	}
 	// Hold inFlight (NOT "accepted") while performing atomic compare-and-swap on disk
 	prop.inFlight = true
 	o.mu.Unlock()
@@ -1056,6 +1060,9 @@ func (o *Orchestrator) StartChat(req ChatRequest) (string, error) {
 		return "", err
 	}
 
+	if strings.HasPrefix(strings.ReplaceAll(strings.TrimSpace(req.FilePath), "\\", "/"), "@ext/") && perm != PermPlan {
+		return "", fmt.Errorf("外部路径乐谱（@ext/）暂仅支持只读分析（Plan）；如需 AI 自动改谱请先将文件导入或另存至工作区")
+	}
 	// Pin the turn's workspace store once under lock so mid-turn SwitchWorkspace cannot cross-contaminate.
 	turnStore := o.currentStore()
 	turnWsRoot := ""

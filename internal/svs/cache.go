@@ -27,13 +27,15 @@ func NewPhraseCache(dir string, maxBytes int64) *PhraseCache {
 	return &PhraseCache{dir: dir, maxBytes: maxBytes}
 }
 
-func CacheKeyForRequest(voicebankID, lang string, notes []PhraseNote) string {
+func CacheKeyForRequest(voicebankID, vbStamp, lang string, notes []PhraseNote) string {
 	payload, _ := json.Marshal(struct {
 		VB    string       `json:"vb"`
+		Stamp string       `json:"stamp,omitempty"`
 		Lang  string       `json:"lang"`
 		Notes []PhraseNote `json:"notes"`
 	}{
 		VB:    voicebankID,
+		Stamp: strings.TrimSpace(vbStamp),
 		Lang:  strings.ToLower(strings.TrimSpace(lang)),
 		Notes: notes,
 	})

@@ -1041,11 +1041,11 @@ func BuildSMFFromASTForWork(astRaw json.RawMessage, workIdx int) ([]byte, error)
 			evSeq++
 			continue
 		}
-		if d.Kind != "tempo" {
-			continue
-		}
 		tk := strings.ToLower(strings.TrimSpace(d.TempoKind))
 		tx := strings.ToLower(strings.TrimSpace(d.Text))
+		if d.Kind != "tempo" && !(d.Kind == "words" && tk != "") {
+			continue
+		}
 		kind := ""
 		switch {
 		case tk == "rit" || tk == "vi-" || strings.HasPrefix(tx, "rit") || strings.HasPrefix(tx, "vi-"):
@@ -1160,10 +1160,20 @@ func BuildSMFFromASTForWork(astRaw json.RawMessage, workIdx int) ([]byte, error)
 				emitRamp(curCol, evItem.col, curBpm, rampTarget)
 				curBpm = rampTarget
 				hasRamp = false
-			} else if evItem.col >= rampEndCol {
-				emitRamp(curCol, rampEndCol, curBpm, rampTarget)
-				curBpm = rampTarget
-				hasRamp = false
+			} else {
+				endC := evItem.col
+				if endC > rampEndCol {
+					endC = rampEndCol
+				}
+				if endC > curCol && rampEndCol > curCol {
+					frac := float64(endC-curCol) / float64(rampEndCol-curCol)
+					midBpm := curBpm + (rampTarget-curBpm)*frac
+					emitRamp(curCol, endC, curBpm, midBpm)
+					curBpm = midBpm
+					if endC >= rampEndCol {
+						hasRamp = false
+					}
+				}
 			}
 		}
 		curCol = evItem.col
@@ -1194,6 +1204,11 @@ func BuildSMFFromASTForWork(astRaw json.RawMessage, workIdx int) ([]byte, error)
 			for j := i + 1; j < len(rawTempos); j++ {
 				if rawTempos[j].col > evItem.col && rawTempos[j].kind != "fermata" {
 					endC = rawTempos[j].col
+					if rawTempos[j].kind == "exact" && rawTempos[j].bpm > 0 {
+						if (evItem.kind == "accel" && rawTempos[j].bpm > curBpm) || (evItem.kind != "accel" && rawTempos[j].bpm < curBpm) {
+							target = clampBpm(rawTempos[j].bpm)
+						}
+					}
 					break
 				}
 			}
@@ -1217,9 +1232,13 @@ func BuildSMFFromASTForWork(astRaw json.RawMessage, workIdx int) ([]byte, error)
 			pushTempo(evItem.col, curBpm)
 		case "fermata":
 			_, bc := measureAndBeatCols(evItem.col)
+			fermEnd := evItem.col + bc
+			if i+1 < len(rawTempos) && rawTempos[i+1].col > evItem.col && rawTempos[i+1].col < fermEnd {
+				fermEnd = rawTempos[i+1].col
+			}
 			pushTempo(evItem.col, clampBpm(curBpm/1.65))
-			pushTempo(evItem.col+bc, curBpm)
-			curCol = evItem.col + bc
+			pushTempo(fermEnd, curBpm)
+			curCol = fermEnd
 		}
 	}
 	if hasRamp && rampEndCol > curCol {
