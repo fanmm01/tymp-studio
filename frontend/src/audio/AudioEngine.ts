@@ -201,8 +201,11 @@ export function computeVoiceNoteSpans(notes: readonly AstNote[]): NoteTickSpan[]
           endTick60 = newEnd;
           grpPrevEnd = newEnd;
         } else {
-          startTick60 = grpPrevEnd;
-          endTick60 = startTick60 + dnum / dden;
+          grpBase = grpPrevEnd;
+          grpDen = dden;
+          grpAccNum = dnum;
+          startTick60 = grpBase;
+          endTick60 = grpBase + grpAccNum / grpDen;
           grpPrevEnd = endTick60;
         }
       } else {
@@ -423,10 +426,16 @@ export function buildTimeline(ast: AstResponse, workIdx = 0): {
 
 function getDynamicVel(ast: AstResponse, voice: AstVoice, col: number): number {
   let lvl = 6; // mf default
+  let bestCol = -1;
   for (const d of ast.directions ?? []) {
-    if (d.kind !== 'dynamic' || d.col > col) continue;
-    if (d.scope === 0 || d.partRow === voice.line || d.partRow === voice.index) {
-      if (d.level >= 1 && d.level <= 10) lvl = d.level;
+    if (d.kind !== 'dynamic' || d.work !== voice.workIdx || d.col > col) continue;
+    const applies =
+      d.scope === 0 ||
+      (d.scope === 1 && !voice.isAccomp) ||
+      (d.scope === 2 && d.partRow === voice.line);
+    if (applies && d.level >= 1 && d.level <= 10 && d.col >= bestCol) {
+      bestCol = d.col;
+      lvl = d.level;
     }
   }
   const base = Math.round(28 + (lvl / 10) * 86);

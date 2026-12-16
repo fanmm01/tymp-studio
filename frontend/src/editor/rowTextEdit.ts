@@ -58,7 +58,7 @@ export function buildRowTextEditTx(
   const { lines } = splitDocLines(doc);
   const targetIdx = Math.max(0, Math.min(lines.length - 1, line - 1));
   const split = splitHeadMusic(lines[targetIdx] ?? '');
-  const music = split.hasBar ? split.music : '';
+  const music = split.music;
   const safeCol = Math.max(0, col);
   const text = rawText.replace(/[\r\n]+/g, ' ');
   const prevCaret = opts.prevCaret ?? { line, col: safeCol };
@@ -111,11 +111,25 @@ export function buildRowTextEditTx(
       };
     }
 
-    // Replacement is longer than original span: absorb immediately following blank spaces so later columns stay aligned
+    // Replacement is longer than original span: absorb immediately following blank spaces so later columns stay aligned,
+    // while always keeping >=1 separator space before an immediately following non-whitespace token (except contiguous |/\ pipes).
     let availEnd = spanEnd;
     const desiredEnd = spanStart + trimmed.length;
     while (availEnd < desiredEnd && availEnd < music.length && music[availEnd] === ' ') {
       availEnd++;
+    }
+    let insertPayload = trimmed;
+    if (availEnd < music.length && music[availEnd] !== ' ' && music[availEnd] !== '\t') {
+      const nextCh = music[availEnd];
+      const contiguousPipeOk =
+        (nextCh === '|' || nextCh === '\\') && (trimmed.startsWith('|') || trimmed.startsWith('\\'));
+      if (!contiguousPipeOk) {
+        if (availEnd > spanEnd && music[availEnd - 1] === ' ') {
+          availEnd--;
+        } else {
+          insertPayload = trimmed + ' ';
+        }
+      }
     }
     const delCount = availEnd >= music.length ? Math.max(origLen, music.length - spanStart) : availEnd - spanStart;
     const op: DocOp = {
@@ -123,7 +137,7 @@ export function buildRowTextEditTx(
       line,
       start: spanStart,
       deleteCount: Math.min(delCount, Math.max(0, music.length - spanStart)),
-      insert: trimmed,
+      insert: insertPayload,
       headWidth: opts.headWidth,
     };
     const nextCol = spanStart + trimmed.length;
@@ -138,7 +152,8 @@ export function buildRowTextEditTx(
     };
   }
 
-  // Fresh insertion at `safeCol`: overwrite blank padding columns without clobbering non-space text
+  // Fresh insertion at `safeCol`: overwrite blank padding columns without clobbering non-space text,
+  // preserving >=1 separator space before an immediately following non-whitespace token (except contiguous |/\ pipes).
   const insertStr = text.trim();
   let blankRun = 0;
   while (
@@ -148,6 +163,20 @@ export function buildRowTextEditTx(
   ) {
     blankRun++;
   }
+  let insertPayload = insertStr;
+  const endPos = safeCol + blankRun;
+  if (insertStr.length > 0 && endPos < music.length && music[endPos] !== ' ' && music[endPos] !== '\t') {
+    const nextCh = music[endPos];
+    const contiguousPipeOk =
+      (nextCh === '|' || nextCh === '\\') && (insertStr.startsWith('|') || insertStr.startsWith('\\'));
+    if (!contiguousPipeOk) {
+      if (blankRun > 0 && music[endPos - 1] === ' ') {
+        blankRun--;
+      } else {
+        insertPayload = insertStr + ' ';
+      }
+    }
+  }
   const atOrPastEnd = safeCol >= music.length;
   const deleteCount = atOrPastEnd ? 0 : blankRun;
 
@@ -156,7 +185,7 @@ export function buildRowTextEditTx(
     line,
     start: safeCol,
     deleteCount,
-    insert: insertStr,
+    insert: insertPayload,
     headWidth: opts.headWidth,
   };
   const nextCol = safeCol + insertStr.length;

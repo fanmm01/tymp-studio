@@ -269,13 +269,25 @@ func makeZipTarget(dstPath, defaultExt string) (zipDst, baseStem, entryExt strin
 	return zipDst, baseStem, entryExt
 }
 
+func isSupportedExportFormat(format string) bool {
+	switch format {
+	case "tymp", "expanded", "svp", "musicxml", "mid", "midi", "mscz", "pdf", "wav", "mp3", "jianpu-svg", "jianpu-pdf":
+		return true
+	default:
+		return false
+	}
+}
+
 // ExportToFileEx converts in-memory .tymp text, supporting explicit single-work selection (`req.WorkIdx`)
 // and automatic multi-work ZIP packaging when `req.AllWorks` is true or a multi-work score omits `req.WorkIdx`.
 func (p *Pipeline) ExportToFileEx(ctx context.Context, tympText string, req ExportRequest, dstPath string) (ExportOutcome, error) {
+	format := strings.ToLower(strings.TrimSpace(req.Format))
+	if !isSupportedExportFormat(format) {
+		return ExportOutcome{}, fmt.Errorf("unknown format: %s", req.Format)
+	}
 	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
 		return ExportOutcome{}, err
 	}
-	format := strings.ToLower(strings.TrimSpace(req.Format))
 	switch format {
 	case "tymp":
 		return ExportOutcome{ActualPath: dstPath, WorkCount: 1, Log: "saved .tymp"}, os.WriteFile(dstPath, []byte(tympText), 0o644)
@@ -741,10 +753,15 @@ func extractMXL(mxlPath, outXML string) error {
 	return fmt.Errorf("no MusicXML entry found inside %s", mxlPath)
 }
 
-var reStaff1Dyn = regexp.MustCompile(`(?s)<Dynamic>.*?</Dynamic>`)
+var (
+	reStaff1FirstMeasure = regexp.MustCompile(`(?s)<Staff id="1">\s*<Measure\b[^>]*>(.*?)</Measure>`)
+	reStaff1Dyn          = regexp.MustCompile(`(?s)<Dynamic>.*?</Dynamic>`)
+	reDynamicEid         = regexp.MustCompile(`(?s)\s*<eid>.*?</eid>`)
+	reOtherStaffFirstM   = regexp.MustCompile(`(?s)(<Staff id="(?:[2-9]|[1-9][0-9]+)">\s*<Measure\b[^>]*>\s*<voice>)(.*?)(</voice>)`)
+)
 
-// mirrorMsczDynamics copies macro <Dynamic> tags from Staff 1 into other staves if missing
-// (honoring the MuseScore 4 per-staff dynamics rule).
+// mirrorMsczDynamics copies ONLY an opening Measure-1 <Dynamic> from Staff 1 (with <eid> stripped)
+// into subsequent staves whose Measure 1 voice does not already contain a <Dynamic>.
 func mirrorMsczDynamics(msczPath string) error {
 	zr, err := zip.OpenReader(msczPath)
 	if err != nil {
@@ -778,14 +795,21 @@ func mirrorMsczDynamics(msczPath string) error {
 			continue
 		}
 		txt := string(items[i].data)
-		dyns := reStaff1Dyn.FindAllString(txt, 1)
+		m1 := reStaff1FirstMeasure.FindStringSubmatch(txt)
+		if len(m1) < 2 {
+			continue
+		}
+		dyns := reStaff1Dyn.FindAllString(m1[1], 1)
 		if len(dyns) == 0 {
 			continue
 		}
-		// Light, safe fallback: ensure every subsequent <Staff id="N"> first measure voice has opening dynamic if none present
-		reStaffOpen := regexp.MustCompile(`(<Staff id="([2-9]|[1-9][0-9]+)">\s*<Measure>\s*<voice>)`)
-		txt2 := reStaffOpen.ReplaceAllStringFunc(txt, func(m string) string {
-			return m + "\n          " + dyns[0]
+		cleanDyn := reDynamicEid.ReplaceAllString(dyns[0], "")
+		txt2 := reOtherStaffFirstM.ReplaceAllStringFunc(txt, func(seg string) string {
+			sub := reOtherStaffFirstM.FindStringSubmatch(seg)
+			if len(sub) < 4 || strings.Contains(sub[2], "<Dynamic>") {
+				return seg
+			}
+			return sub[1] + "\n          " + cleanDyn + sub[2] + sub[3]
 		})
 		if txt2 != txt {
 			items[i].data = []byte(txt2)
@@ -1010,7 +1034,14 @@ func BuildSMFFromASTForWork(astRaw json.RawMessage, workIdx int) ([]byte, error)
 		if bpm < 1 {
 			bpm = 120
 		}
-		uspq := uint32(60000000.0/bpm + 0.5)
+		uspq64 := int64(60000000.0/bpm + 0.5)
+		if uspq64 > 0xFFFFFF {
+			uspq64 = 0xFFFFFF
+		}
+		if uspq64 < 1 {
+			uspq64 = 1
+		}
+		uspq := uint32(uspq64)
 		if uspq != lastUspq {
 			metaEvs = append(metaEvs, ev{tick: tc.tick, order: 0, data: []byte{0xFF, 0x51, 0x03, byte(uspq >> 16), byte(uspq >> 8), byte(uspq)}})
 			lastUspq = uspq
@@ -1119,9 +1150,13 @@ func BuildSMFFromASTForWork(astRaw json.RawMessage, workIdx int) ([]byte, error)
 						dur = newEnd - grpPrevEnd
 						grpPrevEnd = newEnd
 					} else {
+						grpBase = grpPrevEnd
+						grpDen = dden
+						grpAccNum = dnum
+						newEnd := grpBase + (grpAccNum*8)/grpDen
 						on = grpPrevEnd
-						dur = (dnum * 8) / dden
-						grpPrevEnd = on + dur
+						dur = newEnd - grpPrevEnd
+						grpPrevEnd = newEnd
 					}
 				} else {
 					curGID = 0

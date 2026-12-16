@@ -276,6 +276,16 @@ export class HybridSyncBackend implements StudioBackend {
     opts?: { expectedSha256?: string; workspaceRoot?: string; force?: boolean; createOnly?: boolean }
   ): Promise<{ ok: boolean; sha256: string; queued?: boolean }> {
     const ctx = await this.pinContext();
+    return this.saveFileWithContext(ctx, path, content, reason, opts);
+  }
+
+  private async saveFileWithContext(
+    ctx: PinnedContext,
+    path: string,
+    content: string,
+    reason = 'save',
+    opts?: { expectedSha256?: string; workspaceRoot?: string; force?: boolean; createOnly?: boolean }
+  ): Promise<{ ok: boolean; sha256: string; queued?: boolean }> {
     const norm = normalizeRelPath(path);
     const effectiveWs = remoteRoot(opts?.workspaceRoot, ctx.workspaceRoot);
 
@@ -986,7 +996,7 @@ export class HybridSyncBackend implements StudioBackend {
     const localSnaps = await this.local.listSnapshots(path, ctx.scopeKey);
     if (localSnaps.some((s) => s.id === snapId)) {
       const r = await this.local.restoreSnapshot(path, snapId, ctx.scopeKey);
-      await this.saveFile(path, r.content, 'restore', { force: true }).catch(() => {});
+      await this.saveFileWithContext(ctx, path, r.content, 'restore', { force: true }).catch(() => {});
       return r;
     }
     const r = await ctx.remote.restoreSnapshot(path, snapId);
@@ -1049,15 +1059,8 @@ export class HybridSyncBackend implements StudioBackend {
       );
       return r;
     }
-    const prevScope = localWorkspace.getActiveScope();
-    localWorkspace.setActiveScope(ctx.scopeKey);
-    let r: { file: FileReadResult; log: string };
-    try {
-      r = await this.local.importUpload(file, targetPath, parts);
-    } finally {
-      localWorkspace.setActiveScope(prevScope);
-    }
-    await this.saveFile(r.file.path, r.file.content, 'import', { createOnly: true }).catch(() => {});
+    const r = await this.local.importUpload(file, targetPath, parts, ctx.scopeKey);
+    await this.saveFileWithContext(ctx, r.file.path, r.file.content, 'import', { createOnly: true }).catch(() => {});
     return r;
   }
 

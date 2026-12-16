@@ -174,6 +174,8 @@ export const AppUpdateModal: React.FC<{ onClose: () => void }> = ({ onClose }) =
     setAppUpdatePrefs({ sourcePolicy: policy });
     setDownloadErr('');
     setNeedPermission(false);
+    setPendingApkFile(null);
+    setVerifiedSha(null);
     void checkAppUpdate({ manual: true, openModalOnUpdate: false });
   };
 
@@ -270,6 +272,9 @@ export const AppUpdateModal: React.FC<{ onClose: () => void }> = ({ onClose }) =
               disabled={checking || downloading}
               onClick={() => {
                 setDownloadErr('');
+                setNeedPermission(false);
+                setPendingApkFile(null);
+                setVerifiedSha(null);
                 void checkAppUpdate({ manual: true, openModalOnUpdate: false });
               }}
               data-testid="update-recheck-btn"

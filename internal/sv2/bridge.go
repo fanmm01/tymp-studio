@@ -9,20 +9,53 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 )
 
-// DefaultBridgeDir is the known sv2-realtime-bridge v2.0 directory on this machine.
-const DefaultBridgeDir = `C:\Users\fanmm\Desktop\文件夹\sv2-realtime-bridge`
+// DefaultBridgeDir is empty by default so headless/server deployments never touch host paths
+// unless explicitly configured via --sv2-bridge.
+const DefaultBridgeDir = ""
 
 var (
 	ErrBridgeUnavailable    = errors.New("sv2-realtime-bridge directory not found or offline")
 	ErrConfirmRequired      = errors.New("SV2 live push requires valid confirmation token")
 	ErrDuplicateTargetTrack = errors.New("duplicate SV2 target track index")
 	ErrInvalidTargetTrack   = errors.New("invalid SV2 target track index (must be >= 1)")
+	ErrInvalidInstanceID    = errors.New("invalid SV2 instanceId")
+	ErrInstanceNotFound     = errors.New("target SV2 instance heartbeat not found")
+
+	reSafeInstanceID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 )
+
+// IsValidInstanceID validates that an SV2 instance ID contains only safe filename characters.
+func IsValidInstanceID(id string) bool {
+	return reSafeInstanceID.MatchString(id)
+}
+
+func escapeLuaString(s string) string {
+	var sb strings.Builder
+	sb.Grow(len(s) + 8)
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			sb.WriteString(`\\`)
+		case '"':
+			sb.WriteString(`\"`)
+		case '\n':
+			sb.WriteString(`\n`)
+		case '\r':
+			sb.WriteString(`\r`)
+		case 0:
+			sb.WriteString(`\0`)
+		default:
+			sb.WriteByte(s[i])
+		}
+	}
+	return sb.String()
+}
 
 func validateUniqueTargets(mappings []TrackMapping) error {
 	seen := make(map[int]string, len(mappings))
@@ -95,11 +128,8 @@ type BridgeClient struct {
 }
 
 func NewBridgeClient(dir string, exp *Exporter) *BridgeClient {
-	if strings.TrimSpace(dir) == "" {
-		dir = DefaultBridgeDir
-	}
 	return &BridgeClient{
-		dir:     dir,
+		dir:     strings.TrimSpace(dir),
 		exp:     exp,
 		pending: make(map[string]*PushPlan),
 	}
@@ -107,8 +137,32 @@ func NewBridgeClient(dir string, exp *Exporter) *BridgeClient {
 
 func (b *BridgeClient) Dir() string { return b.dir }
 
+// safeBridgeFile resolves prefix_<instanceID>.json strictly inside b.dir.
+func (b *BridgeClient) safeBridgeFile(prefix, instanceID string) (string, error) {
+	if strings.TrimSpace(b.dir) == "" {
+		return "", ErrBridgeUnavailable
+	}
+	if !IsValidInstanceID(instanceID) {
+		return "", ErrInvalidInstanceID
+	}
+	absDir, err := filepath.Abs(b.dir)
+	if err != nil {
+		return "", err
+	}
+	name := fmt.Sprintf("%s_%s.json", prefix, instanceID)
+	target := filepath.Join(absDir, name)
+	rel, err := filepath.Rel(absDir, target)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || strings.ContainsAny(rel, `/\`) {
+		return "", ErrInvalidInstanceID
+	}
+	return target, nil
+}
+
 // ListInstances inspects v2.0 hb_<id>.json heartbeat files (read-only, always safe).
 func (b *BridgeClient) ListInstances() ([]Instance, error) {
+	if strings.TrimSpace(b.dir) == "" {
+		return []Instance{}, nil
+	}
 	matches, err := filepath.Glob(filepath.Join(b.dir, "hb_*.json"))
 	if err != nil {
 		return nil, err
@@ -196,9 +250,12 @@ func ScanPolyphones(p *Payload) []PolyphoneHit {
 
 // PreparePush extracts the C99-cleaned payload and creates a single-use confirmation token (no write!).
 func (b *BridgeClient) PreparePush(ctx context.Context, tympText string, opts ExportOptions, instanceID, fileGuardKey string, trackMap []int) (*PushPlan, error) {
-	payload, err := b.exp.ExtractPayload(ctx, tympText, opts)
-	if err != nil {
-		return nil, err
+	instanceID = strings.TrimSpace(instanceID)
+	if !IsValidInstanceID(instanceID) {
+		return nil, ErrInvalidInstanceID
+	}
+	if strings.TrimSpace(b.dir) == "" {
+		return nil, ErrBridgeUnavailable
 	}
 	insts, _ := b.ListInstances()
 	var matched *Instance
@@ -207,6 +264,13 @@ func (b *BridgeClient) PreparePush(ctx context.Context, tympText string, opts Ex
 			matched = &insts[i]
 			break
 		}
+	}
+	if matched == nil {
+		return nil, ErrInstanceNotFound
+	}
+	payload, err := b.exp.ExtractPayload(ctx, tympText, opts)
+	if err != nil {
+		return nil, err
 	}
 	var rb [16]byte
 	_, _ = rand.Read(rb[:])
@@ -222,20 +286,16 @@ func (b *BridgeClient) PreparePush(ctx context.Context, tympText string, opts Ex
 		payload:      payload,
 	}
 	plan.ExpiresAt = plan.expTime.Format(time.RFC3339)
-	if matched != nil {
-		plan.Label = matched.Label
-		plan.ProjectFile = matched.ProjectFile
-		if !matched.Online {
-			plan.Warnings = append(plan.Warnings, "目标 SV2 实例当前心跳离线，请先在 SV2 侧栏开启 Bridge 监听")
-		}
-		if !matched.AllowEval {
-			plan.Warnings = append(plan.Warnings, "目标 SV2 实例未启用 allow_eval，写入将被拒绝")
-		}
-		if plan.FileGuardKey == "" && matched.ProjectFile != "" {
-			plan.FileGuardKey = filepath.Base(matched.ProjectFile)
-		}
-	} else {
-		plan.Warnings = append(plan.Warnings, "未在 Bridge 目录检测到该实例心跳文件")
+	plan.Label = matched.Label
+	plan.ProjectFile = matched.ProjectFile
+	if !matched.Online {
+		plan.Warnings = append(plan.Warnings, "目标 SV2 实例当前心跳离线，请先在 SV2 侧栏开启 Bridge 监听")
+	}
+	if !matched.AllowEval {
+		plan.Warnings = append(plan.Warnings, "目标 SV2 实例未启用 allow_eval，写入将被拒绝")
+	}
+	if plan.FileGuardKey == "" && matched.ProjectFile != "" {
+		plan.FileGuardKey = filepath.Base(matched.ProjectFile)
 	}
 	for i, tr := range payload.Tracks {
 		tgt := i + 1
@@ -270,7 +330,7 @@ func BuildSafeLua(plan *PushPlan) string {
 	var sb strings.Builder
 	sb.WriteString("local p = SV:getProject()\n")
 	if plan.FileGuardKey != "" {
-		gk := strings.ReplaceAll(strings.ReplaceAll(plan.FileGuardKey, `\`, `\\`), `"`, `\"`)
+		gk := escapeLuaString(plan.FileGuardKey)
 		sb.WriteString(fmt.Sprintf(
 			"if not string.find(p:getFileName() or \"\", \"%s\", 1, true) then error(\"WRONG_SV2_INSTANCE\") end\n", gk))
 	}
@@ -294,6 +354,7 @@ func BuildSafeLua(plan *PushPlan) string {
 		sb.WriteString("  end\n")
 		sb.WriteString("  local ref = tr:getGroupReference(1)\n")
 		sb.WriteString("  local grp = ref:getTarget()\n")
+		sb.WriteString("  local n\n")
 		var minOn, maxEnd int64
 		for ni, n := range tr.Notes {
 			if ni == 0 || n.Onset < minOn {
@@ -302,10 +363,10 @@ func BuildSafeLua(plan *PushPlan) string {
 			if n.Onset+n.Duration > maxEnd {
 				maxEnd = n.Onset + n.Duration
 			}
-			lyr := strings.ReplaceAll(strings.ReplaceAll(n.Lyrics, `\`, `\\`), `"`, `\"`)
+			lyr := escapeLuaString(n.Lyrics)
 			sb.WriteString(fmt.Sprintf(
-				"  local n%d = SV:create(\"Note\"); n%d:setTimeRange(%d, %d); n%d:setPitch(%d); n%d:setLyrics(\"%s\"); grp:addNote(n%d)\n",
-				ni, ni, n.Onset, n.Duration, ni, n.Pitch, ni, lyr, ni))
+				"  n = SV:create(\"Note\"); n:setTimeRange(%d, %d); n:setPitch(%d); n:setLyrics(\"%s\"); grp:addNote(n)\n",
+				n.Onset, n.Duration, n.Pitch, lyr))
 		}
 		if len(tr.Notes) > 0 {
 			sb.WriteString(fmt.Sprintf("  if not ref:isMain() then ref:setTimeRange(%d, %d) end\n", minOn, maxEnd))
@@ -333,8 +394,19 @@ func (b *BridgeClient) ConfirmPush(ctx context.Context, confirmToken string) (*P
 	if err := validateUniqueTargets(plan.TrackMappings); err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(b.dir) == "" {
+		return nil, ErrBridgeUnavailable
+	}
 	if _, err := os.Stat(b.dir); err != nil {
 		return nil, ErrBridgeUnavailable
+	}
+	reqPath, err := b.safeBridgeFile("req", plan.InstanceID)
+	if err != nil {
+		return nil, err
+	}
+	resPath, err := b.safeBridgeFile("res", plan.InstanceID)
+	if err != nil {
+		return nil, err
 	}
 
 	lua := BuildSafeLua(plan)
@@ -345,8 +417,6 @@ func (b *BridgeClient) ConfirmPush(ctx context.Context, confirmToken string) (*P
 		"action":      "eval",
 		"code":        lua,
 	})
-	reqPath := filepath.Join(b.dir, fmt.Sprintf("req_%s.json", plan.InstanceID))
-	resPath := filepath.Join(b.dir, fmt.Sprintf("res_%s.json", plan.InstanceID))
 	_ = os.Remove(resPath)
 	if err := os.WriteFile(reqPath, reqBody, 0o644); err != nil {
 		return nil, err

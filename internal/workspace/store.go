@@ -168,26 +168,49 @@ func NewStore(root string) (*Store, error) {
 
 func (s *Store) Root() string { return s.root }
 
+func isReservedWindowsName(seg string) bool {
+	base := seg
+	if dot := strings.IndexByte(base, '.'); dot >= 0 {
+		base = base[:dot]
+	}
+	switch strings.ToUpper(base) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	}
+	return false
+}
+
 // SafePath validates and resolves a workspace-relative path strictly inside root.
+// Allows "" or "." to resolve to s.realRoot (for directory listing); file operations
+// MUST use SafeFilePath to reject s.realRoot itself.
 func (s *Store) SafePath(rel string) (string, error) {
 	rel = strings.ReplaceAll(strings.TrimSpace(rel), "\\", "/")
 	if rel == "" || rel == "." {
 		return s.realRoot, nil
 	}
-	if strings.HasPrefix(rel, "/") || strings.Contains(rel, "\x00") {
+	if strings.HasPrefix(rel, "/") || strings.Contains(rel, "\x00") || strings.Contains(rel, ":") {
 		return "", ErrPathEscape
 	}
-	if len(rel) >= 2 && rel[1] == ':' {
-		return "", ErrPathEscape
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", ErrPathEscape
+		}
+		// Block all hidden/system dot-prefixed segments (.agents, .tymp-*, .git, .gemini, etc.)
+		if strings.HasPrefix(seg, ".") {
+			return "", ErrPathEscape
+		}
+		// Block Windows NTFS trailing dot/space normalization bypasses (e.g. ".tymp-users.json.")
+		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
+			return "", ErrPathEscape
+		}
+		if isReservedWindowsName(seg) {
+			return "", ErrPathEscape
+		}
 	}
 	cleaned := filepath.Clean(filepath.FromSlash(rel))
-	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(os.PathSeparator)) || filepath.IsAbs(cleaned) {
-		return "", ErrPathEscape
-	}
-	baseLow := strings.ToLower(filepath.Base(cleaned))
-	if baseLow == ".tymp-users.json" || baseLow == ".tymp-users.json.tmp" ||
-		baseLow == ".tymp-sessions.json" || baseLow == ".tymp-sessions.json.tmp" ||
-		baseLow == ".tymp-cloud-sync.json" || baseLow == ".tymp-cloud-sync.json.tmp" {
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(os.PathSeparator)) || filepath.IsAbs(cleaned) {
 		return "", ErrPathEscape
 	}
 	joined := filepath.Join(s.realRoot, cleaned)
@@ -212,6 +235,19 @@ func (s *Store) SafePath(rel string) (string, error) {
 		tail = append(tail, filepath.Base(probe))
 		probe = parent
 	}
+}
+
+// SafeFilePath validates a workspace-relative path and guarantees it points strictly inside
+// (and never equals) s.realRoot, preventing parent-directory escapes in meta/export suffixes.
+func (s *Store) SafeFilePath(rel string) (string, error) {
+	p, err := s.SafePath(rel)
+	if err != nil {
+		return "", err
+	}
+	if strings.EqualFold(filepath.Clean(p), filepath.Clean(s.realRoot)) {
+		return "", ErrPathEscape
+	}
+	return p, nil
 }
 
 func isInside(base, target string) bool {
@@ -288,7 +324,7 @@ func (s *Store) ListFiles(relDir string) ([]Entry, error) {
 }
 
 func (s *Store) ReadFile(rel string) (string, string, error) {
-	p, err := s.SafePath(rel)
+	p, err := s.SafeFilePath(rel)
 	if err != nil {
 		return "", "", err
 	}
@@ -306,7 +342,7 @@ func (s *Store) ReadFile(rel string) (string, string, error) {
 // CreateExclusive creates a new file atomically (O_CREATE|O_EXCL) and returns ErrAlreadyExists
 // without overwriting or touching the existing file if the target path already exists.
 func (s *Store) CreateExclusive(rel, content string) (string, error) {
-	p, err := s.SafePath(rel)
+	p, err := s.SafeFilePath(rel)
 	if err != nil {
 		return "", err
 	}
@@ -345,7 +381,7 @@ func (s *Store) CreateExclusive(rel, content string) (string, error) {
 // verifies the current on-disk SHA-256 matches inside the SAME critical section before writing,
 // returning *ConflictError (wrapping ErrConflict) on mismatch.
 func (s *Store) AtomicWriteIfMatch(rel, content, expectedSHA string, saveSnapshot bool, reason string) (string, error) {
-	p, err := s.SafePath(rel)
+	p, err := s.SafeFilePath(rel)
 	if err != nil {
 		return "", err
 	}
@@ -560,7 +596,7 @@ func (s *Store) writeSnapshotLocked(rel string, data []byte, reason string) erro
 }
 
 func (s *Store) ListSnapshots(rel string) ([]SnapshotInfo, error) {
-	if _, err := s.SafePath(rel); err != nil {
+	if _, err := s.SafeFilePath(rel); err != nil {
 		return nil, err
 	}
 	dir, ok := s.resolveHistoryDirForRead(rel)
@@ -601,7 +637,7 @@ func (s *Store) ListSnapshots(rel string) ([]SnapshotInfo, error) {
 }
 
 func (s *Store) RestoreSnapshot(rel, snapID string) (string, error) {
-	if _, err := s.SafePath(rel); err != nil {
+	if _, err := s.SafeFilePath(rel); err != nil {
 		return "", err
 	}
 	if strings.ContainsAny(snapID, `/\`) || strings.Contains(snapID, "..") || !strings.HasSuffix(snapID, ".snap") {
@@ -629,15 +665,31 @@ func (s *Store) DeleteFile(rel string) error {
 	return s.DeleteFileIfMatch(rel, "")
 }
 
-// DeleteFileIfMatch removes a file after verifying expectedSHA (when non-empty) under store mutex.
-// Returns *ConflictError if disk content differs from expectedSHA, or ErrNotFound if already missing.
-func (s *Store) DeleteFileIfMatch(rel, expectedSHA string) error {
-	p, err := s.SafePath(rel)
+// SaveSnapshot unconditionally persists a recovery snapshot of the current on-disk file
+// under store mutex (used before cloud-remote deletes where file content hasn't changed).
+func (s *Store) SaveSnapshot(rel, reason string) error {
+	p, err := s.SafeFilePath(rel)
 	if err != nil {
 		return err
 	}
-	if strings.EqualFold(p, s.realRoot) {
-		return ErrPathEscape
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, rerr := os.ReadFile(p)
+	if rerr != nil {
+		if errors.Is(rerr, os.ErrNotExist) {
+			return ErrNotFound
+		}
+		return rerr
+	}
+	return s.writeSnapshotLocked(rel, cur, reason)
+}
+
+// DeleteFileIfMatch removes a file after verifying expectedSHA (when non-empty) under store mutex.
+// Returns *ConflictError if disk content differs from expectedSHA, or ErrNotFound if already missing.
+func (s *Store) DeleteFileIfMatch(rel, expectedSHA string) error {
+	p, err := s.SafeFilePath(rel)
+	if err != nil {
+		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -673,7 +725,7 @@ func (s *Store) CreateDir(rel string) error {
 }
 
 func (s *Store) metaPath(rel string) (string, error) {
-	p, err := s.SafePath(rel)
+	p, err := s.SafeFilePath(rel)
 	if err != nil {
 		return "", err
 	}
@@ -798,7 +850,7 @@ func (s *Store) CreateTurnSnapshot(turnID string, relPaths []string) (map[string
 	}
 	existed := make(map[string]bool)
 	for _, rel := range relPaths {
-		p, err := s.SafePath(rel)
+		p, err := s.SafeFilePath(rel)
 		if err != nil {
 			continue
 		}
@@ -819,7 +871,7 @@ func (s *Store) CreateTurnSnapshot(turnID string, relPaths []string) (map[string
 func (s *Store) RollbackTurnSnapshot(turnID string, existed map[string]bool) error {
 	dir := filepath.Join(s.realRoot, ".tymp-history", "ai-turns", turnID)
 	for rel, had := range existed {
-		p, err := s.SafePath(rel)
+		p, err := s.SafeFilePath(rel)
 		if err != nil {
 			continue
 		}
@@ -847,11 +899,12 @@ func (s *Store) AppendAudit(entry any) error {
 	p := filepath.Join(s.realRoot, ".tymp-audit.jsonl")
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	_ = os.Chmod(p, 0o600)
 	_, err = f.Write(append(b, '\n'))
 	return err
 }

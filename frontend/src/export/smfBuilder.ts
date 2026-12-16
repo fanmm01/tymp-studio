@@ -131,8 +131,9 @@ export function buildSmfFromAst(ast: AstResponse, workIdx = 0): Uint8Array {
 
   let lastUspq = 0;
   for (const tc of collapsed) {
-    const bpm = tc.bpm < 1 ? 120 : tc.bpm;
-    const uspq = Math.floor(60000000.0 / bpm + 0.5) >>> 0;
+    const bpm = !Number.isFinite(tc.bpm) || tc.bpm < 1 ? 120 : tc.bpm;
+    const rawUspq = Math.floor(60000000.0 / bpm + 0.5);
+    const uspq = Math.max(1, Math.min(0xffffff, rawUspq)) >>> 0;
     if (uspq !== lastUspq) {
       metaEvs.push({
         tick: tc.tick,
@@ -207,9 +208,13 @@ export function buildSmfFromAst(ast: AstResponse, workIdx = 0): Uint8Array {
             dur = newEnd - grpPrevEnd;
             grpPrevEnd = newEnd;
           } else {
-            on = grpPrevEnd;
-            dur = Math.trunc((dnum * 8) / dden);
-            grpPrevEnd = on + dur;
+            grpBase = grpPrevEnd;
+            grpDen = dden;
+            grpAccNum = dnum;
+            const newEnd = grpBase + Math.trunc((grpAccNum * 8) / grpDen);
+            on = grpBase;
+            dur = newEnd - grpBase;
+            grpPrevEnd = newEnd;
           }
         } else {
           curGID = 0;

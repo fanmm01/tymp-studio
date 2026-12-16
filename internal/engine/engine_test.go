@@ -60,7 +60,9 @@ func TestEngineSvpJianpuAndPermissions(t *testing.T) {
 		t.Fatalf("expected version 196, got %v", svpDoc["version"])
 	}
 	// Bridge must reject missing/invalid confirm token
-	bridge := sv2.NewBridgeClient(t.TempDir(), svpExp)
+	bridgeDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(bridgeDir, "hb_inst1.json"), []byte(`{"instance_id":"inst1","label":"SV2","project_file":"demo.svp","online":true,"allow_eval":true}`), 0o644)
+	bridge := sv2.NewBridgeClient(bridgeDir, svpExp)
 	if _, err := bridge.ConfirmPush(ctx, "bogus-token"); err != sv2.ErrConfirmRequired {
 		t.Fatalf("expected ErrConfirmRequired, got %v", err)
 	}

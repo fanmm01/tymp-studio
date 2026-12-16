@@ -23,7 +23,7 @@ import (
 )
 
 // Version identifies the Tymp Studio / tymp-server application release version.
-const Version = "1.4.3"
+const Version = "1.4.4"
 
 type Options struct {
 	WorkspaceDir      string
@@ -220,6 +220,9 @@ func NewService(opts Options) (*Service, error) {
 			if ev.Type == "turn_applied" && ev.Turn != nil && ev.Turn.Changed && ev.Turn.FilePath != "" && ev.Turn.AfterText != "" {
 				if st := s.currentStore(); st != nil {
 					if sha, err := st.AtomicWrite(ev.Turn.FilePath, ev.Turn.AfterText, true, "cloud-ai-auto"); err == nil {
+						if s.Cloud != nil {
+							s.Cloud.RecordMirrorBaseline(st, ev.Turn.FilePath, sha)
+						}
 						pctx, pcancel := context.WithTimeout(context.Background(), 4*time.Second)
 						if len(ev.Turn.BeforeAST) == 0 && ev.Turn.BeforeText != "" {
 							if a, perr := s.Engine.ParseAST(pctx, ev.Turn.BeforeText, false); perr == nil {
@@ -248,6 +251,16 @@ func NewService(opts Options) (*Service, error) {
 }
 
 func (s *Service) Close() {
+	if s.AI != nil {
+		s.AI.KillAll()
+	}
+	s.userMu.Lock()
+	for _, u := range s.userSvcs {
+		if u.AI != nil {
+			u.AI.KillAll()
+		}
+	}
+	s.userMu.Unlock()
 	if s.Cloud != nil {
 		s.Cloud.Close()
 	}
@@ -354,9 +367,10 @@ func (s *Service) ForSession(sess *auth.Session) (*Service, error) {
 		AgyPath:           agyPath,
 		DisableAI:         rootSvc.Opts.DisableAI,
 		AllowAIFullAccess: false,
+		ScopedUser:        true,
 		StagingBaseURL:    rootSvc.AI.StagingBaseURL(),
-		InternalToken:     rootSvc.AI.InternalToken(),
-		BrainBaseDir:      rootSvc.Opts.BrainBaseDir,
+		// Intentionally omit InternalToken so each user orchestrator mints an isolated secret.
+		BrainBaseDir: rootSvc.Opts.BrainBaseDir,
 	}, userStore, rootSvc.Engine, func(ev ai.StreamEvent) {
 		rootSvc.Broadcast(Event{Topic: "ai", Owner: uname, Data: ev})
 		if ev.Type == "turn_applied" && ev.Turn != nil {
@@ -382,23 +396,49 @@ func (s *Service) FindTurnDraft(turnID string) (*ai.TurnDraft, bool) {
 	return nil, false
 }
 
-// RegisterProposal routes an internal --mcp staged proposal to whichever orchestrator owns prop.TurnID.
-func (s *Service) RegisterProposal(prop *ai.PatchProposal) (*ai.PatchProposal, error) {
-	if prop.TurnID != "" && !s.AI.HasTurn(prop.TurnID) {
-		s.userMu.Lock()
-		var target *ai.Orchestrator
-		for _, u := range s.userSvcs {
-			if u.AI.HasTurn(prop.TurnID) {
-				target = u.AI
-				break
-			}
-		}
-		s.userMu.Unlock()
-		if target != nil {
-			return target.RegisterProposal(prop)
+// ValidateInternalToken verifies that tok is a valid MCP callback token strictly for the
+// orchestrator owning turnID (preventing cross-tenant or unowned callback injection).
+func (s *Service) ValidateInternalToken(turnID, tok string) bool {
+	turnID = strings.TrimSpace(turnID)
+	tok = strings.TrimSpace(tok)
+	if turnID == "" || tok == "" {
+		return false
+	}
+	if s.AI.ValidateTurnToken(turnID, tok) {
+		return true
+	}
+	s.userMu.Lock()
+	defer s.userMu.Unlock()
+	for _, u := range s.userSvcs {
+		if u.AI.ValidateTurnToken(turnID, tok) {
+			return true
 		}
 	}
-	return s.AI.RegisterProposal(prop)
+	return false
+}
+
+// RegisterProposal routes an internal --mcp staged proposal strictly to whichever orchestrator
+// owns prop.TurnID. Empty or unknown turnIDs are rejected rather than falling back to root s.AI.
+func (s *Service) RegisterProposal(prop *ai.PatchProposal) (*ai.PatchProposal, error) {
+	if prop == nil || strings.TrimSpace(prop.TurnID) == "" {
+		return nil, ai.ErrTurnNotFound
+	}
+	if s.AI.HasTurn(prop.TurnID) {
+		return s.AI.RegisterProposal(prop)
+	}
+	s.userMu.Lock()
+	var target *ai.Orchestrator
+	for _, u := range s.userSvcs {
+		if u.AI.HasTurn(prop.TurnID) {
+			target = u.AI
+			break
+		}
+	}
+	s.userMu.Unlock()
+	if target != nil {
+		return target.RegisterProposal(prop)
+	}
+	return nil, ai.ErrTurnNotFound
 }
 
 func (s *Service) GetSystemInfo() SystemInfo {
@@ -406,10 +446,15 @@ func (s *Service) GetSystemInfo() SystemInfo {
 	if s.Opts.IsDesktop {
 		mode = "desktop"
 	}
+	st := s.currentStore()
+	rootDir := ""
+	if st != nil {
+		rootDir = st.Root()
+	}
 	return SystemInfo{
 		Version:           Version,
 		Mode:              mode,
-		WorkspaceRoot:     s.Store.Root(),
+		WorkspaceRoot:     rootDir,
 		AuthEnabled:       s.Auth.Enabled(),
 		AllowAIFullAccess: s.Opts.AllowAIFullAccess,
 		Capabilities:      s.Converter.Capabilities(),
@@ -420,7 +465,7 @@ func (s *Service) GetSystemInfo() SystemInfo {
 }
 
 func (s *Service) ListFiles(dir string) ([]workspace.Entry, error) {
-	return s.Store.ListFiles(dir)
+	return s.currentStore().ListFiles(dir)
 }
 
 // OpenScoreRaw reads a score and its sidecar metadata without invoking the C99 AST daemon.
@@ -442,11 +487,12 @@ func (s *Service) OpenScoreRaw(rel string) (*FileReadResult, error) {
 }
 
 func (s *Service) OpenScore(ctx context.Context, rel string) (*FileReadResult, error) {
-	content, sha, err := s.Store.ReadFile(rel)
+	st := s.currentStore()
+	content, sha, err := st.ReadFile(rel)
 	if err != nil {
 		return nil, err
 	}
-	meta, _ := s.Store.LoadMeta(rel)
+	meta, _ := st.LoadMeta(rel)
 	ast, err := s.Engine.ParseAST(ctx, content, false)
 	parseErr := ""
 	if err != nil {
@@ -661,7 +707,7 @@ func (s *Service) ExportToWorkspace(ctx context.Context, srcRel, content string,
 		outName = filepath.ToSlash(filepath.Join("opt", base+ext))
 	}
 	st := s.currentStore()
-	dstAbs, err := st.SafePath(outName)
+	dstAbs, err := st.SafeFilePath(outName)
 	if err != nil {
 		return "", "", err
 	}
@@ -676,19 +722,30 @@ func (s *Service) ExportToWorkspace(ctx context.Context, srcRel, content string,
 }
 
 func (s *Service) ExportTempBytes(ctx context.Context, content string, req converter.ExportRequest) ([]byte, string, string, error) {
+	extMap := map[string]string{
+		"tymp":       ".tymp",
+		"expanded":   ".expanded.tymp",
+		"musicxml":   ".musicxml",
+		"mid":        ".mid",
+		"midi":       ".mid",
+		"mscz":       ".mscz",
+		"pdf":        ".pdf",
+		"jianpu-pdf": ".pdf",
+		"jianpu-svg": ".html",
+		"wav":        ".wav",
+		"mp3":        ".mp3",
+		"svp":        ".svp",
+	}
+	fmtKey := strings.ToLower(strings.TrimSpace(req.Format))
+	ext, ok := extMap[fmtKey]
+	if !ok {
+		return nil, "", "", fmt.Errorf("unknown format: %s", req.Format)
+	}
 	tmpDir, err := os.MkdirTemp("", "tymp-dl-*")
 	if err != nil {
 		return nil, "", "", err
 	}
 	defer os.RemoveAll(tmpDir)
-	ext := "." + strings.ToLower(req.Format)
-	if req.Format == "expanded" {
-		ext = ".expanded.tymp"
-	} else if req.Format == "jianpu-pdf" {
-		ext = ".pdf"
-	} else if req.Format == "jianpu-svg" {
-		ext = ".html"
-	}
 	dst := filepath.Join(tmpDir, "score"+ext)
 	outcome, err := s.Converter.ExportToFileEx(ctx, content, req, dst)
 	if err != nil {
@@ -736,22 +793,27 @@ func (s *Service) SaveMetaChecked(rel string, meta *workspace.ProjectMeta, works
 }
 
 func (s *Service) LoadMeta(rel string) (*workspace.ProjectMeta, error) {
-	return s.Store.LoadMeta(rel)
+	return s.currentStore().LoadMeta(rel)
 }
 
 func (s *Service) SaveMeta(rel string, meta *workspace.ProjectMeta) error {
-	return s.Store.SaveMeta(rel, meta)
+	return s.currentStore().SaveMeta(rel, meta)
 }
 
 func (s *Service) ListSnapshots(rel string) ([]workspace.SnapshotInfo, error) {
-	return s.Store.ListSnapshots(rel)
+	return s.currentStore().ListSnapshots(rel)
 }
 
 func (s *Service) RestoreSnapshot(ctx context.Context, rel, snapID string) (*FileReadResult, error) {
-	if _, err := s.Store.RestoreSnapshot(rel, snapID); err != nil {
+	if _, err := s.currentStore().RestoreSnapshot(rel, snapID); err != nil {
 		return nil, err
 	}
 	return s.OpenScore(ctx, rel)
+}
+
+// CurrentStore returns the active workspace store safely under lock.
+func (s *Service) CurrentStore() *workspace.Store {
+	return s.currentStore()
 }
 
 func (s *Service) DesktopStartAIChat(req ai.ChatRequest) (string, error) {
@@ -763,8 +825,12 @@ func (s *Service) DesktopStartAIChat(req ai.ChatRequest) (string, error) {
 }
 
 func (s *Service) ElevateSession(sid, secret string, ttlMinutes int) (string, error) {
+	return s.ElevateSessionFromIP("", sid, secret, ttlMinutes)
+}
+
+func (s *Service) ElevateSessionFromIP(ip, sid, secret string, ttlMinutes int) (string, error) {
 	ttl := time.Duration(ttlMinutes) * time.Minute
-	until, err := s.Auth.Elevate(sid, secret, ttl)
+	until, err := s.Auth.ElevateFromIP(ip, sid, secret, ttl)
 	if err != nil {
 		return "", err
 	}

@@ -58,8 +58,10 @@ const mockApi = vi.hoisted(() => ({
   aiChat: vi.fn(),
   aiModels: vi.fn(),
   aiAcceptProposal: vi.fn(),
+  aiRollbackTurn: vi.fn(),
   aiListProposals: vi.fn(),
   aiListTurns: vi.fn(),
+  logout: vi.fn(),
 }));
 
 vi.mock('../../api/client', () => ({
@@ -111,6 +113,7 @@ describe('studioStore lifecycle & race condition guards (#2, #3, #4, #8, #9, #11
     });
     __resetStoreInternalTimersForTest();
     mockApi.authStatus.mockResolvedValue({ authEnabled: false, authenticated: true });
+    mockApi.logout.mockResolvedValue({ ok: true });
     mockApi.saveMeta.mockResolvedValue({ ok: true });
     mockApi.parseAST.mockImplementation(async (c: string) => stubAst(c.slice(0, 12)));
     mockApi.listFiles.mockResolvedValue([]);
@@ -684,5 +687,117 @@ describe('studioStore lifecycle & race condition guards (#2, #3, #4, #8, #9, #11
     state().redo();
     expect(state().meta.lyricDrafts).toEqual([]);
     expect(state().caret.col).toBe(0);
+  });
+
+  it('P0-5: logoutAccount guards unsaved changes, clears active document/files/AI sessions, and logs out', async () => {
+    state().loadOpenedResult(makeFileRes('secretA.tymp', 'Secret Content A', 'shaA'));
+    state().setContentRaw('Secret Unsaved Edit A', 'edit');
+    useStudioStore.setState({
+      files: [{ name: 'secretA.tymp', path: 'secretA.tymp', isDir: false, isScore: true, size: 16, modTime: '' }],
+      messages: [{ id: 'm1', role: 'user', text: 'private prompt', thoughts: [], tools: [], timestamp: '' }],
+    });
+
+    // 1) Cancelling unsaved prompt MUST abort logout and preserve document!
+    const pCancel = state().logoutAccount();
+    await Promise.resolve();
+    expect(state().unsavedPrompt).toBeTruthy();
+    state().resolveUnsavedPrompt('cancel');
+    expect(await pCancel).toBe(false);
+    expect(mockApi.logout).not.toHaveBeenCalled();
+    expect(state().filePath).toBe('secretA.tymp');
+
+    // 2) Choosing discard MUST unload active doc, clear files/messages, call api.logout & refreshAuth!
+    mockApi.authStatus.mockResolvedValueOnce({ authEnabled: true, authenticated: false });
+    const pDiscard = state().logoutAccount();
+    await Promise.resolve();
+    state().resolveUnsavedPrompt('discard');
+    expect(await pDiscard).toBe(true);
+    expect(mockApi.logout).toHaveBeenCalledTimes(1);
+    expect(state().filePath).toBe('');
+    expect(state().content).toBe('');
+    expect(state().files).toEqual([]);
+    expect(state().messages).toEqual([]);
+    expect(state().aiSessions).toEqual([]);
+    expect(state().auth?.authenticated).toBe(false);
+  });
+
+  it('P1-17: rollbackTurn updates savedSha and refuses to overwrite doc switched during async parseAST', async () => {
+    state().loadOpenedResult(makeFileRes('a.tymp', 'after-ai', 'sha-after'));
+    useStudioStore.setState({
+      turns: [{
+        turnId: 't1', filePath: 'a.tymp', permission: 'workspace-auto', prompt: 'p',
+        startedAt: '', beforeText: 'before-ai', changed: true, rolledBack: false,
+      }],
+    });
+
+    // Case 1: Clean rollback updates savedSha to tr.afterSha256 and pushes Undo entry
+    mockApi.aiRollbackTurn.mockResolvedValueOnce({
+      turnId: 't1', filePath: 'a.tymp', beforeText: 'before-ai', afterSha256: 'sha-before',
+      permission: 'workspace-auto', prompt: 'p', startedAt: '', changed: true, rolledBack: true,
+    });
+    await state().rollbackTurn('t1');
+    expect(state().content).toBe('before-ai');
+    expect(state().savedSha).toBe('sha-before');
+    expect(state().dirty).toBe(false);
+    expect(state().undoStack.at(-1)?.label).toBe('AI 回滚');
+
+    // Case 2: Switching to b.tymp while parseAST is pending MUST NOT overwrite b.tymp!
+    state().loadOpenedResult(makeFileRes('a.tymp', 'after-ai-2', 'sha-after-2'));
+    useStudioStore.setState({
+      turns: [{
+        turnId: 't2', filePath: 'a.tymp', permission: 'workspace-auto', prompt: 'p',
+        startedAt: '', beforeText: 'before-ai-2', changed: true, rolledBack: false,
+      }],
+    });
+    const parseDef = makeDeferred<AstResponse>();
+    mockApi.aiRollbackTurn.mockResolvedValueOnce({
+      turnId: 't2', filePath: 'a.tymp', beforeText: 'before-ai-2', afterSha256: 'sha-before-2',
+      permission: 'workspace-auto', prompt: 'p', startedAt: '', changed: true, rolledBack: true,
+    });
+    mockApi.parseAST.mockImplementationOnce(() => parseDef.promise);
+    const rbPromise = state().rollbackTurn('t2');
+    await Promise.resolve();
+    await Promise.resolve();
+    state().loadOpenedResult(makeFileRes('b.tymp', 'song-B-intact', 'sha-B'));
+    parseDef.resolve(stubAst('before-ai-2'));
+    await rbPromise;
+    expect(state().filePath).toBe('b.tymp');
+    expect(state().content).toBe('song-B-intact');
+    expect(state().savedSha).toBe('sha-B');
+  });
+
+  it('P2-16: handleAiEvent drops cross-score WS events and in-flight events after score switch', () => {
+    state().loadOpenedResult(makeFileRes('songA.tymp', 'A', 'shaA'));
+    state().handleAiEvent({
+      type: 'delta',
+      turnId: 'turn-other-score',
+      filePath: 'songB.tymp',
+      text: 'should NOT pollute songA!',
+      timestamp: new Date().toISOString(),
+    });
+    expect(state().messages).toEqual([]);
+    expect(state().aiSessions.every((s) => s.messages.length === 0)).toBe(true);
+  });
+
+  it('P2-17: applyExternalReload ignores delayed self-saved SHA1 echo after rapid SHA2 save', async () => {
+    state().loadOpenedResult(makeFileRes('fast.tymp', 'v0', 'sha0'));
+    state().setContentRaw('v1', 'e1');
+    mockApi.saveFile.mockResolvedValueOnce({ ok: true, sha256: 'sha1' });
+    await state().saveCurrentFile('manual');
+    state().setContentRaw('v2', 'e2');
+    mockApi.saveFile.mockResolvedValueOnce({ ok: true, sha256: 'sha2' });
+    await state().saveCurrentFile('manual');
+    state().setContentRaw('v3-unsaved', 'e3');
+
+    // Delayed WS save echo for SHA1 arrives after SHA2 succeeded -> MUST be silently ignored (no toast/reload)!
+    const prevToastId = state().toast?.id ?? 0;
+    await state().applyExternalReload('fast.tymp', 'save', 'sha1');
+    expect(mockApi.openFile).not.toHaveBeenCalled();
+    expect(state().toast?.id ?? 0).toBe(prevToastId);
+
+    // Genuine external SHA triggers warning while keeping unsaved buffer!
+    await state().applyExternalReload('fast.tymp', 'save', 'sha-external-other');
+    expect(state().toast?.kind).toBe('warn');
+    expect(state().content).toBe('v3-unsaved');
   });
 });

@@ -187,13 +187,38 @@ export function buildSetNoteLyricTx(
     if (first.segmentIdx === last.segmentIdx) {
       let rep = '';
       for (const tk of incoming) rep = joinWithSpacing(rep, tk);
-      nextMusic = nextMusic.slice(0, first.startOffset) + rep + nextMusic.slice(last.endOffset);
+      const firstIn = incoming[0] ?? '';
+      const lastIn = incoming[incoming.length - 1] ?? '';
+      const needLeftSpace =
+        first.startOffset > 0 &&
+        nextMusic[first.startOffset - 1] !== ' ' &&
+        nextMusic[first.startOffset - 1] !== '"' &&
+        (isAsciiToken(firstIn) || firstIn === '-');
+      const needRightSpace =
+        last.endOffset < nextMusic.length &&
+        nextMusic[last.endOffset] !== ' ' &&
+        nextMusic[last.endOffset] !== '"' &&
+        (isAsciiToken(lastIn) || lastIn === '-');
+      const piece = (needLeftSpace ? ' ' : '') + rep + (needRightSpace ? ' ' : '');
+      nextMusic = nextMusic.slice(0, first.startOffset) + piece + nextMusic.slice(last.endOffset);
     } else {
       // Replace one by one from right to left across *l|"..." segments to keep external |mf intact!
       const limit = Math.min(incoming.length, tokens.length - opts.targetSlot);
       for (let k = limit - 1; k >= 0; k--) {
         const sp = tokens[opts.targetSlot + k];
-        nextMusic = nextMusic.slice(0, sp.startOffset) + incoming[k] + nextMusic.slice(sp.endOffset);
+        const rep = incoming[k];
+        const needLeftSpace =
+          sp.startOffset > 0 &&
+          nextMusic[sp.startOffset - 1] !== ' ' &&
+          nextMusic[sp.startOffset - 1] !== '"' &&
+          (isAsciiToken(rep) || rep === '-');
+        const needRightSpace =
+          sp.endOffset < nextMusic.length &&
+          nextMusic[sp.endOffset] !== ' ' &&
+          nextMusic[sp.endOffset] !== '"' &&
+          (isAsciiToken(rep) || rep === '-');
+        const piece = (needLeftSpace ? ' ' : '') + rep + (needRightSpace ? ' ' : '');
+        nextMusic = nextMusic.slice(0, sp.startOffset) + piece + nextMusic.slice(sp.endOffset);
       }
       if (incoming.length > limit) {
         const seg = tokLine.segments[tokLine.segments.length - 1];

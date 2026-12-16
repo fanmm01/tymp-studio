@@ -102,17 +102,22 @@ export function gridEdit({ content, ast, caret, keys, key, selections, drafts, c
         if (!own.length) continue;
         for (const { line } of orderedCandidateAuxLines(ast, v, '+')) {
           const raw = music(line), fixed = spans(line);
+          const buf = Array.from(raw);
           for (let col = raw.length - 1; col >= own[0].colStart; col--) {
-            if (!isAuxSym(raw[col]) || fixed.some(([a,b]) => col >= a && col < b)) continue;
+            if (!isAuxSym(buf[col]) || fixed.some(([a,b]) => col >= a && col < b)) continue;
             const dest = own.reduce((c,r) => col >= r.colStart ? c + r.colEnd - r.colStart : c, col);
-            if (fixed.some(([a,b]) => dest >= a && dest < b) ||
-                (raw[dest]?.trim() && !isAuxSym(raw[dest]))) {
-              // Keep the colliding aux mark in place instead of rejecting the entire voice insert.
+            const destOccupied = dest < buf.length && buf[dest] !== ' ' && buf[dest] !== '\t';
+            if (fixed.some(([a,b]) => dest >= a && dest < b) || destOccupied) {
+              // Keep the colliding aux mark in place instead of overwriting another kept/protected char.
               voiceAuxProtected = true;
               continue;
             }
+            const ch = buf[col];
+            buf[col] = ' ';
+            while (buf.length <= dest) buf.push(' ');
+            buf[dest] = ch;
             const op = { kind: 'set_music_char' as const, line, headWidth: ast.headWidth };
-            tx.ops.push({ ...op, col, char: ' ' }, { ...op, col: dest, char: raw[col] });
+            tx.ops.push({ ...op, col, char: ' ' }, { ...op, col: dest, char: ch });
           }
         }
       }
@@ -206,12 +211,13 @@ export function gridEdit({ content, ast, caret, keys, key, selections, drafts, c
   if (res.nextDrafts.length) {
     res.tx.nextDrafts = res.nextDrafts.map(d => {
       const voiceDeleted = res.deletedRangesByLine.get(d.voiceLine) ?? [];
+      const totalShift = voiceDeleted.reduce(
+        (sum, r) => sum + Math.max(0, Math.min(d.col, r.colEnd) - r.colStart),
+        0
+      );
       return {
         ...d,
-        col: voiceDeleted.reduce(
-          (col, r) => (r.colStart < col ? col - (Math.min(col, r.colEnd) - r.colStart) : col),
-          d.col
-        ),
+        col: Math.max(0, d.col - totalShift),
       };
     });
   }
@@ -219,8 +225,8 @@ export function gridEdit({ content, ast, caret, keys, key, selections, drafts, c
   if (group && keys.confirm) {
     for (const v of ast.voices) {
       if (v.line === caret.line) continue;
-      const voiceDeleted = res.deletedRangesByLine.get(v.line) ?? [];
-      const count = v.notes.filter(n => !n.isRest && !n.tieStop && voiceDeleted.some(r =>
+      const voiceErased = res.erasedRangesByLine.get(v.line) ?? [];
+      const count = v.notes.filter(n => !n.isRest && !n.tieStop && voiceErased.some(r =>
         r.colStart <= noteSourceCol(n) && noteSourceCol(n) < r.colEnd)).length;
       if (count) affected.push('L' + v.line + ' ' + (v.nameZh || v.id) + '（' + count + ' 音）');
     }

@@ -3,12 +3,14 @@ package server
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -43,6 +45,7 @@ type HTTPServer struct {
 	unsubEvent     func()
 	desktopToken   string
 	releasesDir    string
+	publicBaseURL  string
 	onDesktopDirty func(dirty bool, filePath string)
 	onDesktopClose func()
 }
@@ -114,6 +117,29 @@ func isAllowedDesktopOrigin(origin string) bool {
 		strings.HasPrefix(low, "http://localhost:")
 }
 
+func isAllowedDesktopHost(host string) bool {
+	if host == "" {
+		return true
+	}
+	h := host
+	if sh, _, err := net.SplitHostPort(host); err == nil {
+		h = sh
+	}
+	h = strings.Trim(strings.ToLower(strings.TrimSpace(h)), "[]")
+	return h == "wails.localhost" || auth.IsLoopbackAddr(h)
+}
+
+func auditSessionLabel(sess *auth.Session) string {
+	if sess == nil {
+		return ""
+	}
+	fp := auth.SessionFingerprint(sess.ID)
+	if sess.Username != "" {
+		return sess.Role + ":" + sess.Username + ":" + fp
+	}
+	return sess.Role + ":" + fp
+}
+
 func (s *HTTPServer) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -134,9 +160,18 @@ func (s *HTTPServer) Handler() http.Handler {
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
-			// Require desktop token on cross-origin TCP loopback API calls (exempt internal MCP endpoint which has its own token)
-			if strings.HasPrefix(r.URL.Path, "/api/") && r.Header.Get("Origin") != "" {
-				if r.Header.Get("X-Tymp-Desktop-Token") != s.desktopToken && r.URL.Query().Get("dtok") != s.desktopToken {
+			// Unconditionally require desktop token & loopback Host on ALL /api/ requests
+			// (exempt /internal/* which validates its own per-turn MCP token + loopback peer).
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				if !isAllowedDesktopHost(r.Host) {
+					writeErr(w, http.StatusForbidden, errors.New("non-loopback host rejected"))
+					return
+				}
+				gotHdr := r.Header.Get("X-Tymp-Desktop-Token")
+				gotQry := r.URL.Query().Get("dtok")
+				okHdr := len(gotHdr) == len(s.desktopToken) && subtle.ConstantTimeCompare([]byte(gotHdr), []byte(s.desktopToken)) == 1
+				okQry := len(gotQry) == len(s.desktopToken) && subtle.ConstantTimeCompare([]byte(gotQry), []byte(s.desktopToken)) == 1
+				if !okHdr && !okQry {
 					writeErr(w, http.StatusForbidden, errors.New("missing or invalid desktop loopback token"))
 					return
 				}
@@ -173,6 +208,14 @@ func (s *HTTPServer) broadcastWS(ev app.Event) {
 	for _, c := range list {
 		// Strict per-account event isolation: users only receive their own workspace/AI events.
 		if c.owner != ev.Owner {
+			continue
+		}
+		// Disconnect/skip WebSocket clients whose session was logged out or expired.
+		if !s.svc.Auth.IsSessionActive(c.sessID) {
+			s.wsMu.Lock()
+			delete(s.wsClients, c)
+			s.wsMu.Unlock()
+			_ = c.c.Close()
 			continue
 		}
 		if ev.Topic == "ai" && !s.svc.Auth.SessionHasAI(c.sessID) {
@@ -495,6 +538,10 @@ func (s *HTTPServer) routes() {
 	}))
 
 	s.mux.HandleFunc("/api/v1/auth/logout", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		if c, err := r.Cookie(auth.CookieName); err == nil {
 			s.svc.Auth.Logout(c.Value)
 		}
@@ -511,13 +558,22 @@ func (s *HTTPServer) routes() {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		if r.Header.Get("X-Tymp-Internal-Token") != s.svc.AI.InternalToken() {
+		if !auth.IsLoopbackAddr(r.RemoteAddr) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		gotTok := strings.TrimSpace(r.Header.Get("X-Tymp-Internal-Token"))
+		if gotTok == "" {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
 		var prop ai.PatchProposal
 		if err := json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&prop); err != nil {
 			writeErr(w, 400, err)
+			return
+		}
+		if !s.svc.ValidateInternalToken(prop.TurnID, gotTok) {
+			w.WriteHeader(http.StatusForbidden)
 			return
 		}
 		out, err := s.svc.RegisterProposal(&prop)
@@ -534,13 +590,17 @@ func (s *HTTPServer) routes() {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		if r.Header.Get("X-Tymp-Internal-Token") != s.svc.AI.InternalToken() {
+		if !auth.IsLoopbackAddr(r.RemoteAddr) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
 		turnID := strings.TrimSpace(r.URL.Query().Get("turnId"))
 		if turnID == "" {
 			writeErr(w, 400, fmt.Errorf("turnId is required"))
+			return
+		}
+		if !s.svc.ValidateInternalToken(turnID, r.Header.Get("X-Tymp-Internal-Token")) {
+			w.WriteHeader(http.StatusForbidden)
 			return
 		}
 		draft, ok := s.svc.FindTurnDraft(turnID)
@@ -1223,8 +1283,12 @@ func (s *HTTPServer) routes() {
 		s.svc.Audio.ServeSoundFont(w, r)
 	}))
 
-	// SV2 live bridge endpoints (pre-write confirmation enforced!)
-	s.mux.HandleFunc("/api/v1/sv2/instances", s.requireAuth(func(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
+	// SV2 live bridge endpoints (desktop/admin only + pre-write confirmation enforced!)
+	s.mux.HandleFunc("/api/v1/sv2/instances", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		if sess.Role == auth.RoleUser {
+			writeErr(w, http.StatusForbidden, auth.ErrAdminRequired)
+			return
+		}
 		list, err := s.svc.Sv2Bridge.ListInstances()
 		if err != nil {
 			writeErr(w, 500, err)
@@ -1233,7 +1297,15 @@ func (s *HTTPServer) routes() {
 		writeJSON(w, 200, map[string]any{"instances": list, "bridgeDir": s.svc.Sv2Bridge.Dir()})
 	}))
 
-	s.mux.HandleFunc("/api/v1/sv2/prepare", s.requireAuth(func(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
+	s.mux.HandleFunc("/api/v1/sv2/prepare", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if sess.Role == auth.RoleUser {
+			writeErr(w, http.StatusForbidden, auth.ErrAdminRequired)
+			return
+		}
 		var body struct {
 			Content      string            `json:"content"`
 			Opts         sv2.ExportOptions `json:"opts"`
@@ -1253,7 +1325,15 @@ func (s *HTTPServer) routes() {
 		writeJSON(w, 200, plan)
 	}))
 
-	s.mux.HandleFunc("/api/v1/sv2/confirm", s.requireAuth(func(w http.ResponseWriter, r *http.Request, _ *auth.Session) {
+	s.mux.HandleFunc("/api/v1/sv2/confirm", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if sess.Role == auth.RoleUser {
+			writeErr(w, http.StatusForbidden, auth.ErrAdminRequired)
+			return
+		}
 		var body struct {
 			ConfirmToken string `json:"confirmToken"`
 		}
@@ -1318,6 +1398,10 @@ func (s *HTTPServer) routes() {
 	}))
 
 	s.mux.HandleFunc("/api/v1/ai/elevate", s.requireAIAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		if sess.Role == auth.RoleUser {
 			writeErr(w, http.StatusForbidden, auth.ErrAdminRequired)
 			return
@@ -1330,19 +1414,32 @@ func (s *HTTPServer) routes() {
 			writeErr(w, 400, err)
 			return
 		}
-		until, err := s.svc.ElevateSession(sess.ID, body.Secret, body.TTLMinutes)
+		until, err := s.svc.ElevateSessionFromIP(auth.ClientIP(r), sess.ID, body.Secret, body.TTLMinutes)
 		if err != nil {
-			code := 403
-			if errors.Is(err, auth.ErrUnauthorized) {
-				code = 401
+			if errors.Is(err, auth.ErrRateLimited) {
+				writeErr(w, http.StatusTooManyRequests, err)
+				return
 			}
-			writeErr(w, code, err)
+			// Return 403 (with distinct code) instead of 401 so clients do not treat wrong
+			// elevation passwords as expired session tokens.
+			if errors.Is(err, auth.ErrUnauthorized) {
+				writeJSON(w, http.StatusForbidden, map[string]any{
+					"error": "提权密码校验失败",
+					"code":  "invalid_elevation_secret",
+				})
+				return
+			}
+			writeErr(w, http.StatusForbidden, err)
 			return
 		}
 		writeJSON(w, 200, map[string]any{"ok": true, "elevatedUntil": until})
 	}))
 
 	s.mux.HandleFunc("/api/v1/ai/chat", s.requireAIAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		usvc, ok := s.scopedService(w, sess)
 		if !ok {
 			return
@@ -1352,13 +1449,13 @@ func (s *HTTPServer) routes() {
 			writeErr(w, 400, err)
 			return
 		}
-		req.SessionID = sess.ID
+		req.SessionID = auditSessionLabel(sess)
 		elev, _ := s.svc.Auth.IsElevated(sess.ID)
 		req.HasValidElevationToken = (elev && sess.Role != auth.RoleUser) || s.svc.Opts.IsDesktop
 		turnID, err := usvc.AI.StartChat(req)
 		if err != nil {
 			code := 400
-			if errors.Is(err, ai.ErrFullAccessDisabled) || errors.Is(err, ai.ErrElevationRequired) {
+			if errors.Is(err, ai.ErrFullAccessDisabled) || errors.Is(err, ai.ErrElevationRequired) || errors.Is(err, ai.ErrArtifactAccessDenied) {
 				code = 403
 			}
 			writeErr(w, code, err)
@@ -1368,6 +1465,10 @@ func (s *HTTPServer) routes() {
 	}))
 
 	s.mux.HandleFunc("/api/v1/ai/kill", s.requireAIAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		usvc, ok := s.scopedService(w, sess)
 		if !ok {
 			return
@@ -1376,11 +1477,15 @@ func (s *HTTPServer) routes() {
 			TurnID string `json:"turnId"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		okKill := usvc.AI.KillTurn(body.TurnID, sess.ID)
+		okKill := usvc.AI.KillTurn(body.TurnID, auditSessionLabel(sess))
 		writeJSON(w, 200, map[string]bool{"killed": okKill})
 	}))
 
 	s.mux.HandleFunc("/api/v1/ai/proposals/", s.requireAIAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		usvc, ok := s.scopedService(w, sess)
 		if !ok {
 			return
@@ -1394,7 +1499,7 @@ func (s *HTTPServer) routes() {
 		id, action := parts[0], parts[1]
 		switch action {
 		case "accept":
-			p, err := usvc.AI.AcceptProposal(id, sess.ID)
+			p, err := usvc.AI.AcceptProposal(id, auditSessionLabel(sess))
 			if err != nil {
 				code := 500
 				if errors.Is(err, ai.ErrTurnNotFound) {
@@ -1413,9 +1518,13 @@ func (s *HTTPServer) routes() {
 			}})
 			writeJSON(w, 200, p)
 		case "reject":
-			p, err := usvc.AI.RejectProposal(id, sess.ID)
+			p, err := usvc.AI.RejectProposal(id, auditSessionLabel(sess))
 			if err != nil {
-				writeErr(w, 404, err)
+				code := http.StatusNotFound
+				if errors.Is(err, ai.ErrProposalNotPending) {
+					code = http.StatusConflict
+				}
+				writeErr(w, code, err)
 				return
 			}
 			writeJSON(w, 200, p)
@@ -1425,6 +1534,10 @@ func (s *HTTPServer) routes() {
 	}))
 
 	s.mux.HandleFunc("/api/v1/ai/turns/", s.requireAIAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		usvc, ok := s.scopedService(w, sess)
 		if !ok {
 			return
@@ -1432,7 +1545,7 @@ func (s *HTTPServer) routes() {
 		tail := strings.TrimPrefix(r.URL.Path, "/api/v1/ai/turns/")
 		parts := strings.Split(tail, "/")
 		if len(parts) == 2 && parts[1] == "rollback" {
-			tr, err := usvc.AI.RollbackTurn(parts[0], sess.ID)
+			tr, err := usvc.AI.RollbackTurn(parts[0], auditSessionLabel(sess))
 			if err != nil {
 				code := 404
 				if errors.Is(err, ai.ErrWorkspaceMismatch) {
@@ -1441,7 +1554,12 @@ func (s *HTTPServer) routes() {
 				writeErr(w, code, err)
 				return
 			}
-			usvc.Broadcast(app.Event{Topic: "file_changed", Owner: sessionOwner(sess), Data: map[string]string{"path": tr.FilePath, "source": "ai-rollback"}})
+			usvc.Broadcast(app.Event{Topic: "file_changed", Owner: sessionOwner(sess), Data: map[string]string{
+				"path":          tr.FilePath,
+				"source":        "ai-rollback",
+				"sha256":        tr.AfterSHA256,
+				"workspaceRoot": tr.WorkspaceRoot,
+			}})
 			writeJSON(w, 200, tr)
 			return
 		}
@@ -1979,9 +2097,10 @@ func (s *HTTPServer) routes() {
 					FilePath            string `json:"filePath"`
 				}
 				_ = json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&body)
+				st := s.svc.CurrentStore()
 				// Pre-check local desktop file SHA before accepting remotely so local edits aren't silently clobbered.
-				if body.ExpectedLocalSHA256 != "" && body.FilePath != "" {
-					if _, curSHA, rerr := s.svc.Store.ReadFile(body.FilePath); rerr == nil && curSHA != body.ExpectedLocalSHA256 {
+				if body.ExpectedLocalSHA256 != "" && body.FilePath != "" && st != nil {
+					if _, curSHA, rerr := st.ReadFile(body.FilePath); rerr == nil && curSHA != body.ExpectedLocalSHA256 {
 						writeJSON(w, http.StatusConflict, map[string]any{
 							"error":         "本地文件在审批前已发生改动，已拒绝覆盖（请先重载或处理冲突）",
 							"code":          "local_conflict",
@@ -1996,12 +2115,13 @@ func (s *HTTPServer) routes() {
 					return
 				}
 				// Apply accepted proposal atomically to the local desktop workspace (with snapshot) so local disk stays consistent!
-				if p.FilePath != "" && p.ProposedText != "" {
-					localSHA, werr := s.svc.Store.AtomicWrite(p.FilePath, p.ProposedText, true, "cloud-ai-accept")
+				if p.FilePath != "" && p.ProposedText != "" && st != nil {
+					localSHA, werr := st.AtomicWrite(p.FilePath, p.ProposedText, true, "cloud-ai-accept")
 					if werr != nil {
 						writeErr(w, 500, fmt.Errorf("云端已接受补丁，但写入本地工作区失败: %w", werr))
 						return
 					}
+					s.svc.Cloud.RecordMirrorBaseline(st, p.FilePath, localSHA)
 					p.AfterSHA256 = localSHA
 					if len(p.PreviewAST) == 0 {
 						pctx, pcancel := context.WithTimeout(r.Context(), 4*time.Second)
@@ -2014,7 +2134,7 @@ func (s *HTTPServer) routes() {
 						"path":          p.FilePath,
 						"source":        "cloud-ai-accept",
 						"sha256":        localSHA,
-						"workspaceRoot": s.svc.Store.Root(),
+						"workspaceRoot": st.Root(),
 					}})
 				}
 				writeJSON(w, 200, p)
@@ -2044,13 +2164,17 @@ func (s *HTTPServer) routes() {
 					return
 				}
 				if tr.FilePath != "" && tr.BeforeText != "" {
-					if localSHA, werr := s.svc.Store.AtomicWrite(tr.FilePath, tr.BeforeText, true, "cloud-ai-rollback"); werr == nil {
-						s.svc.Broadcast(app.Event{Topic: "file_changed", Data: map[string]string{
-							"path":          tr.FilePath,
-							"source":        "cloud-ai-rollback",
-							"sha256":        localSHA,
-							"workspaceRoot": s.svc.Store.Root(),
-						}})
+					if st := s.svc.CurrentStore(); st != nil {
+						if localSHA, werr := st.AtomicWrite(tr.FilePath, tr.BeforeText, true, "cloud-ai-rollback"); werr == nil {
+							tr.AfterSHA256 = localSHA
+							s.svc.Cloud.RecordMirrorBaseline(st, tr.FilePath, localSHA)
+							s.svc.Broadcast(app.Event{Topic: "file_changed", Data: map[string]string{
+								"path":          tr.FilePath,
+								"source":        "cloud-ai-rollback",
+								"sha256":        localSHA,
+								"workspaceRoot": st.Root(),
+							}})
+						}
 					}
 				}
 				writeJSON(w, 200, tr)

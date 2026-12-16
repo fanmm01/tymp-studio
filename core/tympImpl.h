@@ -100,6 +100,7 @@ typedef struct {
     int  src_acc;         /* 解析时后缀变音(不含固定变音) */
     int  hold_limit;      /* Exclusive end column for an explicit sustain chain. */
     int  src_fixed_alter; /* 解析时刻该音级的固定变音快照(rechain 不被行尾覆盖) */
+    int  clear_fixed;     /* 显式 ~ 还原记号: 阻止后续机动行 |@[...] 覆写本音变音 */
     int  src_oct_base;    /* 若 >0,表示从此音起谱内 >N 重置了音区基准 */
     int  no_lyric;        /* 大跨度裸括号 (...) 内不分配歌词 */
     int  is_chord;        /* 与前一音同刻 */

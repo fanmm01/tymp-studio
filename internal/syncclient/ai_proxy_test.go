@@ -94,10 +94,11 @@ func TestDesktopLocalVsCloudAgyProxyAndProposalSync(t *testing.T) {
 		IsDesktop:    false,
 		AgyPath:      mockAgy,
 		AuthConfig: auth.Config{
-			Enabled:        true,
-			PasswordHash:   hash,
-			APITokenSHA256: ai.SHA256Hex(inviteToken),
-			AllowRegister:  true,
+			Enabled:            true,
+			PasswordHash:       hash,
+			APITokenSHA256:     ai.SHA256Hex("admin-static-tok-test"),
+			AIInviteCodeSHA256: ai.SHA256Hex(inviteToken),
+			AllowRegister:      true,
 		},
 	})
 	if err != nil {
@@ -406,10 +407,11 @@ func TestDesktopCloudArtifactProxyAndUserIsolation(t *testing.T) {
 		AgyPath:      mockAgy,
 		BrainBaseDir: brainBase,
 		AuthConfig: auth.Config{
-			Enabled:        true,
-			PasswordHash:   hash,
-			APITokenSHA256: ai.SHA256Hex(inviteToken),
-			AllowRegister:  true,
+			Enabled:            true,
+			PasswordHash:       hash,
+			APITokenSHA256:     ai.SHA256Hex("admin-static-tok-test"),
+			AIInviteCodeSHA256: ai.SHA256Hex(inviteToken),
+			AllowRegister:      true,
 		},
 	})
 	if err != nil {

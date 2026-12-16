@@ -813,6 +813,9 @@ func TestEngineParseASTCancelRecovery(t *testing.T) {
 // #19: SV2 PreparePush rejects duplicate target track indices (and invalid <= 0 indices) with HTTP 400.
 func TestSV2PrepareRejectsDuplicateTrackTargets(t *testing.T) {
 	svc, ts, _ := newTestServer(t)
+	bridgeDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(bridgeDir, "hb_inst1.json"), []byte(`{"instance_id":"inst1","label":"SV2","online":true,"allow_eval":true}`), 0o644)
+	svc.Sv2Bridge = sv2.NewBridgeClient(bridgeDir, svc.SvpExp)
 	twoVocals := "Duet by Tester\n" +
 		"instruments:Vocal\n" +
 		"   { |4/4 |=C |vb120 }||                |\n" +

@@ -27,7 +27,7 @@ var (
 	ErrReservedUsername    = errors.New("该用户名为系统保留名，请更换其他用户名")
 	ErrInvalidPassword     = errors.New("密码长度须为 6-128 位")
 	ErrUserExists          = errors.New("该用户名已被注册")
-	ErrInviteNotConfigured = errors.New("服务端尚未配置 AI 邀请码（--token）")
+	ErrInviteNotConfigured = errors.New("服务端尚未配置 AI 邀请码（--ai-invite-code）")
 	ErrInvalidInviteCode   = errors.New("邀请码无效，请核对后重试")
 	ErrAIInviteRequired    = errors.New("AI 辅助编曲功能需要有效邀请码，请先输入邀请码解锁")
 	ErrAdminRequired       = errors.New("仅管理员账号可执行此操作")
@@ -44,8 +44,8 @@ var (
 )
 
 // UserRecord stores a single registered user account persisted in `.tymp-users.json` (mode 0600).
-// Once AIUnlocked is set true via a valid invite code (server --token), it stays true permanently
-// even if the server later rotates --token.
+// Once AIUnlocked is set true via a valid invite code (--ai-invite-code), it stays true permanently
+// even if the server later rotates the invite code.
 type UserRecord struct {
 	Username     string `json:"username"`
 	PasswordHash string `json:"passwordHash"`
@@ -165,12 +165,13 @@ func (m *Manager) AllowRegister() bool {
 }
 
 func (m *Manager) InviteConfigured() bool {
-	return strings.TrimSpace(m.cfg.APITokenSHA256) != ""
+	return strings.TrimSpace(m.cfg.AIInviteCodeSHA256) != ""
 }
 
-// VerifyInviteCode compares a user-supplied invite code in constant time against the server --token.
+// VerifyInviteCode compares a user-supplied invite code in constant time against --ai-invite-code.
+// Strictly separate from admin --token (APITokenSHA256) so invite codes never grant admin access.
 func (m *Manager) VerifyInviteCode(code string) bool {
-	want := strings.ToLower(strings.TrimSpace(m.cfg.APITokenSHA256))
+	want := strings.ToLower(strings.TrimSpace(m.cfg.AIInviteCodeSHA256))
 	c := strings.TrimSpace(code)
 	if want == "" || c == "" {
 		return false

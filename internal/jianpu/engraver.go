@@ -31,16 +31,37 @@ type AstWork struct {
 }
 
 type AstTimeSeg struct {
-	Work        int     `json:"work"`
-	StartCol    int     `json:"startCol"`
-	MeasureBase int     `json:"measureBase"`
-	MCols       int     `json:"mcols"`
-	Beats       int     `json:"beats"`
-	BeatType    int     `json:"beatType"`
-	Accu        int     `json:"accu"`
-	Fifths      int     `json:"fifths"`
-	IsMinor     bool    `json:"isMinor"`
-	Tempo       float64 `json:"tempo"`
+	Work         int     `json:"work"`
+	StartCol     int     `json:"startCol"`
+	MeasureBase  int     `json:"measureBase"`
+	MCols        int     `json:"mcols"`
+	Beats        int     `json:"beats"`
+	BeatType     int     `json:"beatType"`
+	Accu         int     `json:"accu"`
+	Fifths       int     `json:"fifths"`
+	IsMinor      bool    `json:"isMinor"`
+	Tempo        float64 `json:"tempo"`
+	DisplayTempo float64 `json:"displayTempo"`
+	TempoUnit    string  `json:"tempoUnit"`
+}
+
+func formatTempoHeader(seg AstTimeSeg) string {
+	bpm := seg.DisplayTempo
+	if bpm <= 0 {
+		bpm = seg.Tempo
+	}
+	if bpm <= 0 {
+		bpm = 120
+	}
+	glyph := "♩"
+	if seg.TempoUnit == "dotted-quarter" {
+		glyph = "♩."
+	}
+	rounded := math.Round(bpm*100) / 100
+	if math.Abs(rounded-math.Round(rounded)) < 1e-6 {
+		return fmt.Sprintf("%s=%.0f", glyph, rounded)
+	}
+	return fmt.Sprintf("%s=%g", glyph, rounded)
 }
 
 type AstVoice struct {
@@ -157,9 +178,13 @@ func computeNoteSpans(notes []AstNote) []noteSpan {
 					endTick = newEnd
 					grpPrevEnd = newEnd
 				} else {
+					grpBase = grpPrevEnd
+					grpDen = dden
+					grpAccNum = dnum
+					newEnd := grpBase + grpAccNum/grpDen
 					startTick = grpPrevEnd
-					endTick = startTick + dnum/dden
-					grpPrevEnd = endTick
+					endTick = newEnd
+					grpPrevEnd = newEnd
 				}
 			} else {
 				curGid = 0
@@ -404,8 +429,8 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 			if strings.TrimSpace(w.Author) != "" {
 				cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="96" text-anchor="end" class="jp-meta">%s</text>`, pageW-marginR, escXML(w.Author)))
 			}
-			cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="98" class="jp-meta" font-weight="600">%s   %d/%d   ♩=%.0f</text>`,
-				marginL, escXML(keyLabel(seg.Fifths, seg.IsMinor)), seg.Beats, seg.BeatType, seg.Tempo))
+			cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="98" class="jp-meta" font-weight="600">%s   %d/%d   %s</text>`,
+				marginL, escXML(keyLabel(seg.Fifths, seg.IsMinor)), seg.Beats, seg.BeatType, escXML(formatTempoHeader(seg))))
 			y = 122.0
 		} else {
 			cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="34" text-anchor="middle" font-size="11" fill="#6b7280">%s</text>`, pageW/2, escXML(w.Title)))
@@ -570,10 +595,11 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 
 			// Render non-chord notes inside [cLo, cHi)
 			type ulSpan struct {
-				x1, x2 float64
-				lines  int
-				beat   int
-				grpID  int
+				x1, x2  float64
+				lines   int
+				measure int
+				beat    int
+				grpID   int
 			}
 			type tupletBrk struct {
 				tmActual int
@@ -688,12 +714,26 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 					cur.WriteString(fmt.Sprintf(`<circle cx="%.1f" cy="%.1f" r="1.4" fill="#111827"/>`, nx+7.5, noteY-4))
 				}
 				if nUL > 0 {
-					beatIdx := int(math.Floor((visStartF - float64(cLo)) / 4.0))
+					mIdx := mStart
+					for m := mStart; m < mEnd; m++ {
+						if visStartF >= float64(spans[m].startCol)-1e-6 && visStartF < float64(spans[m].endCol)-1e-6 {
+							mIdx = m
+							break
+						}
+					}
+					mSpan := spans[mIdx]
+					beatCols := 4.0
+					if mSpan.beatType == 8 && mSpan.beats >= 3 && mSpan.beats%3 == 0 {
+						beatCols = 6.0
+					} else if curSeg.Accu > 0 {
+						beatCols = float64(curSeg.Accu)
+					}
+					beatIdx := int(math.Floor((visStartF - float64(mSpan.startCol) + 1e-6) / beatCols))
 					halfW := 5.2
 					if isFracGrp {
 						halfW = math.Min(5.2, math.Max(3.2, visDurF*colW*0.42))
 					}
-					uls = append(uls, ulSpan{x1: nx - halfW, x2: nx + halfW, lines: nUL, beat: beatIdx, grpID: nt.GrpID})
+					uls = append(uls, ulSpan{x1: nx - halfW, x2: nx + halfW, lines: nUL, measure: mIdx, beat: beatIdx, grpID: nt.GrpID})
 				}
 				// Prolongation dashes '-' for half / dotted-half / whole notes
 				if !nt.IsRest && !isFracGrp && visDurF >= 7.9 {
@@ -809,7 +849,7 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 						continue
 					}
 					j := i
-					for j+1 < len(uls) && uls[j+1].lines >= lvl &&
+					for j+1 < len(uls) && uls[j+1].lines >= lvl && uls[j+1].measure == uls[i].measure &&
 						((uls[i].grpID > 0 && uls[j+1].grpID == uls[i].grpID) ||
 							(uls[i].grpID == 0 && uls[j+1].grpID == 0 && uls[j+1].beat == uls[i].beat)) {
 						j++

@@ -50,9 +50,11 @@ public class TympAppUpdaterPlugin extends Plugin {
     private static final int CONNECT_TIMEOUT_MS = 12_000;
     private static final int READ_TIMEOUT_MS = 25_000;
 
-    private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final ExecutorService metaExecutor = Executors.newFixedThreadPool(2);
+    private final ExecutorService downloadExecutor = Executors.newSingleThreadExecutor();
     private final AtomicBoolean downloadInFlight = new AtomicBoolean(false);
     private final AtomicBoolean cancelRequested = new AtomicBoolean(false);
+    private volatile HttpURLConnection activeDownloadConn = null;
     private volatile String pendingApkName = null;
 
     @PluginMethod
@@ -83,7 +85,7 @@ public class TympAppUpdaterPlugin extends Plugin {
             call.reject("URL is not an allowed release endpoint");
             return;
         }
-        executor.execute(() -> {
+        metaExecutor.execute(() -> {
             HttpURLConnection conn = null;
             try {
                 conn = openFollowedRequest(urlStr, "application/json, text/plain;q=0.9, */*;q=0.1", false);
@@ -123,7 +125,7 @@ public class TympAppUpdaterPlugin extends Plugin {
         final String safeVer = sanitizeFileToken(rawVersion);
         final String finalFileName = "tymp-studio-" + safeVer + ".apk";
 
-        executor.execute(() -> {
+        downloadExecutor.execute(() -> {
             HttpURLConnection conn = null;
             File partFile = null;
             try {
@@ -135,6 +137,10 @@ public class TympAppUpdaterPlugin extends Plugin {
 
                 emitProgress("connecting", 0, -1, 0);
                 conn = openFollowedRequest(urlStr, "application/vnd.android.package-archive, application/octet-stream, */*", true);
+                activeDownloadConn = conn;
+                if (cancelRequested.get()) {
+                    throw new IOException("ERR_CANCELLED: download cancelled by user");
+                }
                 int status = conn.getResponseCode();
                 if (status < 200 || status >= 300) {
                     throw new IOException("ERR_HTTP_" + status + ": server returned HTTP " + status);
@@ -244,6 +250,7 @@ public class TympAppUpdaterPlugin extends Plugin {
                 emitProgress("error", 0, -1, 0);
                 call.reject(ex.getMessage() != null ? ex.getMessage() : "download failed", ex);
             } finally {
+                activeDownloadConn = null;
                 if (conn != null) conn.disconnect();
                 downloadInFlight.set(false);
             }
@@ -253,6 +260,16 @@ public class TympAppUpdaterPlugin extends Plugin {
     @PluginMethod
     public void cancelDownload(PluginCall call) {
         cancelRequested.set(true);
+        final HttpURLConnection c = activeDownloadConn;
+        if (c != null) {
+            metaExecutor.execute(() -> {
+                try {
+                    c.disconnect();
+                } catch (Exception ignored) {
+                    // best effort socket abort
+                }
+            });
+        }
         JSObject ret = new JSObject();
         ret.put("cancelled", true);
         call.resolve(ret);
@@ -357,6 +374,13 @@ public class TympAppUpdaterPlugin extends Plugin {
             }
             URL url = new URL(current);
             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            if (forApkDownload) {
+                activeDownloadConn = conn;
+                if (cancelRequested.get()) {
+                    conn.disconnect();
+                    throw new IOException("ERR_CANCELLED: download cancelled by user");
+                }
+            }
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
             conn.setReadTimeout(READ_TIMEOUT_MS);
@@ -441,7 +465,7 @@ public class TympAppUpdaterPlugin extends Plugin {
     private static boolean isAllowedDefaultServerHttpReleaseUrl(String urlStr) {
         if (urlStr == null || urlStr.isEmpty()) return false;
         try {
-            URI u = URI.create(urlStr.trim());
+            URI u = URI.create(urlStr.trim()).normalize();
             if (!"http".equalsIgnoreCase(u.getScheme())) return false;
             String host = u.getHost();
             int port = u.getPort();
@@ -463,6 +487,8 @@ public class TympAppUpdaterPlugin extends Plugin {
             || host.endsWith(".xingxu-fz.fun")
             || host.equals("gitee.com")
             || host.endsWith(".gitee.com")
+            || host.endsWith(".giteeusercontent.com")
+            || host.endsWith(".gitcdn.gitee.com")
             || host.equals("api.github.com")
             || host.equals("github.com")
             || host.endsWith(".github.com")
@@ -473,11 +499,7 @@ public class TympAppUpdaterPlugin extends Plugin {
 
     private static boolean isAllowedDownloadUrl(String urlStr) {
         // Official server (HTTPS or exact default IP release endpoint) plus Gitee/GitHub CDN redirects
-        if (isAllowedReleaseUrl(urlStr)) return true;
-        if (!isHttpsUrl(urlStr)) return false;
-        String host = URI.create(urlStr.trim()).getHost().toLowerCase(Locale.ROOT);
-        return host.endsWith(".giteeusercontent.com")
-            || host.endsWith(".gitcdn.gitee.com");
+        return isAllowedReleaseUrl(urlStr);
     }
 
     private static String sanitizeFileToken(String raw) {

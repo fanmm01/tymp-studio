@@ -940,6 +940,155 @@ export function buildPasteVoiceBundleTx(
   };
 }
 
+/**
+ * Multi-row clipboard paste transaction preserving BOTH `auxAboveSlices` and `auxBelowSlices`
+ * (spilling below-aux to above-aux when a target voice cannot host bare below-aux, and
+ * auto-inserting missing aux rows bottom-to-top while keeping `@lN` references aligned).
+ */
+export function buildMultiRowPasteBundleTx(
+  text: string,
+  caret: Caret,
+  navLines: readonly number[],
+  bundle: VoiceClipboardBundle,
+  includeAux: boolean,
+  ast: AstResponse | null
+): Transaction | null {
+  const multiRows = bundle.multiRows;
+  if (!multiRows || multiRows.length === 0) return null;
+  const { lines } = splitDocLines(text);
+  const headWidth = ast && ast.headWidth > 0 ? ast.headWidth : detectHeadWidth(lines);
+  const startNav = Math.max(0, navLines.indexOf(caret.line));
+
+  interface TargetEntry {
+    targetLine: number;
+    tCol: number;
+    width: number;
+    numericSlice: string;
+    effectiveAbove: string[];
+    effectiveBelow: string[];
+  }
+
+  const byLine = new Map<number, TargetEntry[]>();
+  for (const mr of multiRows) {
+    const targetLine = navLines[startNav + mr.rowOffset];
+    if (!targetLine) continue;
+    const tCol = caret.col + mr.colOffset;
+    const tv = ast?.voices.find((v) => v.line === targetLine);
+    const canBelow = Boolean(tv && ast && canVoiceHaveBareBelowAux(ast, tv));
+    const rawBelow = includeAux ? (mr.bundle.auxBelowSlices ?? []) : [];
+    const effectiveAbove = includeAux
+      ? canBelow
+        ? mr.bundle.auxAboveSlices
+        : [...mr.bundle.auxAboveSlices, ...rawBelow]
+      : [];
+    const effectiveBelow = includeAux && canBelow ? rawBelow : [];
+    const list = byLine.get(targetLine);
+    const item: TargetEntry = {
+      targetLine,
+      tCol,
+      width: mr.bundle.width,
+      numericSlice: mr.bundle.numericSlice,
+      effectiveAbove,
+      effectiveBelow,
+    };
+    if (list) list.push(item);
+    else byLine.set(targetLine, [item]);
+  }
+  if (byLine.size === 0) return null;
+
+  const workLines = [...lines];
+  const ops: DocOp[] = [];
+  const hasBars = lines.some((l) => l.includes('||'));
+  const blank = hasBars ? ' '.repeat(headWidth) + '||' : '';
+  let nextCaretLine = caret.line;
+
+  // Process distinct target lines bottom-to-top so inserted aux rows never shift unprocessed lines above.
+  const targetLinesDesc = [...byLine.keys()].sort((a, b) => b - a);
+  for (const targetLine of targetLinesDesc) {
+    const entries = byLine.get(targetLine)!.slice().sort((a, b) => b.tCol - a.tCol);
+    const tv = ast?.voices.find((v) => v.line === targetLine);
+    let curVoiceLine = targetLine;
+    const existingAbove = tv?.auxAboveLines ?? [];
+    const targetAbove = [...existingAbove];
+    const existingBelow =
+      tv && ast ? tv.auxBelowLines.filter((ln) => isBareBelowAuxLine(ast, tv, ln)) : [];
+    const targetBelow = [...existingBelow];
+
+    if (includeAux && tv) {
+      const maxAbove = Math.max(0, ...entries.map((e) => e.effectiveAbove.length));
+      const maxBelow = Math.max(0, ...entries.map((e) => e.effectiveBelow.length));
+
+      const needInsertAbove = Math.max(0, maxAbove - existingAbove.length);
+      if (needInsertAbove > 0) {
+        const insertAt = existingAbove.length > 0 ? Math.min(...existingAbove) : targetLine;
+        ops.push(...buildLineRefShiftOps(workLines, insertAt, needInsertAbove));
+        for (let k = 0; k < needInsertAbove; k++) {
+          ops.push({ kind: 'insert_line', line: insertAt + k, text: blank });
+          workLines.splice(insertAt - 1 + k, 0, blank);
+        }
+        for (let i = 0; i < targetAbove.length; i++) targetAbove[i] += needInsertAbove;
+        for (let k = needInsertAbove - 1; k >= 0; k--) targetAbove.push(insertAt + k);
+        for (let i = 0; i < targetBelow.length; i++) targetBelow[i] += needInsertAbove;
+        curVoiceLine += needInsertAbove;
+        if (insertAt <= nextCaretLine) nextCaretLine += needInsertAbove;
+      }
+
+      const needInsertBelow = Math.max(0, maxBelow - targetBelow.length);
+      if (needInsertBelow > 0) {
+        const insertAt = targetBelow.length > 0 ? Math.max(...targetBelow) + 1 : curVoiceLine + 1;
+        ops.push(...buildLineRefShiftOps(workLines, insertAt, needInsertBelow));
+        for (let k = 0; k < needInsertBelow; k++) {
+          ops.push({ kind: 'insert_line', line: insertAt + k, text: blank });
+          workLines.splice(insertAt - 1 + k, 0, blank);
+          targetBelow.push(insertAt + k);
+        }
+        if (insertAt <= nextCaretLine) nextCaretLine += needInsertBelow;
+      }
+    }
+
+    for (const e of entries) {
+      ops.push({
+        kind: 'splice_music',
+        line: curVoiceLine,
+        start: e.tCol,
+        deleteCount: e.width,
+        insert: e.numericSlice,
+        headWidth,
+      });
+      if (includeAux && tv) {
+        for (let ai = 0; ai < Math.min(targetAbove.length, e.effectiveAbove.length); ai++) {
+          ops.push({
+            kind: 'splice_music',
+            line: targetAbove[ai],
+            start: e.tCol,
+            deleteCount: e.width,
+            insert: e.effectiveAbove[ai],
+            headWidth,
+          });
+        }
+        for (let bi = 0; bi < Math.min(targetBelow.length, e.effectiveBelow.length); bi++) {
+          ops.push({
+            kind: 'splice_music',
+            line: targetBelow[bi],
+            start: e.tCol,
+            deleteCount: e.width,
+            insert: e.effectiveBelow[bi],
+            headWidth,
+          });
+        }
+      }
+    }
+  }
+
+  if (ops.length === 0) return null;
+  return {
+    label: `批量粘贴 ${multiRows.length} 处`,
+    ops,
+    prevCaret: caret,
+    nextCaret: { line: nextCaretLine, col: caret.col + bundle.width },
+  };
+}
+
 export function naturalTarget(music: string, caret: number, last: number | null) {
   const direct = resolveEditSuffixTargetCol(music, caret, last);
   if (direct >= 0 || isProtectedInlineSuffixContext(music, caret)) return direct;

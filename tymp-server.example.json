@@ -5,6 +5,7 @@
   "publicUrl": "http://154.8.155.71:27865",
   "passwordHash": "",
   "token": "",
+  "aiInviteCode": "",
   "allowedOrigins": "",
   "noDefaultMobileOrigins": false,
   "disableAi": false,

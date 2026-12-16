@@ -8,6 +8,8 @@
 #include "tympImpl.h"
 #include <ctype.h>
 #include <limits.h>
+#include <math.h>
+#include <stdint.h>
 #include <sys/stat.h>
 #include <time.h>
 #ifdef _WIN32
@@ -126,8 +128,35 @@ static int dur_exact(int cols, const char **name, int *dot) {
 }
 
 static int gcd_int(int a, int b) {
+    if (a < 0) a = -a;
+    if (b < 0) b = -b;
     while (b) { int t = a % b; a = b; b = t; }
     return a;
+}
+
+static int64_t gcd_i64(int64_t a, int64_t b) {
+    if (a < 0) a = -a;
+    if (b < 0) b = -b;
+    while (b) { int64_t t = a % b; a = b; b = t; }
+    return a;
+}
+
+static double clamp_bpm_finite(double v) {
+    if (!isfinite(v) || !(v > 0.0)) return 120.0;
+    if (v < 1.0) return 1.0;
+    if (v > 10000.0) return 10000.0;
+    return v;
+}
+
+static int advance_utf8_cols(const char *s, int from, int to) {
+    int cols = 0;
+    for (int p = from; p < to; ) {
+        int ul = utf8_len_of(s + p);
+        if (ul < 1 || p + ul > to) ul = 1;
+        p += ul;
+        cols++;
+    }
+    return cols;
 }
 
 /* 精确时值分数(@60 tick 基准) → MusicXML 音型。
@@ -306,16 +335,24 @@ static int group_beat_type_at(int col, const GroupState *gs) {
 }
 
 /* 精确时值换算:tick@D(K = D/60)。dur_den>1 的音按「组身份 grp_id +
- * 组内序 grp_ord」做累计差分(组内音即使被其它事件隔开也不断裂)。 */
+ * 组内序 grp_ord」做累计差分(使用 int64_t 避免大素数等分溢出)。 */
 static int note_tick_at(const Note *nt, int K) {
     if (nt->dur_den > 1) {
-        int N = nt->dur_num > 0 ? nt->dur_num
-                : (nt->dur_tick > 0 ? nt->dur_tick : nt->dur * 15);
-        int q = nt->grp_ord > 0 ? nt->grp_ord : 0;
-        return (N * K * (q + 1)) / nt->dur_den - (N * K * q) / nt->dur_den;
+        int64_t N = nt->dur_num > 0 ? nt->dur_num
+                    : (nt->dur_tick > 0 ? nt->dur_tick : (int64_t)nt->dur * 15);
+        int64_t q = nt->grp_ord > 0 ? nt->grp_ord : 0;
+        int64_t K64 = K > 0 ? K : 1;
+        int64_t d = (N * K64 * (q + 1)) / nt->dur_den - (N * K64 * q) / nt->dur_den;
+        if (N > 0 && d < 1) d = 1;
+        if (d > INT_MAX) d = INT_MAX;
+        return (int)d;
     }
-    if (nt->dur_tick > 0) return nt->dur_tick * K;
-    return nt->dur * 15 * K;
+    if (nt->dur_tick > 0) {
+        int64_t d = (int64_t)nt->dur_tick * (int64_t)(K > 0 ? K : 1);
+        return d > INT_MAX ? INT_MAX : (int)d;
+    }
+    int64_t d = (int64_t)nt->dur * 15 * (int64_t)(K > 0 ? K : 1);
+    return d > INT_MAX ? INT_MAX : (int)d;
 }
 
 /* 输出用户提供的 XML 文本。谱面中的歌词、标题和方向文字可以含有
@@ -356,6 +393,7 @@ typedef struct {
     int  ovr_bass_n;
     char temp_acc[32];    /* x@|3-6-7-4+ / x@|E-A-B-F+ 临时绝对变音 */
     int  no_lyric;        /* 大跨度裸括号 (...) 内音符不附着歌词 */
+    int  clear_fixed;     /* 行内 ~ 还原记号: 取消声部固定变音 |@[...] */
 } Item;
 
 typedef struct {
@@ -426,9 +464,9 @@ static int flanked_by_letters(const char *m, int i, int len) {
            ((q >= 'a' && q <= 'z') || (q >= 'A' && q <= 'Z'));
 }
 
-/* 扫描乐曲区为条目序列(支持乐器级作用域查找) */
-static void scan_items_scoped(const char *m, int len, const GroupState *gs,
-                              const char *scope_id, ItemList *out) {
+/* 扫描乐曲区为条目序列(内部字节偏移版本，支持递归括号展开) */
+static void scan_items_scoped_bytes(const char *m, int len, const GroupState *gs,
+                                    const char *scope_id, ItemList *out) {
     int i = 0;
     while (i < len) {
         char c = m[i];
@@ -504,7 +542,7 @@ static void scan_items_scoped(const char *m, int len, const GroupState *gs,
                 char s = m[i];
                 if (s == '+') it.alter++;
                 else if (s == '-') it.alter--;
-                else if (s == '~') it.alter = 0;
+                else if (s == '~') { it.alter = 0; it.clear_fixed = 1; }
                 else if (s == '*' || s == '\'') it.shift++;
                 else if (s == '.') it.shift--;          /* '.' = 后缀:降一个八度组(A1) */
                 i++;
@@ -524,14 +562,14 @@ static void scan_items_scoped(const char *m, int len, const GroupState *gs,
             /* (/) 占位符(rule.md §4.1):跳过 */
             if (inner_len == 1 && m[i + 1] == '/') { i = end; continue; }
             /* 检查是否为单音括号:数字 + 仅 + - ~ * ' . 后缀 */
-            int is_single = 0, dg = 0, al = 0, sh = 0;
+            int is_single = 0, dg = 0, al = 0, sh = 0, cf = 0;
             if (inner_len >= 1 && isdigit((unsigned char)m[i + 1]) && m[i + 1] != '0') {
                 is_single = 1; dg = m[i + 1] - '0';
                 for (int j = i + 2; j < close; j++) {
                     char s = m[j];
                     if (s == '+') al++;
                     else if (s == '-') al--;
-                    else if (s == '~') al = 0;
+                    else if (s == '~') { al = 0; cf = 1; }
                     else if (s == '*' || s == '\'') sh++;
                     else if (s == '.') sh--;
                     else { is_single = 0; break; }
@@ -551,14 +589,14 @@ static void scan_items_scoped(const char *m, int len, const GroupState *gs,
                 i = end; continue;
             }
             if (is_single && dg > 0) {
-                it.kind = IT_NOTE; it.degree = dg; it.alter = al; it.shift = sh; it.end = end;
+                it.kind = IT_NOTE; it.degree = dg; it.alter = al; it.shift = sh; it.clear_fixed = cf; it.end = end;
                 il_push(out, it);
                 i = end; continue;
             }
             /* 大跨度裸括号 ( ... )(rule.md 附录 B-8):展开内部事件并标记 no_lyric=1,不吞音 */
             if (close < len && inner_len > 0) {
                 ItemList sub; memset(&sub, 0, sizeof(sub));
-                scan_items_scoped(m + i + 1, inner_len, gs, scope_id, &sub);
+                scan_items_scoped_bytes(m + i + 1, inner_len, gs, scope_id, &sub);
                 int has_ev = 0;
                 for (int t = 0; t < sub.n; t++)
                     if (item_is_music_event(sub.it[t].kind)) { has_ev = 1; break; }
@@ -699,6 +737,36 @@ static void scan_items_scoped(const char *m, int len, const GroupState *gs,
     }
 }
 
+/* 扫描乐曲区为条目序列(将含非 ASCII 字节行的 col/end 统一映射为 UTF-8 字符列) */
+static void scan_items_scoped(const char *m, int len, const GroupState *gs,
+                              const char *scope_id, ItemList *out) {
+    int start_n = out->n;
+    scan_items_scoped_bytes(m, len, gs, scope_id, out);
+    int has_non_ascii = 0;
+    for (int i = 0; i < len; i++) {
+        if ((unsigned char)m[i] >= 0x80) { has_non_ascii = 1; break; }
+    }
+    if (!has_non_ascii || out->n <= start_n) return;
+    int *b2c = (int *)malloc((size_t)(len + 1) * sizeof(int));
+    if (!b2c) return;
+    int col = 0;
+    for (int p = 0; p < len; ) {
+        int ul = utf8_len_of(m + p);
+        if (ul < 1 || p + ul > len) ul = 1;
+        for (int z = 0; z < ul; z++) b2c[p + z] = col;
+        p += ul;
+        col++;
+    }
+    b2c[len] = col;
+    for (int k = start_n; k < out->n; k++) {
+        int c0 = out->it[k].col;
+        int e0 = out->it[k].end;
+        if (c0 >= 0 && c0 <= len) out->it[k].col = b2c[c0];
+        if (e0 >= 0 && e0 <= len) out->it[k].end = b2c[e0];
+    }
+    free(b2c);
+}
+
 static void scan_items(const char *m, int len, const GroupState *gs, ItemList *out) {
     scan_items_scoped(m, len, gs, NULL, out);
 }
@@ -756,7 +824,8 @@ static void emit_eq_unit(Voice *v, const GroupState *gs, const char *body,
             }
         }
         if (nd > 0) {
-            int gid2 = next_grp_id();
+            /* Keep sub-tuplet notes in the parent '=' grid grp_id so all AST/SVP/Audio/SMF/Jianpu
+             * consumers advance sequentially from grpPrevEnd instead of resetting back to col*15. */
             int num_eff = num;
             int den_eff = den * nd;
             int dt_base = tick / nd, dt_rem = tick % nd;
@@ -769,7 +838,7 @@ static void emit_eq_unit(Voice *v, const GroupState *gs, const char *body,
                 if (nt.dur_tick < 1) nt.dur_tick = 1;
                 nt.dur_num = num_eff;
                 nt.dur_den = den_eff;
-                nt.grp_id = gid2; nt.grp_ord = q;
+                nt.grp_id = gid; nt.grp_ord = q;
                 nt.type_cols = tcols;
                 nt.pct = 1;
                 nt.source_degree = digits[q];
@@ -1080,32 +1149,73 @@ static char *subst_mark_param(const MarkDef *d, const char *arg) {
 /* Explicit holds use a separate, lyric-free tied fragment. Grouped fragments
  * receive their exact rational duration in the same pass as pitched members. */
 static void push_hold(Voice *v, const GroupState *gs, int col, int src, int span, int grouped) {
-    Note part;
-    memset(&part, 0, sizeof(part));
     int k = v->n - 1;
     int valid = k >= 0 && !v->notes[k].is_rest;
-    if (valid && !v->notes[k].grp_id && v->notes[k].col + v->notes[k].dur != col) valid = 0;
     if (valid) {
-        Note *prev = &v->notes[k];
-        int start = prev->tie_stop && prev->hold_limit ? prev->hold_limit :
-                    prev->col + group_max_note_cols(prev->col, gs);
-        if (col >= start) valid = 0;
-        else {
+        int prev_end_col;
+        if (v->notes[k].grp_id != 0) {
+            int pgid = v->notes[k].grp_id;
+            prev_end_col = v->notes[k].col + v->notes[k].dur;
+            for (int j = k - 1; j >= 0 && v->notes[j].grp_id == pgid; j--) {
+                int ec = v->notes[j].col + v->notes[j].dur;
+                if (ec > prev_end_col) prev_end_col = ec;
+            }
+        } else {
+            prev_end_col = v->notes[k].col + v->notes[k].dur;
+        }
+        int internal_grouped = (grouped && v->notes[k].col == col);
+        if (!internal_grouped && prev_end_col != col) valid = 0;
+    }
+    if (valid) {
+        int chord_lo = k;
+        int prev_col = v->notes[k].col;
+        int prev_gid = v->notes[k].grp_id;
+        while (chord_lo > 0 &&
+               v->notes[chord_lo].is_chord &&
+               v->notes[chord_lo - 1].col == prev_col &&
+               v->notes[chord_lo - 1].grp_id == prev_gid &&
+               !v->notes[chord_lo - 1].is_rest) {
+            chord_lo--;
+        }
+        int start = v->notes[chord_lo].tie_stop && v->notes[chord_lo].hold_limit
+                    ? v->notes[chord_lo].hold_limit
+                    : prev_col + group_max_note_cols(prev_col, gs);
+        if (col >= start) {
+            valid = 0;
+        } else {
             if (!grouped && span > start - col) span = start - col;
-            prev->tie_start = 1;
-            part.tie_stop = 1;
-            part.hold_limit = start;
-            part.source_degree = prev->source_degree;
-            part.step = prev->step; part.octave = prev->octave; part.alter = prev->alter;
-            part.src_sym = prev->src_sym; part.src_acc = prev->src_acc;
-            part.src_fixed_alter = prev->src_fixed_alter; part.extra_oct = prev->extra_oct;
+            int cnt = k - chord_lo + 1;
+            for (int off = 0; off < cnt; off++) {
+                int idx = chord_lo + off;
+                v->notes[idx].tie_start = 1;
+                Note src_nt = v->notes[idx];
+                Note part;
+                memset(&part, 0, sizeof(part));
+                part.tie_stop = 1;
+                part.is_chord = (off > 0);
+                part.hold_limit = start;
+                part.source_degree = src_nt.source_degree;
+                part.step = src_nt.step;
+                part.octave = src_nt.octave;
+                part.alter = src_nt.alter;
+                part.src_sym = src_nt.src_sym;
+                part.src_acc = src_nt.src_acc;
+                part.src_fixed_alter = src_nt.src_fixed_alter;
+                part.extra_oct = src_nt.extra_oct;
+                part.no_lyric = 1;
+                part.col = col;
+                part.dur = span;
+                part.src_col_plus1 = src + 1;
+                voice_push(v, part);
+            }
+            return;
         }
     }
-    if (!valid) {
-        part.is_rest = 1;
-        if (g_collect_diag) tymp_diag_push(1, g_diag_line, src, "HOLD_NO_SOURCE",
-            "延音 _ 没有可延续的前音或已达到两小节上限");
-    }
+    Note part;
+    memset(&part, 0, sizeof(part));
+    part.is_rest = 1;
+    if (g_collect_diag) tymp_diag_push(1, g_diag_line, src, "HOLD_NO_SOURCE",
+        "延音 _ 没有可延续的前音或已达到两小节上限");
     part.no_lyric = 1;
     part.col = col; part.dur = span; part.src_col_plus1 = src + 1;
     voice_push(v, part);
@@ -1299,16 +1409,16 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                 for (const char *p = it->text; *p; ) {
                     if (isdigit((unsigned char)*p)) {
                         int dg = *p - '0'; p++;
-                        int al = 0, sh = 0;
+                        int al = 0, sh = 0, cf = 0;
                         while (*p && (is_acc_suffix(*p) || is_oct_suffix(*p))) {
                             if (*p == '+') al++; else if (*p == '-') al--;
-                            else if (*p == '~') al = 0;
+                            else if (*p == '~') { al = 0; cf = 1; }
                             else if (*p == '*' || *p == '\'') sh++; else if (*p == '.') sh--;
                             p++;
                         }
                         int sym = sh > 0 ? 2 : (sh < 0 ? 1 : 0);
                         int extra = (sh > 1) ? (sh - 1) : ((sh < -1) ? (sh + 1) : 0);
-                        int fa = v->fixed_alter[dg == 8 ? 1 : dg];
+                        int fa = cf ? 0 : v->fixed_alter[dg == 8 ? 1 : dg];
                         char st; int alo; int oct;
                         octave_lookup(v, gs, dg, sym, al + fa, &st, &alo, &oct);
                         oct += extra;
@@ -1317,6 +1427,7 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                         nt.source_degree = dg;
                         nt.src_sym = (char)sym; nt.extra_oct = extra; nt.src_acc = al;
                         nt.src_fixed_alter = fa;
+                        nt.clear_fixed = cf;
                         nt.src_oct_base = (!nt.is_chord) ? pending_oct_base : 0;
                         nt.no_lyric = it->no_lyric;
                         nt.step = st; nt.alter = alo;
@@ -1435,15 +1546,15 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                         for (const char *p = nx->text; *p; ) {
                             if (isdigit((unsigned char)*p) && *p != '0') {
                                 int dg = *p - '0'; p++;
-                                int al = 0, sh = 0;
+                                int al = 0, sh = 0, cf = 0;
                                 while (*p && (is_acc_suffix(*p) || is_oct_suffix(*p))) {
-                                    if (*p == '+') al++; else if (*p == '-') al--; else if (*p == '~') al = 0;
+                                    if (*p == '+') al++; else if (*p == '-') al--; else if (*p == '~') { al = 0; cf = 1; }
                                     else if (*p == '*' || *p == '\'') sh++; else if (*p == '.') sh--;
                                     p++;
                                 }
                                 int sym = sh > 0 ? 2 : (sh < 0 ? 1 : 0);
                                 int extra = (sh > 1) ? (sh - 1) : ((sh < -1) ? (sh + 1) : 0);
-                                int fa = v->fixed_alter[dg == 8 ? 1 : dg];
+                                int fa = cf ? 0 : v->fixed_alter[dg == 8 ? 1 : dg];
                                 char st; int alo; int oct;
                                 octave_lookup(v, gs, dg, sym, al + fa, &st, &alo, &oct);
                                 oct += extra;
@@ -1451,6 +1562,7 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                                 nt.col = c0; nt.dur = 1; nt.is_chord = !first_c; first_c = 0;
                                 nt.source_degree = dg; nt.src_sym = (char)sym; nt.extra_oct = extra;
                                 nt.src_acc = al; nt.src_fixed_alter = fa;
+                                nt.clear_fixed = cf;
                                 nt.no_lyric = nx->no_lyric;
                                 nt.step = st; nt.alter = alo; nt.octave = oct;
                                 voice_push(v, nt);
@@ -1471,7 +1583,7 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                         v->anchor_step = st; v->anchor_oct = oct; v->has_anchor = 1;
                     } else {
                         int dg = nx->degree;
-                        int fa = (dg >= 1 && dg <= 7) ? v->fixed_alter[dg] : 0;
+                        int fa = (!nx->clear_fixed && dg >= 1 && dg <= 7) ? v->fixed_alter[dg] : 0;
                         int sym = nx->shift > 0 ? 2 : (nx->shift < 0 ? 1 : 0);
                         int extra = (nx->shift > 1) ? (nx->shift - 1) : ((nx->shift < -1) ? (nx->shift + 1) : 0);
                         char st; int alo; int oct;
@@ -1482,6 +1594,7 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                         nt.source_degree = dg;
                         nt.src_sym = (char)sym; nt.extra_oct = extra;
                         nt.src_acc = nx->alter; nt.src_fixed_alter = fa;
+                        nt.clear_fixed = nx->clear_fixed;
                         nt.src_oct_base = (q == 0) ? pending_oct_base : 0;
                         nt.no_lyric = nx->no_lyric;
                         nt.step = st; nt.alter = alo; nt.octave = oct;
@@ -1607,15 +1720,15 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                         while (*p && *p != '}') {
                             if (is_event_digit(*p)) {
                                 int dg = *p - '0'; p++;
-                                int al = 0, sh = 0;
+                                int al = 0, sh = 0, cf = 0;
                                 while (*p && (is_acc_suffix(*p) || is_oct_suffix(*p))) {
-                                    if (*p == '+') al++; else if (*p == '-') al--; else if (*p == '~') al = 0;
+                                    if (*p == '+') al++; else if (*p == '-') al--; else if (*p == '~') { al = 0; cf = 1; }
                                     else if (*p == '*' || *p == '\'') sh++; else if (*p == '.') sh--;
                                     p++;
                                 }
                                 int sym = sh > 0 ? 2 : (sh < 0 ? 1 : 0);
                                 int extra = (sh > 1) ? (sh - 1) : ((sh < -1) ? (sh + 1) : 0);
-                                int fa = v->fixed_alter[dg == 8 ? 1 : dg];
+                                int fa = cf ? 0 : v->fixed_alter[dg == 8 ? 1 : dg];
                                 char st; int alo; int oct;
                                 octave_lookup(v, gs, dg, sym, al + fa, &st, &alo, &oct);
                                 oct += extra;
@@ -1637,15 +1750,15 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                         p++;
                     } else if (is_event_digit(*p)) {
                         int dg = *p - '0'; p++;
-                        int al = 0, sh = 0;
+                        int al = 0, sh = 0, cf = 0;
                         while (*p && (is_acc_suffix(*p) || is_oct_suffix(*p))) {
-                            if (*p == '+') al++; else if (*p == '-') al--; else if (*p == '~') al = 0;
+                            if (*p == '+') al++; else if (*p == '-') al--; else if (*p == '~') { al = 0; cf = 1; }
                             else if (*p == '*' || *p == '\'') sh++; else if (*p == '.') sh--;
                             p++;
                         }
                         int sym = sh > 0 ? 2 : (sh < 0 ? 1 : 0);
                         int extra = (sh > 1) ? (sh - 1) : ((sh < -1) ? (sh + 1) : 0);
-                        int fa = v->fixed_alter[dg == 8 ? 1 : dg];
+                        int fa = cf ? 0 : v->fixed_alter[dg == 8 ? 1 : dg];
                         char st; int alo; int oct;
                         octave_lookup(v, gs, dg, sym, al + fa, &st, &alo, &oct);
                         oct += extra;
@@ -1653,6 +1766,7 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                         nt.col = it->col; nt.dur = cols;
                         nt.source_degree = dg; nt.src_sym = (char)sym; nt.extra_oct = extra;
                         nt.src_acc = al; nt.src_fixed_alter = fa;
+                        nt.clear_fixed = cf;
                         nt.src_oct_base = (k == 0) ? pending_oct_base : 0;
                         nt.no_lyric = it->no_lyric;
                         nt.step = st; nt.alter = alo; nt.octave = oct;
@@ -1699,12 +1813,13 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                     int extra = (it->shift > 1) ? (it->shift - 1) : ((it->shift < -1) ? (it->shift + 1) : 0);
                     if (it->shift > 0) g_up_cnt++;
                     else if (it->shift < 0) g_dn_cnt++;
-                    int fa = (dg >= 1 && dg <= 7) ? v->fixed_alter[dg] : 0;
+                    int fa = (!it->clear_fixed && dg >= 1 && dg <= 7) ? v->fixed_alter[dg] : 0;
                     octave_lookup(v, gs, dg, sym, it->alter + fa, &st, &alo, &oct);
                     oct += extra;
                     nt.step = st; nt.alter = alo;
                     nt.src_sym = (char)sym; nt.extra_oct = extra;
                     nt.src_acc = it->alter; nt.src_fixed_alter = fa;
+                    nt.clear_fixed = it->clear_fixed;
                     nt.src_oct_base = pending_oct_base;
                 }
                 nt.octave = oct;
@@ -1906,54 +2021,61 @@ static void record_direction(int col, const char *tok, GroupState *gs) {
     record_direction_ex(col, tok, gs, g_cur_work_dir, 0, -1);
 }
 
-/* 扫描行内尖括号渐强/渐弱 (<   <  /  >   >, 避开 >N 音区前缀与歌词引号外文本) */
+/* 扫描行内尖括号渐强/渐弱 (<   <  /  >   >, 避开 >N 音区前缀与歌词引号外文本; 按 UTF-8 字符列记 col) */
 static void scan_hairpins(const char *s, int work, int scope, int part_row) {
     if (!s) return;
     int in_cresc = 0, in_dim = 0;
-    for (int i = 0; s[i]; i++) {
+    int col = 0;
+    for (int i = 0; s[i]; ) {
         if (s[i] == '<') {
-            if (i > 0 && isalnum((unsigned char)s[i - 1])) continue;
+            if (i > 0 && isalnum((unsigned char)s[i - 1])) { i++; col++; continue; }
             if (!in_cresc) {
                 DirEv de; memset(&de, 0, sizeof(de));
-                de.col = i; de.kind = 4; strcpy(de.text, "crescendo");
+                de.col = col; de.kind = 4; strcpy(de.text, "crescendo");
                 de.work = work; de.scope = scope; de.part_row = part_row;
                 dir_push(de);
                 in_cresc = 1;
             } else {
                 DirEv st; memset(&st, 0, sizeof(st));
-                st.col = i; st.kind = 4; strcpy(st.text, "stop");
+                st.col = col; st.kind = 4; strcpy(st.text, "stop");
                 st.work = work; st.scope = scope; st.part_row = part_row;
                 dir_push(st);
                 in_cresc = 0;
                 int dl = parse_dynamic_level(s + i + 1);
                 DirEv dy; memset(&dy, 0, sizeof(dy));
-                dy.col = i; dy.kind = 3;
+                dy.col = col; dy.kind = 3;
                 dy.level = dl > 0 ? (g_last_dyn_level = dl) : (g_last_dyn_level > 0 ? g_last_dyn_level : 5);
                 dy.work = work; dy.scope = scope; dy.part_row = part_row;
                 dir_push(dy);
             }
+            i++; col++;
         } else if (s[i] == '>') {
-            if (isdigit((unsigned char)s[i + 1])) continue;  /* >4 音区前缀 */
-            if (i > 0 && isalnum((unsigned char)s[i - 1])) continue;
+            if (isdigit((unsigned char)s[i + 1]) || (i > 0 && isalnum((unsigned char)s[i - 1]))) { i++; col++; continue; }
             if (!in_dim) {
                 DirEv de; memset(&de, 0, sizeof(de));
-                de.col = i; de.kind = 4; strcpy(de.text, "diminuendo");
+                de.col = col; de.kind = 4; strcpy(de.text, "diminuendo");
                 de.work = work; de.scope = scope; de.part_row = part_row;
                 dir_push(de);
                 in_dim = 1;
             } else {
                 DirEv st; memset(&st, 0, sizeof(st));
-                st.col = i; st.kind = 4; strcpy(st.text, "stop");
+                st.col = col; st.kind = 4; strcpy(st.text, "stop");
                 st.work = work; st.scope = scope; st.part_row = part_row;
                 dir_push(st);
                 in_dim = 0;
                 int dl = parse_dynamic_level(s + i + 1);
                 DirEv dy; memset(&dy, 0, sizeof(dy));
-                dy.col = i; dy.kind = 3;
+                dy.col = col; dy.kind = 3;
                 dy.level = dl > 0 ? (g_last_dyn_level = dl) : (g_last_dyn_level > 0 ? g_last_dyn_level : 5);
                 dy.work = work; dy.scope = scope; dy.part_row = part_row;
                 dir_push(dy);
             }
+            i++; col++;
+        } else {
+            int ul = utf8_len_of(s + i);
+            if (ul < 1) ul = 1;
+            i += ul;
+            col++;
         }
     }
 }
@@ -2442,7 +2564,7 @@ static int row_has_eq_at(const ItemList *its, int col) {
 }
 
 /* 对一个音符施加机动符号(支持同向叠置 extra_oct,不再在 rechain 中丢失) */
-static void apply_aux_note(Note *nt, char sym) {
+static void apply_aux_note(const GroupState *gs, Note *nt, char sym) {
     if (nt && nt->n_aux_marks < 8 &&
         (sym == '+' || sym == '-' || sym == '~' || sym == '\'' || sym == '*' || sym == '.')) {
         nt->aux_marks[nt->n_aux_marks++] = sym;
@@ -2454,8 +2576,20 @@ static void apply_aux_note(Note *nt, char sym) {
         case '-': nt->alter -= 1;
                   if (nt->src_sym >= 0) { nt->src_acc -= 1; }
                   break;
-        case '~': nt->alter = 0;
-                  if (nt->src_sym >= 0) { nt->src_acc = 0; nt->src_fixed_alter = 0; }
+        case '~': /* 还原至当前调式自然音(取消临时变音与 |@[...] 固定变音，首音与后续音语义完全一致) */
+                  if (nt->src_sym >= 0 && nt->source_degree >= 1 && nt->source_degree <= 8 && gs) {
+                      char st; int alo = 0;
+                      degree_to_step_oct(gs, nt->source_degree, 0, &st, &alo, NULL);
+                      nt->step = st;
+                      nt->alter = alo;
+                      nt->src_acc = 0;
+                      nt->src_fixed_alter = 0;
+                      nt->clear_fixed = 1;
+                  } else {
+                      nt->alter = 0;
+                      if (nt->src_sym >= 0) { nt->src_acc = 0; nt->src_fixed_alter = 0; }
+                      nt->clear_fixed = 1;
+                  }
                   break;
         case '\'':
         case '*': nt->octave += 1;
@@ -2531,13 +2665,21 @@ static void rechain_voice(Ctx *ctx, Voice *v, int from) {
         Note *nt = &v->notes[k];
         if (nt->is_rest) continue;
         if (nt->tie_stop && (nt->src_col_plus1 < 0 || nt->hold_limit)) {
+            int matched = -1, fallback = -1;
             for (int p = k - 1; p >= 0; p--) {
-                if (!v->notes[p].is_rest && !v->notes[p].is_chord) {
-                    nt->step = v->notes[p].step;
-                    nt->alter = v->notes[p].alter;
-                    nt->octave = v->notes[p].octave;
+                if (v->notes[p].is_rest) continue;
+                if (v->notes[p].col == nt->col && v->notes[p].grp_id == nt->grp_id && v->notes[p].grp_ord == nt->grp_ord) continue;
+                if (v->notes[p].tie_start && v->notes[p].source_degree == nt->source_degree) {
+                    matched = p;
                     break;
                 }
+                if (fallback < 0 && !v->notes[p].is_chord) fallback = p;
+            }
+            int src_p = (matched >= 0) ? matched : fallback;
+            if (src_p >= 0) {
+                nt->step = v->notes[src_p].step;
+                nt->alter = v->notes[src_p].alter;
+                nt->octave = v->notes[src_p].octave;
             }
             v->anchor_step = nt->step;
             v->anchor_oct = nt->octave;
@@ -2578,7 +2720,7 @@ static void apply_aux_symbol(Ctx *ctx, Voice *v, int col, char sym, int back) {
             if (v->notes[k].is_rest || v->notes[k].is_chord) continue;
             int sc = note_src_col(&v->notes[k]);
             if (sc >= 0 && sc <= col) {
-                apply_aux_note(&v->notes[k], sym);
+                apply_aux_note(&ctx->gs, &v->notes[k], sym);
                 sync_tied_extension(v, k);
                 rechain_voice(ctx, v, k);
                 return;
@@ -2591,7 +2733,7 @@ static void apply_aux_symbol(Ctx *ctx, Voice *v, int col, char sym, int back) {
         if (v->notes[k].is_rest || v->notes[k].is_chord) continue;
         int sc = note_src_col(&v->notes[k]);
         if (sc == col) {
-            apply_aux_note(&v->notes[k], sym);
+            apply_aux_note(&ctx->gs, &v->notes[k], sym);
             sync_tied_extension(v, k);
             rechain_voice(ctx, v, k);
             return;
@@ -2609,7 +2751,7 @@ static void apply_aux_symbol(Ctx *ctx, Voice *v, int col, char sym, int back) {
             m++; idx--;
         }
         if (m < v->n && v->notes[m].col == g0->col && v->notes[m].dur_tick > 0 && idx == 0) {
-            apply_aux_note(&v->notes[m], sym);
+            apply_aux_note(&ctx->gs, &v->notes[m], sym);
             sync_tied_extension(v, m);
             rechain_voice(ctx, v, m);
             return;
@@ -2629,7 +2771,7 @@ static void apply_aux_symbol(Ctx *ctx, Voice *v, int col, char sym, int back) {
     if (g_verbose)
         fprintf(stderr, "DBG apply %c@%d → note[%d] %c%d\n",
                 sym, col, best, v->notes[best].step, v->notes[best].octave);
-    apply_aux_note(&v->notes[best], sym);
+    apply_aux_note(&ctx->gs, &v->notes[best], sym);
     sync_tied_extension(v, best);
     rechain_voice(ctx, v, best);
 }
@@ -2655,7 +2797,7 @@ static void apply_segment(Ctx *ctx, Voice *v, const char *text, int base_col) {
         parse_fixed_acc(text, &tmpg);
         for (int k = 0; k < v->n; k++) {
             Note *nt = &v->notes[k];
-            if (nt->is_rest || nt->col < base_col) continue;
+            if (nt->is_rest || nt->col < base_col || nt->clear_fixed) continue;
             int deg = solm_from_step(&tmpg, nt->step);
             if (deg >= 1 && deg <= 7) {
                 int delta = tmpg.fixed_alter[deg] - old_fixed[deg];
@@ -3211,21 +3353,26 @@ static int lyric_row_has_text(const char *music, const GroupState *gs) {
     return (saw_non_pipe && all_dashes) ? 1 : 0;
 }
 
-/* 扫描歌词行或任意文本中的 |力度/|方向 与 <  < / >  > 记号(跳过 *l 引号外时同样扫描) */
+/* 扫描歌词行或任意文本中的 |力度/|方向 与 <  < / >  > 记号(按 UTF-8 字符列记 col) */
 static void scan_row_directions(const char *s, GroupState *gs, int work, int scope, int part_row) {
     if (!s) return;
     int len = (int)strlen(s);
-    int i = 0;
+    int i = 0, col = 0;
     while (i < len) {
-        while (i < len && (s[i] == ' ' || s[i] == '\t')) i++;
+        while (i < len && (s[i] == ' ' || s[i] == '\t')) { i++; col++; }
         if (i >= len) break;
         if (s[i] == '|' || s[i] == '\\') {
-            record_direction_ex(i, s + i, gs, work, scope, part_row);
-            i++;
-            while (i < len && s[i] != ' ' && s[i] != '\t' && s[i] != '|' && s[i] != '\\') i++;
+            record_direction_ex(col, s + i, gs, work, scope, part_row);
+            int j = i + 1;
+            while (j < len && s[j] != ' ' && s[j] != '\t' && s[j] != '|' && s[j] != '\\') j++;
+            col += advance_utf8_cols(s, i, j);
+            i = j;
             continue;
         }
-        i++;
+        int ul = utf8_len_of(s + i);
+        if (ul < 1 || i + ul > len) ul = 1;
+        i += ul;
+        col++;
     }
     scan_hairpins(s, work, scope, part_row);
 }
@@ -3241,12 +3388,12 @@ static void report_frac_meter_diag(int line, int col, int mn, int md) {
 }
 
 static void parse_chords_row(const char *music, int len, GroupState *gs) {
-    int i = 0;
+    int i = 0, col = 0;
     int meter_anchor = -1, meter_prev_end = -1;
     while (i < len) {
         if (music[i] == ' ' || music[i] == '\t') {
             meter_anchor = -1; meter_prev_end = -1;
-            while (i < len && (music[i] == ' ' || music[i] == '\t')) i++;
+            while (i < len && (music[i] == ' ' || music[i] == '\t')) { i++; col++; }
             continue;
         }
         if (i >= len) break;
@@ -3254,33 +3401,36 @@ static void parse_chords_row(const char *music, int len, GroupState *gs) {
         if (music[i] == '|' || music[i] == '\\') {
             j = i + 1;
             while (j < len && music[j] != ' ' && music[j] != '\t' && music[j] != '|' && music[j] != '\\') j++;
-            if (j == i + 1) { meter_anchor = -1; meter_prev_end = -1; i = j; continue; } /* 孤立 | 或双 || */
+            if (j == i + 1) { meter_anchor = -1; meter_prev_end = -1; col += advance_utf8_cols(music, i, j); i = j; continue; } /* 孤立 | 或双 || */
         } else {
             meter_anchor = -1; meter_prev_end = -1;
             while (j < len && music[j] != ' ' && music[j] != '\t' && music[j] != '|' && music[j] != '\\') j++;
         }
+        int tok_col = col;
+        int tok_end_col = col + advance_utf8_cols(music, i, j);
         char buf[64]; int n = j - i; if (n > 63) n = 63;
         memcpy(buf, music + i, n); buf[n] = '\0';
         if (buf[0] == '|' || buf[0] == '\\') {   /* 方向标记或 |7/8 中途换拍(孤立 | 不构成和弦) */
             int mn = 0, md = 0;
             if (buf[0] == '|' && parse_timesig_strict(buf + 1, &mn, &md)) {
-                meter_push(g_cur_work_dir, g_cur_group_idx, i, mn, md, g_diag_line);
-                meter_anchor = i; meter_prev_end = j;
+                meter_push(g_cur_work_dir, g_cur_group_idx, tok_col, mn, md, g_diag_line);
+                meter_anchor = tok_col; meter_prev_end = tok_end_col;
             } else if (buf[0] == '|' && parse_timesig_is_frac(buf + 1, &mn, &md)) {
-                report_frac_meter_diag(g_diag_line, i, mn, md);
+                report_frac_meter_diag(g_diag_line, tok_col, mn, md);
                 meter_anchor = -1; meter_prev_end = -1;
             } else {
-                int eff_col = i;
-                if (i == meter_prev_end && meter_anchor >= 0 && buf[1] == 'v' && buf[2] == 's') {
+                int eff_col = tok_col;
+                if (tok_col == meter_prev_end && meter_anchor >= 0 && buf[1] == 'v' && buf[2] == 's') {
                     eff_col = meter_anchor;
                 }
                 meter_anchor = -1; meter_prev_end = -1;
                 record_direction(eff_col, buf, gs);
             }
             i = j;
+            col = tok_end_col;
             continue;
         }
-        Chord c; parse_chord_token(buf, i, &c);
+        Chord c; parse_chord_token(buf, tok_col, &c);
         c.group_idx = -1;
         if (!c.is_none) {
             int ri = 0;
@@ -3315,6 +3465,7 @@ static void parse_chords_row(const char *music, int len, GroupState *gs) {
         }
         gs->chords[gs->nchords++] = c;
         i = j;
+        col = tok_end_col;
     }
 }
 
@@ -3396,54 +3547,64 @@ static void parse_group_head_row(const char *head, const char *music, GroupState
     }
     /* 乐曲区(|| 之后):方向记号(力度 scope=1)+ 标记定义 + 按列把位定义 + 尖括号渐强渐弱 */
     if (music) {
-        int i = 0, len = (int)strlen(music);
+        int i = 0, col = 0, len = (int)strlen(music);
         int meter_anchor = -1, meter_prev_end = -1;
         while (i < len) {
             if (music[i] == ' ' || music[i] == '\t') {
                 meter_anchor = -1; meter_prev_end = -1;
-                while (i < len && (music[i] == ' ' || music[i] == '\t')) i++;
+                while (i < len && (music[i] == ' ' || music[i] == '\t')) { i++; col++; }
                 continue;
             }
             if (i >= len) break;
             if (music[i] == '|') {
                 if (i + 1 >= len || music[i + 1] == ' ' || music[i + 1] == '\t' || music[i + 1] == '|') {
                     meter_anchor = -1; meter_prev_end = -1;
-                    i++;
+                    i++; col++;
                     continue;
                 }
                 int j = i + 1;
                 while (j < len && music[j] != ' ' && music[j] != '\t' && music[j] != '|' && music[j] != '\\') j++;
+                int tok_col = col;
+                int tok_end_col = col + advance_utf8_cols(music, i, j);
                 int mn = 0, md = 0;
                 if (parse_timesig_strict(music + i + 1, &mn, &md)) {
-                    meter_push(work, g_cur_group_idx, i, mn, md, g_diag_line);
-                    meter_anchor = i; meter_prev_end = j;
+                    meter_push(work, g_cur_group_idx, tok_col, mn, md, g_diag_line);
+                    meter_anchor = tok_col; meter_prev_end = tok_end_col;
                 } else if (parse_timesig_is_frac(music + i + 1, &mn, &md)) {
-                    report_frac_meter_diag(g_diag_line, i, mn, md);
+                    report_frac_meter_diag(g_diag_line, tok_col, mn, md);
                     meter_anchor = -1; meter_prev_end = -1;
                 } else {
-                    int eff_col = i;
+                    int eff_col = tok_col;
                     /* 紧跟换拍记号无空格连写的 |vsA-B (如 |4/4|vs6-4) 锚定至同列拍号处同步生效 */
-                    if (i == meter_prev_end && meter_anchor >= 0 &&
+                    if (tok_col == meter_prev_end && meter_anchor >= 0 &&
                         i + 2 < len && music[i + 1] == 'v' && music[i + 2] == 's') {
                         eff_col = meter_anchor;
                     }
                     meter_anchor = -1; meter_prev_end = -1;
                     record_direction_ex(eff_col, music + i, gs, work, 1, -1);
                 }
-                i = j;
+                i = j; col = tok_end_col;
                 continue;
             }
             meter_anchor = -1; meter_prev_end = -1;
             if (isdigit((unsigned char)music[i])) {
-                /* rule.txt §1.1a: 组头行拍号允许省略 '|' (如 《天堂漫游舞.txt》 第4行 3/4 / 4/4) */
+                /* rule.txt §1.1a: 组头行拍号允许省略 '|' (如 4/4|vs6-4 也锚定至拍号列) */
                 int mn = 0, md = 0;
                 if (parse_timesig_strict(music + i, &mn, &md)) {
-                    meter_push(work, g_cur_group_idx, i, mn, md, g_diag_line);
-                    while (i < len && music[i] != ' ' && music[i] != '\t' && music[i] != '|' && music[i] != '\\') i++;
+                    int j = i;
+                    while (j < len && music[j] != ' ' && music[j] != '\t' && music[j] != '|' && music[j] != '\\') j++;
+                    int tok_col = col;
+                    int tok_end_col = col + advance_utf8_cols(music, i, j);
+                    meter_push(work, g_cur_group_idx, tok_col, mn, md, g_diag_line);
+                    meter_anchor = tok_col; meter_prev_end = tok_end_col;
+                    i = j; col = tok_end_col;
                     continue;
                 } else if (parse_timesig_is_frac(music + i, &mn, &md)) {
-                    report_frac_meter_diag(g_diag_line, i, mn, md);
-                    while (i < len && music[i] != ' ' && music[i] != '\t' && music[i] != '|' && music[i] != '\\') i++;
+                    int j = i;
+                    while (j < len && music[j] != ' ' && music[j] != '\t' && music[j] != '|' && music[j] != '\\') j++;
+                    report_frac_meter_diag(g_diag_line, col, mn, md);
+                    col += advance_utf8_cols(music, i, j);
+                    i = j;
                     continue;
                 }
             }
@@ -3464,18 +3625,24 @@ static void parse_group_head_row(const char *head, const char *music, GroupState
                     char fbuf[12];
                     memcpy(fbuf, fr, (size_t)fl); fbuf[fl] = '\0';
                     if (is_valid_voicing_spec(nm, fbuf))
-                        add_voicing_at(gs, nm, fbuf, i);
+                        add_voicing_at(gs, nm, fbuf, col);
                 }
-                while (i < len && music[i] != ' ' && music[i] != '\t') i++;
+                int k = i;
+                while (k < len && music[k] != ' ' && music[k] != '\t') k++;
+                col += advance_utf8_cols(music, i, k);
+                i = k;
                 continue;
             }
             MarkDef d; int used = 0;
             if (parse_mark_def(music + i, &used, &d) && used > 0) {
                 add_mark_def(gs, &d);
+                col += advance_utf8_cols(music, i, i + used);
                 i += used;
             } else {
-                i++;
-                while (i < len && music[i] != ' ' && music[i] != '\t' && music[i] != '|' && music[i] != '\\') i++;
+                int j = i + 1;
+                while (j < len && music[j] != ' ' && music[j] != '\t' && music[j] != '|' && music[j] != '\\') j++;
+                col += advance_utf8_cols(music, i, j);
+                i = j;
             }
         }
         scan_hairpins(music, work, 1, -1);
@@ -3483,7 +3650,7 @@ static void parse_group_head_row(const char *head, const char *music, GroupState
 }
 
 /* 组末 } 行元数据:在 parse_group_head_row 之后调用以获得正确组速度;
- * 力度作用域 = scope 0(全局生效,rule.md §2.4),扫描整行不遇非 | 截断。 */
+ * 力度作用域 = scope 0(全局生效,rule.md §2.4),统一处理换拍与紧连 |vsA-B 锚定。 */
 static void parse_group_tail_row(const Row *tail, GroupState *gs, int work) {
     if (!tail) return;
     if (tail->head) {
@@ -3507,23 +3674,52 @@ static void parse_group_tail_row(const Row *tail, GroupState *gs, int work) {
     }
     if (tail->music && tail->music[0]) {
         scan_defs_in_text(tail->music, 0, gs, NULL);
-        {
-            const char *tm = tail->music;
-            int tlen = (int)strlen(tm), ti = 0;
-            while (ti < tlen) {
-                while (ti < tlen && (tm[ti] == ' ' || tm[ti] == '\t')) ti++;
-                if (ti >= tlen) break;
+        const char *tm = tail->music;
+        int tlen = (int)strlen(tm), ti = 0, tcol = 0;
+        int meter_anchor = -1, meter_prev_end = -1;
+        while (ti < tlen) {
+            if (tm[ti] == ' ' || tm[ti] == '\t') {
+                meter_anchor = -1; meter_prev_end = -1;
+                while (ti < tlen && (tm[ti] == ' ' || tm[ti] == '\t')) { ti++; tcol++; }
+                continue;
+            }
+            if (ti >= tlen) break;
+            if (tm[ti] == '|' || tm[ti] == '\\') {
+                int j = ti + 1;
+                while (j < tlen && tm[j] != ' ' && tm[j] != '\t' && tm[j] != '|' && tm[j] != '\\') j++;
+                int tok_col = tcol;
+                int tok_end_col = tcol + advance_utf8_cols(tm, ti, j);
+                if (j == ti + 1) {
+                    meter_anchor = -1; meter_prev_end = -1;
+                    ti = j; tcol = tok_end_col;
+                    continue;
+                }
                 int mn = 0, md = 0;
                 if (tm[ti] == '|' && parse_timesig_strict(tm + ti + 1, &mn, &md)) {
-                    meter_push(work, g_cur_group_idx, ti, mn, md, tail->lineno);
+                    meter_push(work, g_cur_group_idx, tok_col, mn, md, tail->lineno);
+                    meter_anchor = tok_col; meter_prev_end = tok_end_col;
                 } else if (tm[ti] == '|' && parse_timesig_is_frac(tm + ti + 1, &mn, &md)) {
-                    report_frac_meter_diag(tail->lineno, ti, mn, md);
+                    report_frac_meter_diag(tail->lineno, tok_col, mn, md);
+                    meter_anchor = -1; meter_prev_end = -1;
+                } else {
+                    int eff_col = tok_col;
+                    if (tok_col == meter_prev_end && meter_anchor >= 0 &&
+                        ti + 2 < tlen && tm[ti + 1] == 'v' && tm[ti + 2] == 's') {
+                        eff_col = meter_anchor;
+                    }
+                    meter_anchor = -1; meter_prev_end = -1;
+                    record_direction_ex(eff_col, tm + ti, gs, work, 0, -1);
                 }
-                ti++;
-                while (ti < tlen && tm[ti] != ' ' && tm[ti] != '\t' && tm[ti] != '|' && tm[ti] != '\\') ti++;
+                ti = j; tcol = tok_end_col;
+                continue;
             }
+            meter_anchor = -1; meter_prev_end = -1;
+            int j = ti + 1;
+            while (j < tlen && tm[j] != ' ' && tm[j] != '\t' && tm[j] != '|' && tm[j] != '\\') j++;
+            tcol += advance_utf8_cols(tm, ti, j);
+            ti = j;
         }
-        scan_row_directions(tail->music, gs, work, 0, -1);
+        scan_hairpins(tail->music, work, 0, -1);
     }
 }
 
@@ -3939,9 +4135,9 @@ static void resolve_timeline_tempos(TimeSeg *segs, int nsegs, DirEv *dirs, int n
                         cur_display = ts->raw_tempo;
                         cur_qbpm = cur_dotted ? (cur_display * 1.5) : cur_display;
                     } else if (ts->head_tempo_kind == TYMP_DIR_TEMPO_VS && ts->ratio_a > 0 && ts->ratio_b > 0) {
-                        cur_qbpm = cur_qbpm * (ts->ratio_b / ts->ratio_a);
+                        cur_qbpm = clamp_bpm_finite(cur_qbpm * (ts->ratio_b / ts->ratio_a));
                         cur_dotted = (cur_mode == TYMP_TEMPO_MODE_RELATIVE && new_dotted_meter) ? 1 : 0;
-                        cur_display = cur_dotted ? (cur_qbpm / 1.5) : cur_qbpm;
+                        cur_display = clamp_bpm_finite(cur_dotted ? (cur_qbpm / 1.5) : cur_qbpm);
                     }
                     ts->tempo_valid = 1;
                 }
@@ -3951,21 +4147,21 @@ static void resolve_timeline_tempos(TimeSeg *segs, int nsegs, DirEv *dirs, int n
                     if (de->tempo_kind == TYMP_DIR_TEMPO_VB && de->raw_tempo > 0) {
                         cur_mode = TYMP_TEMPO_MODE_QUARTER;
                         cur_dotted = 0;
-                        cur_display = de->raw_tempo;
+                        cur_display = clamp_bpm_finite(de->raw_tempo);
                         cur_qbpm = cur_display;
                     } else if (de->tempo_kind == TYMP_DIR_TEMPO_VBR && de->raw_tempo > 0) {
                         cur_mode = TYMP_TEMPO_MODE_RELATIVE;
                         cur_dotted = new_dotted_meter;
-                        cur_display = de->raw_tempo;
-                        cur_qbpm = cur_dotted ? (cur_display * 1.5) : cur_display;
+                        cur_display = clamp_bpm_finite(de->raw_tempo);
+                        cur_qbpm = clamp_bpm_finite(cur_dotted ? (cur_display * 1.5) : cur_display);
                     } else if (de->tempo_kind == TYMP_DIR_TEMPO_VS && de->ratio_a > 0 && de->ratio_b > 0) {
-                        cur_qbpm = cur_qbpm * (de->ratio_b / de->ratio_a);
+                        cur_qbpm = clamp_bpm_finite(cur_qbpm * (de->ratio_b / de->ratio_a));
                         cur_dotted = (cur_mode == TYMP_TEMPO_MODE_RELATIVE && new_dotted_meter) ? 1 : 0;
-                        cur_display = cur_dotted ? (cur_qbpm / 1.5) : cur_qbpm;
+                        cur_display = clamp_bpm_finite(cur_dotted ? (cur_qbpm / 1.5) : cur_qbpm);
                     } else if (de->tempo > 0) {
                         cur_mode = TYMP_TEMPO_MODE_QUARTER;
                         cur_dotted = 0;
-                        cur_display = de->tempo;
+                        cur_display = clamp_bpm_finite(de->tempo);
                         cur_qbpm = cur_display;
                     }
                     de->tempo = cur_qbpm;
@@ -4257,15 +4453,8 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
         g_cur_work_dir = g->work;
         g_cur_group_idx = gi;
         g_diag_line = g->head->lineno;
-        int prev_head_beats = ctx.gs.beats, prev_head_bt = ctx.gs.beat_type;
-        int prev_head_fifths = ctx.gs.fifths, prev_head_minor = ctx.gs.is_minor;
         int head_tempo_explicit = 0;
         parse_group_head_row(g->head->head, g->head->music, &ctx.gs, g->work, &head_tempo_explicit);
-        int head_meta_changed = (ctx.gs.beats != prev_head_beats ||
-                                 ctx.gs.beat_type != prev_head_bt ||
-                                 ctx.gs.fifths != prev_head_fifths ||
-                                 ctx.gs.is_minor != prev_head_minor ||
-                                 head_tempo_explicit);
         if (!has_gs_first) { gs_first = ctx.gs; has_gs_first = 1; }
 
         int nb = g->nbody;
@@ -4390,6 +4579,15 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
                 if (!has_eq) {
                     if (is_ok) {
                         meter_push(g->work, gi, it->col, mn, md, g->body[a]->lineno);
+                        /* 紧邻换拍无空格连写的 |vsA-B (如 |4/4|vs6-4) 锚定至拍号列 */
+                        if (k + 1 < its[a].n) {
+                            Item *nx = &its[a].it[k + 1];
+                            if (nx->kind == IT_SEG_PIPE && nx->text &&
+                                nx->text[0] == 'v' && nx->text[1] == 's' &&
+                                nx->col == it->end) {
+                                nx->col = it->col;
+                            }
+                        }
                     } else {
                         report_frac_meter_diag(g->body[a]->lineno, it->col, mn, md);
                     }
@@ -4718,9 +4916,29 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
             if (!isnum[a] || vof[a] < 0) continue;
             Voice *tv = &ctx.voices[vof[a]];
             for (int k = 1; k < tv->n; k++) {
-                Note *nt = &tv->notes[k], *prev = nt - 1;
-                if (!nt->tie_stop || !prev->tie_start || (!nt->hold_limit && nt->src_col_plus1 >= 0)) continue;
-                nt->step = prev->step; nt->alter = prev->alter; nt->octave = prev->octave;
+                Note *nt = &tv->notes[k];
+                if (!nt->tie_stop || (!nt->hold_limit && nt->src_col_plus1 >= 0)) continue;
+                int matched = -1, fallback = -1;
+                for (int p = k - 1; p >= 0; p--) {
+                    Note *cand = &tv->notes[p];
+                    if (cand->is_rest) continue;
+                    if (cand->col == nt->col && cand->grp_id == nt->grp_id && cand->grp_ord == nt->grp_ord) continue;
+                    if (!cand->tie_start) {
+                        if (fallback < 0 && !cand->is_chord) break;
+                        continue;
+                    }
+                    if (nt->source_degree > 0 && cand->source_degree == nt->source_degree) {
+                        matched = p;
+                        break;
+                    }
+                    if (fallback < 0 && !cand->is_chord) fallback = p;
+                }
+                int src_p = (matched >= 0) ? matched : fallback;
+                if (src_p >= 0) {
+                    nt->step = tv->notes[src_p].step;
+                    nt->alter = tv->notes[src_p].alter;
+                    nt->octave = tv->notes[src_p].octave;
+                }
             }
         }
 
@@ -4906,8 +5124,8 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
             ctx.gs.fifths != segs[nsegs - 1].fifths ||
             ctx.gs.is_minor != segs[nsegs - 1].is_minor ||
             head_tempo_explicit);
-        /* 空续组若自身无组头元数据变化且无音符，不压入 start_col=0 的虚假重复段 */
-        if (base_diff && (!prev_same_work || seg_start != INT_MAX || head_meta_changed)) {
+        /* 空续组(seg_start == INT_MAX)无论是否带组头元数据变化，均不得压入 start_col=0 的段覆盖前序组 */
+        if (base_diff && (!prev_same_work || seg_start != INT_MAX)) {
             if (nsegs >= segcap) {
                 segcap = segcap ? segcap * 2 : 64;
                 segs = (TimeSeg *)realloc(segs, (size_t)segcap * sizeof(TimeSeg));
@@ -5223,12 +5441,26 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
                     Note *nt = &v->notes[k];
                     int c = nt->col;
                     if (c < 0 || c >= cap) continue;
-                    /* 连音自动延续的延长片(tie_stop 且前音 tie_start):
-                     * 不物化,二次转换按「组后空白自动延续」重建 */
-                    if (nt->tie_stop && k > 0 && v->notes[k - 1].tie_start) continue;
+                    /* 仅跳过合成连音自动延续片(src_col_plus1 < 0 && !hold_limit)，保留显式 '_' 延音 */
+                    if (nt->tie_stop && nt->src_col_plus1 < 0 && !nt->hold_limit && k > 0 && v->notes[k - 1].tie_start) continue;
                     /* 柱式位序 = 同列 is_chord 链长 */
                     int pos = (c == prev_col && nt->is_chord) ? prev_pos + 1 : 0;
                     prev_col = c; prev_pos = pos;
+                    if (nt->tie_stop && nt->hold_limit > 0 && nt->grp_id == 0) {
+                        /* 独立显式 '_' 延音: 写出 '_' 并登记到 mcol/mdur 防止 0 钉 pass 误覆写为 '0' */
+                        if (!nt->is_chord && line[hoff + c] == ' ') {
+                            line[hoff + c] = '_';
+                            if (nm >= mcap) {
+                                mcap = mcap ? mcap * 2 : 64;
+                                mcol = (int *)realloc(mcol, (size_t)mcap * sizeof(int));
+                                mdur = (int *)realloc(mdur, (size_t)mcap * sizeof(int));
+                            }
+                            mcol[nm] = c;
+                            mdur[nm] = (nt->dur_tick == 0 && nt->dur > 0) ? nt->dur : -1;
+                            nm++;
+                        }
+                        continue;
+                    }
                     if (v->kind == INS_DRUMKIT || v->kind == INS_UNPITCHED) {
                         /* 无音高声部物化数字(键位由 source_degree 表达) */
                         if (nt->source_degree >= 1 && nt->source_degree <= 8)
@@ -5277,6 +5509,10 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
                         }
                         int mc_pos = hoff + c + hw + nt->grp_ord;
                         if (mc_pos >= cap) continue;
+                        if (nt->tie_stop && nt->hold_limit > 0) {
+                            if (!nt->is_chord) line[mc_pos] = '_';
+                            continue;
+                        }
                         int al = 0, om = 0;
                         int dg = dump_pick_degree(nt, &sim, &simg, &al, &om);
                         if (nt->is_chord) {
@@ -5293,7 +5529,7 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
                     if (nt->grp_id != 0 && nt->dur_den > 1) {
                         /* 细分格/平分 + = 段内 % 子连音 */
                         GridRow *gr = (ngrid > 0) ? &grids[ngrid - 1] : NULL;
-                        if (grp_sub[nt->grp_id]) {
+                        if (nt->pct) {
                             /* % 子连音:母组流内 %+成员(成员记号不可表达:
                              * 仅首成员八度可经机动行修正,近似) */
                             int span = nt->dur_num / 15;
@@ -5613,46 +5849,64 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
             int col = nt->col, dur = nt->dur > 0 ? nt->dur : 1;
             int avail0 = avail_cols_at(wsegs_tmp, wnsegs, col);
             if (nt->dur_tick > 0 && dur > avail0) {
-                /* 同列连音组跨小节(支持跨任意多个小节):按各小节列宽循环比例拆分 */
+                /* 同列连音组跨小节(支持跨任意多个小节):按顺序消耗各小节 tick 预算，仅切分真正跨线的单个成员 */
                 int gn = 1;
                 while (k + gn < v->n && v->notes[k + gn].col == col
                        && v->notes[k + gn].dur_tick > 0) gn++;
-                int *rem_t = (int *)malloc((size_t)gn * sizeof(int));
-                for (int q = 0; q < gn; q++) rem_t[q] = v->notes[k + q].dur_tick;
-                int cur_c = col, rem_d = dur, first_p = 1;
-                while (rem_d > 0) {
+                int *slot_lo = (int *)malloc((size_t)gn * sizeof(int));
+                int *slot_hi = (int *)malloc((size_t)gn * sizeof(int));
+                int *slot_rem = (int *)malloc((size_t)gn * sizeof(int));
+                int *slot_started = (int *)calloc((size_t)gn, sizeof(int));
+                int nslots = 0, total_ticks = 0;
+                for (int q = 0; q < gn; ) {
+                    int lo = q, hi = q;
+                    while (hi + 1 < gn && v->notes[k + hi + 1].is_chord) hi++;
+                    slot_lo[nslots] = lo;
+                    slot_hi[nslots] = hi;
+                    slot_rem[nslots] = v->notes[k + lo].dur_tick;
+                    total_ticks += slot_rem[nslots];
+                    nslots++;
+                    q = hi + 1;
+                }
+                int cur_c = col, rem_d = dur, cur_slot = 0, rem_tot = total_ticks;
+                while (rem_d > 0 && cur_slot < nslots) {
                     int av = avail_cols_at(wsegs_tmp, wnsegs, cur_c);
                     int dp = rem_d > av ? av : rem_d;
                     int last_p = (dp == rem_d);
-                    int T_rem = 0;
-                    for (int q = 0; q < gn; q++) T_rem += rem_t[q];
-                    int Tp = last_p ? T_rem : (T_rem * dp / rem_d);
-                    int fl_sum = 0;
-                    if (!last_p)
-                        for (int q = 0; q < gn; q++) fl_sum += rem_t[q] * dp / rem_d;
-                    int deficit = last_p ? 0 : (Tp - fl_sum);
-                    for (int q = 0; q < gn; q++) {
-                        Note *nn = &v->notes[k + q];
-                        int t_piece = last_p ? rem_t[q] : (rem_t[q] * dp / rem_d + (q < deficit ? 1 : 0));
-                        rem_t[q] -= t_piece;
-                        if (on[i] >= ocap[i]) {
-                            ocap[i] = ocap[i] ? ocap[i] * 2 : 128;
-                            obuf[i] = (Note *)realloc(obuf[i], (size_t)ocap[i] * sizeof(Note));
+                    int budget = last_p ? rem_tot : (dp * 15);
+                    if (budget > rem_tot) budget = rem_tot;
+                    while (budget > 0 && cur_slot < nslots) {
+                        int take = slot_rem[cur_slot] <= budget ? slot_rem[cur_slot] : budget;
+                        int finishes_slot = (take == slot_rem[cur_slot]);
+                        for (int q = slot_lo[cur_slot]; q <= slot_hi[cur_slot]; q++) {
+                            Note *nn = &v->notes[k + q];
+                            if (on[i] >= ocap[i]) {
+                                ocap[i] = ocap[i] ? ocap[i] * 2 : 128;
+                                obuf[i] = (Note *)realloc(obuf[i], (size_t)ocap[i] * sizeof(Note));
+                            }
+                            Note tt = *nn;
+                            tt.col = cur_c; tt.dur = dp;
+                            tt.dur_tick = take;
+                            tt.dur_num = 0; tt.dur_den = 0;
+                            tt.grp_id = 0; tt.grp_ord = 0;
+                            tt.tuplet_pos = 0;
+                            tt.tie_stop = slot_started[cur_slot] ? 1 : nn->tie_stop;
+                            tt.tie_start = finishes_slot ? nn->tie_start : 1;
+                            if (tt.is_rest) { tt.tie_start = 0; tt.tie_stop = 0; }
+                            obuf[i][on[i]++] = tt;
                         }
-                        Note tt = *nn;
-                        tt.col = cur_c; tt.dur = dp;
-                        tt.dur_tick = t_piece;
-                        tt.dur_num = 0; tt.dur_den = 0;
-                        tt.grp_id = 0; tt.grp_ord = 0;
-                        tt.tuplet_pos = first_p ? (nn->tuplet_pos & 1) : (last_p ? (nn->tuplet_pos & 2) : 0);
-                        tt.tie_start = last_p ? nn->tie_start : 1;
-                        tt.tie_stop  = first_p ? nn->tie_stop : 1;
-                        if (tt.is_rest) { tt.tie_start = 0; tt.tie_stop = 0; }
-                        obuf[i][on[i]++] = tt;
+                        slot_rem[cur_slot] -= take;
+                        rem_tot -= take;
+                        budget -= take;
+                        if (finishes_slot) {
+                            cur_slot++;
+                        } else {
+                            slot_started[cur_slot] = 1;
+                        }
                     }
-                    cur_c += dp; rem_d -= dp; first_p = 0;
+                    cur_c += dp; rem_d -= dp;
                 }
-                free(rem_t);
+                free(slot_lo); free(slot_hi); free(slot_rem); free(slot_started);
                 k += gn - 1;
                 continue;
             }
@@ -5712,17 +5966,22 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
         if (w_mcols <= 0) w_mcols = measure_cols;
         g_fifths = wgs.fifths;
 
-        int K = 1;
+        const int64_t K_MAX = 360360; /* LCM(1..15); 60*K_MAX = 21,621,600 fits safely without 32-bit overflow */
+        int64_t K64 = 1;
         for (int i = 0; i < nvrec; i++) {
             if (vrecs[i].work != w) continue;
             for (int k = 0; k < on[i]; k++) {
                 int dn = obuf[i][k].dur_den;
                 if (dn > 1) {
-                    int k2 = dn / gcd_int(15, dn);
-                    K = K / gcd_int(K, k2) * k2;
+                    int64_t k2 = (int64_t)dn / gcd_i64(15, dn);
+                    int64_t g = gcd_i64(K64, k2);
+                    if (g > 0 && k2 > 0 && K64 / g <= K_MAX / k2) {
+                        K64 = (K64 / g) * k2;
+                    }
                 }
             }
         }
+        int K = (int)K64;
         int D = 60 * K;
         int tpc_out = D / 4;
         g_divisions = D;
@@ -5830,7 +6089,7 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
             int seg_idx = -1, cur_seg = -1;
             for (int s2 = 0; s2 < wnsegs; s2++) {
                 if (wsegs_tmp[s2].measure_base <= m) cur_seg = s2;
-                if (wsegs_tmp[s2].measure_base == m) { seg_idx = s2; break; }
+                if (wsegs_tmp[s2].measure_base == m) seg_idx = s2;
             }
             if (cur_seg >= 0) g_fifths = wsegs_tmp[cur_seg].fifths;
             if (seg_idx >= 0) {
@@ -6078,8 +6337,8 @@ int tymp_emit_json_ast_stream(const TympParsedView *view, FILE *out) {
     for (int s = 0; s < view->nsegs; s++) {
         const TimeSeg *ts = &view->segs[s];
         if (s) fputc(',', out);
-        double qbpm_out = ts->tempo > 0 ? ts->tempo : 120.0;
-        double dbpm_out = ts->display_tempo > 0 ? ts->display_tempo : qbpm_out;
+        double qbpm_out = clamp_bpm_finite(ts->tempo > 0 ? ts->tempo : 120.0);
+        double dbpm_out = clamp_bpm_finite(ts->display_tempo > 0 ? ts->display_tempo : qbpm_out);
         fprintf(out, "{\"work\":%d,\"group\":%d,\"startCol\":%d,\"measureBase\":%d,\"mcols\":%d,"
                      "\"beats\":%d,\"beatType\":%d,\"accu\":%d,\"fifths\":%d,\"isMinor\":%s,"
                      "\"tempo\":%.3f,\"displayTempo\":%.3f,\"tempoUnit\":\"%s\",\"tempoMode\":\"%s\",\"tempoValid\":%s}",
@@ -6426,13 +6685,16 @@ int tymp_emit_json_ast_stream(const TympParsedView *view, FILE *out) {
         if (i) fputc(',', out);
         const char *dk = de->kind == 1 ? "tempo" : de->kind == 2 ? "words" :
                          de->kind == 3 ? "dynamic" : de->kind == 4 ? "wedge" : "fermata";
-        double d_disp = de->display_tempo > 0 ? de->display_tempo : de->tempo;
+        double d_tempo = (de->tempo > 0 && isfinite(de->tempo)) ? clamp_bpm_finite(de->tempo) : 0.0;
+        double d_disp = (de->display_tempo > 0 && isfinite(de->display_tempo)) ? clamp_bpm_finite(de->display_tempo) : d_tempo;
+        double r_a = isfinite(de->ratio_a) ? de->ratio_a : 0.0;
+        double r_b = isfinite(de->ratio_b) ? de->ratio_b : 0.0;
         fprintf(out, "{\"work\":%d,\"col\":%d,\"kind\":\"%s\",\"level\":%d,\"tempo\":%.3f,"
                      "\"displayTempo\":%.3f,\"tempoUnit\":\"%s\",\"ratioFrom\":%.6g,\"ratioTo\":%.6g,"
                      "\"scope\":%d,\"partRow\":%d,\"text\":",
-                de->work, de->col, dk, de->level, de->tempo,
+                de->work, de->col, dk, de->level, d_tempo,
                 d_disp, de->tempo_dotted ? "dotted-quarter" : "quarter",
-                de->ratio_a, de->ratio_b, de->scope, de->part_row);
+                r_a, r_b, de->scope, de->part_row);
         tymp_write_json_str(out, de->text);
         fputc('}', out);
     }
@@ -6581,6 +6843,7 @@ static int run_ast_daemon(void) {
             read_tot += r;
         }
         buf[read_tot] = '\0';
+        tymp_reset_parser_globals();
         int rc = tymp_parse_with_hook(NULL, buf, read_tot, nolyrics, hook_emit_ast_cb, stdout);
         if (rc != 0) fputs("{\"error\":\"parse_failed\"}\n", stdout);
         fflush(stdout);

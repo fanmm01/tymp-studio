@@ -30,9 +30,10 @@ func newMultiUserServer(t *testing.T, ws, adminPass, inviteToken string, disable
 			t.Fatal(err)
 		}
 	}
-	tokHash := ""
+	const defaultAdminTok = "tymp-admin-static-token-test"
+	inviteHash := ""
 	if inviteToken != "" {
-		tokHash = auth.HashToken(inviteToken)
+		inviteHash = auth.HashToken(inviteToken)
 	}
 	svc, err := app.NewService(app.Options{
 		WorkspaceDir:      ws,
@@ -41,12 +42,13 @@ func newMultiUserServer(t *testing.T, ws, adminPass, inviteToken string, disable
 		AllowAIFullAccess: true,
 		IsDesktop:         false,
 		AuthConfig: auth.Config{
-			Enabled:           true,
-			PasswordHash:      passHash,
-			APITokenSHA256:    tokHash,
-			AllowAIFullAccess: true,
-			BindAddr:          "0.0.0.0:27865",
-			AllowedOrigins:    []string{"https://localhost", "capacitor://localhost"},
+			Enabled:            true,
+			PasswordHash:       passHash,
+			APITokenSHA256:     auth.HashToken(defaultAdminTok),
+			AIInviteCodeSHA256: inviteHash,
+			AllowAIFullAccess:  true,
+			BindAddr:           "0.0.0.0:27865",
+			AllowedOrigins:     []string{"https://localhost", "capacitor://localhost"},
 		},
 	})
 	if err != nil {
@@ -131,8 +133,12 @@ func TestMultiUserRegisterWorkspaceIsolationAndPermanentInviteUnlock(t *testing.
 	if rec := doRec(h, http.MethodGet, "/api/v1/file?path=../../.tymp-users.json&raw=1", "10.0.1.1", regA.Token, ""); rec.Code != 403 {
 		t.Fatalf("alice traversal to .tymp-users.json expected 403, got %d", rec.Code)
 	}
-	if rec := doRec(h, http.MethodGet, "/api/v1/file?path=.tymp-users.json&raw=1", "10.0.1.9", inviteV1, ""); rec.Code != 403 {
+	if rec := doRec(h, http.MethodGet, "/api/v1/file?path=.tymp-users.json&raw=1", "10.0.1.9", "tymp-admin-static-token-test", ""); rec.Code != 403 {
 		t.Fatalf("admin reading .tymp-users.json expected 403, got %d", rec.Code)
+	}
+	// P0-2 regression: AI invite code MUST NOT authenticate as admin Bearer!
+	if rec := doRec(h, http.MethodGet, "/api/v1/files", "10.0.1.9", inviteV1, ""); rec.Code != 401 {
+		t.Fatalf("invite code used as admin Bearer expected 401, got %d", rec.Code)
 	}
 
 	// 3. Alice's AI endpoints are strictly gated with 403 ai_invite_required (while /ai/status returns 200 aiAccess=false)
@@ -381,7 +387,7 @@ func TestRememberMe30DaySessionPersistenceAcrossRestart(t *testing.T) {
 		if rec := doRec(h1, http.MethodGet, "/api/v1/file?path="+reserved+"&raw=1", "10.9.1.1", regA.Token, ""); rec.Code != 403 {
 			t.Fatalf("alice reading %s expected 403, got %d", reserved, rec.Code)
 		}
-		if rec := doRec(h1, http.MethodGet, "/api/v1/file?path="+reserved+"&raw=1", "10.9.1.9", inviteTok, ""); rec.Code != 403 {
+		if rec := doRec(h1, http.MethodGet, "/api/v1/file?path="+reserved+"&raw=1", "10.9.1.9", "tymp-admin-static-token-test", ""); rec.Code != 403 {
 			t.Fatalf("admin reading %s expected 403, got %d", reserved, rec.Code)
 		}
 	}

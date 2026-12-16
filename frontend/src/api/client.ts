@@ -278,7 +278,7 @@ export const engineController = {
     const profiles = exists
       ? settings.profiles.map((p) => (p.id === clean.id ? clean : p))
       : [...settings.profiles, clean];
-    const shouldActivate = opts?.activate !== false;
+    const shouldActivate = opts?.activate === true;
     const prevProf = settings.profiles.find((p) => p.id === clean.id);
     const connChanged =
       (shouldActivate && settings.activeServerId !== clean.id) ||

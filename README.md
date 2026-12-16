@@ -86,7 +86,7 @@ Tymp Studio 将类 TXT 文本记谱规范（详见 [`docs_rule.md`](docs_rule.md
   - **记住账号（30 天免重复登录）**：登录/注册默认勾选 `rememberMe: true`，签发 **30 天滑动续期会话**（剩余 `< 15` 天自动续满 30 天），服务端仅以 **SHA-256 哈希**原子持久化至 `<workspace>/.tymp-sessions.json`（权限 `0600`，`SafePath` 禁止 API 读取，不存明文 Token，不持久化 Tier 4 提权），`tymp-server` 重启后仍保持登录；取消勾选则仅在本次运行内存中保留 24 小时会话，客户端绝不保存明文密码。
   - 每名注册用户拥有**独立隔离工作区** `<workspace>/users/<username>/`、独立 `ai.Orchestrator` 与独立 WebSocket 事件通道，互不可见、互不覆盖；客户端同步 `scopeKey` 也纳入用户名隔离。
   - 普通账号注册后即可正常联机读写与双向同步（**AI 编曲默认锁定**，服务端全部 `/api/v1/ai/*` 写/查询接口强制返回 `403 ai_invite_required`）。
-  - 注册时或登录后在 AI 面板 / 节点管理中输入**邀请码（即服务端 `--token`）**即可通过 `POST /api/v1/auth/redeem-invite` **一次验证、永久解锁**该账号的 AI 辅助编曲（服务端日后更换 `--token` 不影响已解锁账号；普通账号不可提权至 Tier 4 `host-unrestricted`）。
+  - 注册时或登录后在 AI 面板 / 节点管理中输入**专用 AI 邀请码（服务端 `--ai-invite-code` / `TYMP_AI_INVITE_CODE` / `aiInviteCode`，与管理员 `--token` 严格隔离）**即可通过 `POST /api/v1/auth/redeem-invite` **一次验证、永久解锁**该账号的 AI 辅助编曲（服务端日后更换 `--ai-invite-code` 不影响已解锁账号；普通账号不可用邀请码换取管理员会话，亦不可提权至 Tier 4 `host-unrestricted`）。
   - 兼容既有管理员 `--password-hash` / 静态 `Bearer <token>` 登录（访问根工作区且默认拥有 AI 权限）。
 - **桌面端可选云同步与自适应窗口（`tymp-studio.exe` ↔ `tymp-server`）**：
   - 桌面端启动自动按显示器 DPI 与可用工作区（`RcWork`，排除任务栏）夹紧窗口尺寸并记忆上次宽高/最大化状态，最小支持自由缩放至 `480×360`（兼容 1080p@125%/150%/175%、1366×768、左右分屏 `Win+←/→`）；支持顶栏分级收敛与 `···` 溢出菜单、左右侧栏/底栏/源码分屏拖拽调大小（双击重置）以及 `Ctrl + 滚轮` 原生 WebView2 缩放。
@@ -162,7 +162,7 @@ Tymp Studio 将类 TXT 文本记谱规范（详见 [`docs_rule.md`](docs_rule.md
 ```powershell
 .\dist\tymp-server.exe --config .\tymp-server.local.json
 ```
-> 优先级：**命令行参数 > JSON 配置文件 > 环境变量**（`TYMP_LISTEN`、`TYMP_WORKSPACE`、`TYMP_PASSWORD_HASH`、`TYMP_API_TOKEN`、`TYMP_ALLOWED_ORIGINS`、`TYMP_PUBLIC_URL`、`TYMP_NODE_NAME`、`TYMP_CORE_DIR`、`TYMP_WEB_DIR`）。
+> 优先级：**命令行参数 > JSON 配置文件 > 环境变量**（`TYMP_LISTEN`、`TYMP_WORKSPACE`、`TYMP_PASSWORD_HASH`、`TYMP_API_TOKEN`、`TYMP_AI_INVITE_CODE`、`TYMP_ALLOWED_ORIGINS`、`TYMP_PUBLIC_URL`、`TYMP_NODE_NAME`、`TYMP_CORE_DIR`、`TYMP_WEB_DIR`）。
 
 **4. 明文白名单与 HTTPS 配置：**
 - **Release 签名 APK** 通过 `network_security_config.xml` 保持全局默认禁止明文 HTTP（`<base-config cleartextTrafficPermitted="false">`），**仅对本机调试地址（`localhost` / `127.0.0.1` / `10.0.2.2`）与默认服务端 `154.8.155.71` 放行 HTTP 直连**；接入其他公网地址仍需使用 **HTTPS**。
@@ -423,6 +423,18 @@ Linux / macOS 用户可直接使用根目录 [`Makefile`](Makefile)：`make all`
 ---
 
 ## 版本更新日志（Changelog）
+
+### v1.4.4（2026-12-16）
+
+- **全栈安全与多租户隔离加固（51 项独立全量 Code Review 闭环修复）**：
+  - **鉴权与凭据隔离**：分离静态管理员 `--token` 与普通用户 AI 邀请码 **`--ai-invite-code`**（`TYMP_AI_INVITE_CODE` / `aiInviteCode`），杜绝邀请码越权换取管理员会话；彻底解耦静态 Bearer 提权与随机 Session 命名空间（拒绝字面量 `"bearer"`/`"local"` 会话）；桌面回环服务对全部 `/api/` 路径强制校验 `X-Tymp-Desktop-Token` 与回环 `Host`；`/api/v1/ai/elevate` 接入 IP 限流且输错返回 `403`（不再误触发桌面云同步自动登出）；全部变更类路由强制 `POST`；同源 `CheckOrigin` 支持自托管 Web 域名。
+  - **沙箱、AI 编排与 SV2 安全**：`SafePath` 封禁全部点前缀段（`.agents`、`.tymp-*`、`.git`、`.gemini`）、Windows NTFS 尾随点/空格、保留设备名及冒号 ADS，`SafeFilePath` 阻止根路径逃逸；`agy` MCP 插件配置迁至工作区外按回合隔离的 `0700` 临时目录并绑定回合专属 `InternalToken`，消除并发回合覆写与恶意工作区插件执行风险；`/api/v1/sv2/*` 限制仅桌面/管理员访问并严格校验 `instanceId` 与存活心跳；审计日志脱敏为会话 SHA-256 指纹且设为 `0600`；`/api/v1/releases/latest` 仅对回环反代采信 `X-Forwarded-*` 并支持 `--public-url` 权威基址。
+  - **云同步与前端会话安全**：桌面云同步远端删除前强制生成无条件历史快照（`SaveSnapshot`）并全程启用 CAS 防覆盖在途编辑；桌面云 AI 镜像写回后自动更新同步基线避免误报 409；TopBar 全部 3 处退出登录统一走未保存确认与文档卸载（`logoutAccount`），杜绝跨账号泄露乐谱与 AI 对话；服务器弹窗非活动节点测速不再劫持活动服务器；`rollbackTurn` 补齐 `savedSha` 更新、脏状态检查与异步代际守卫。
+- **C99 核心、WASM、SV2 与全端导出一致性修复**：
+  - 加固 `utf8_len_of` / `is_all_chinese` / `contains_chinese` 的 UTF-8 续字节与 `\0` 边界校验，根除截断歌词堆越界读与 WASM OOB 风险。
+  - 统一 `~` 还原记号在非 C 调首音与后续音及 `|@[...]` 固定变音下的调内自然音语义；修复空续组反向覆写开场拍号/速度、跨小节线连音重复演奏、素数括号 32 位 LCM 溢出、极端速度/比例非有限浮点、`{135} _` 柱式和弦全音延音与 `.expanded.tymp` 保留 `_`、SVP `rit.` 在 `6/8 |vbr100 → |4/4` 换拍后的速度跳涨、连续 `|4/4|vs6-4` 双重调制、UTF-8 和弦/歌词列漂移、`=` 内嵌 `%` 子连音全 5 端（AudioEngine / Go+TS SMF / SVP / 简谱）重锚对齐、SMF 超低 BPM 24 位 `uspq` 钳位、Go/TS 简谱奇八分拍跨小节线减时线与 `6/8` 复拍分组、Go 简谱 `displayTempo`/`tempoUnit` 渲染、MSCZ 力度镜像仅限第一谱表首小节且剥离 `<eid>`、SV2 `BuildSafeLua` 单变量复用支持 >200 音符并转义换行符，以及 `-daemon` 全局序列复位。
+- **编辑器事务、音频、同步与 Android 更新器打磨**：
+  - 修复 `voice` 作用域 `Shift+Space` 碰撞覆写机动符、受保护声部删列附加行未按 `effectiveLineRanges` 对齐、多段删列稀疏歌词草稿列号偏移、`planSafeRippleDeleteLine` 原始列坐标追踪与分离擦除/位移区间、快速连按网格编辑异步 AST 串行队列、多行块粘贴恢复 `auxBelowSlices`、行内/手机文本编辑防记号粘连与裸行支持、多词歌词覆盖边界空格、`AudioEngine` 力度 `workIdx`/`scope`/列序精确匹配、混合模式 `importUpload`/`restoreSnapshot` 绑定上下文防切节点串传、跨谱面 WS AI 事件过滤、连续快速保存延迟回显 SHA 环形去重，以及 Android 更新器 HTTP 回退 `releasePageUrl`、Gitee CDN `.sha256` 重定向白名单、可中断取消下载与切换更新源清空旧包状态。
 
 ### v1.4.3（2026-12-16）
 

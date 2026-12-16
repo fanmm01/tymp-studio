@@ -2,9 +2,11 @@ package ai
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
@@ -85,6 +87,7 @@ type Config struct {
 	AgyPath           string
 	DisableAI         bool
 	AllowAIFullAccess bool
+	ScopedUser        bool   // true for per-user RoleUser orchestrators: enforces conversationId ownership
 	SelfExePath       string
 	StagingBaseURL    string // e.g. http://127.0.0.1:27880
 	InternalToken     string // secret shared strictly with local --mcp child process
@@ -131,6 +134,7 @@ type StreamEvent struct {
 	Type           string          `json:"type"`             // started | thought | delta | tool_call | tool_result | artifact | proposal | turn_applied | done | error
 	Source         string          `json:"source,omitempty"` // local | cloud
 	TurnID         string          `json:"turnId"`
+	FilePath       string          `json:"filePath,omitempty"`
 	ConversationID string          `json:"conversationId,omitempty"`
 	Model          string          `json:"model,omitempty"`
 	Text           string          `json:"text,omitempty"`
@@ -174,6 +178,7 @@ type TurnRecord struct {
 	FinishedAt     string          `json:"finishedAt,omitempty"`
 	BeforeText     string          `json:"beforeText,omitempty"`
 	AfterText      string          `json:"afterText,omitempty"`
+	AfterSHA256    string          `json:"afterSha256,omitempty"`
 	BeforeAST      json.RawMessage `json:"beforeAst,omitempty"`
 	AfterAST       json.RawMessage `json:"afterAst,omitempty"`
 	Changed        bool            `json:"changed"`
@@ -230,6 +235,8 @@ type Orchestrator struct {
 
 	mu             sync.RWMutex
 	active         map[string]*activeRun
+	turnTokens     map[string]string // per-turn random MCP callback tokens
+	ownedConvs     map[string]bool   // conversation IDs created/owned by this orchestrator (enforced when ScopedUser=true)
 	proposals      map[string]*PatchProposal
 	turns          map[string]*TurnRecord
 	artifacts      map[string]*artifactEntry
@@ -239,10 +246,60 @@ type Orchestrator struct {
 	lastUsedModel  string
 }
 
+func (o *Orchestrator) currentStore() *workspace.Store {
+	o.mu.RLock()
+	st := o.store
+	o.mu.RUnlock()
+	return st
+}
+
 func (o *Orchestrator) SetStore(st *workspace.Store) {
 	o.mu.Lock()
 	o.store = st
 	o.mu.Unlock()
+}
+
+func sanitizeAuditSessionID(sid string) string {
+	s := strings.TrimSpace(sid)
+	if s == "" || s == "local" || s == "desktop" || s == "bearer" ||
+		strings.HasPrefix(s, "sid:") || strings.HasPrefix(s, "user:") || strings.HasPrefix(s, "admin:") {
+		return s
+	}
+	return "sid:" + sha256Hex(s)[:16]
+}
+
+func cloneTurnRecord(tr *TurnRecord) *TurnRecord {
+	if tr == nil {
+		return nil
+	}
+	cp := *tr
+	if tr.ToolCalls != nil {
+		cp.ToolCalls = append([]string(nil), tr.ToolCalls...)
+	}
+	if tr.Artifacts != nil {
+		cp.Artifacts = make([]*ArtifactInfo, len(tr.Artifacts))
+		for i, a := range tr.Artifacts {
+			if a != nil {
+				ac := *a
+				cp.Artifacts[i] = &ac
+			}
+		}
+	}
+	if tr.SnapshotFiles != nil {
+		cp.SnapshotFiles = make(map[string]bool, len(tr.SnapshotFiles))
+		for k, v := range tr.SnapshotFiles {
+			cp.SnapshotFiles[k] = v
+		}
+	}
+	return &cp
+}
+
+func cloneProposal(p *PatchProposal) *PatchProposal {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	return &cp
 }
 
 type activeRun struct {
@@ -305,6 +362,8 @@ func NewOrchestrator(cfg Config, store *workspace.Store, eng *engine.Engine, emi
 		eng:            eng,
 		emit:           emit,
 		active:         make(map[string]*activeRun),
+		turnTokens:     make(map[string]string),
+		ownedConvs:     make(map[string]bool),
 		proposals:      make(map[string]*PatchProposal),
 		turns:          make(map[string]*TurnRecord),
 		artifacts:      make(map[string]*artifactEntry),
@@ -353,6 +412,28 @@ func (o *Orchestrator) HasTurn(turnID string) bool {
 	defer o.mu.RUnlock()
 	_, ok := o.turns[strings.TrimSpace(turnID)]
 	return ok
+}
+
+// ValidateTurnToken checks whether tok authorizes an internal MCP callback strictly for turnID
+// owned by this Orchestrator (accepting either the per-turn token or this orchestrator's own InternalToken).
+func (o *Orchestrator) ValidateTurnToken(turnID, tok string) bool {
+	turnID = strings.TrimSpace(turnID)
+	tok = strings.TrimSpace(tok)
+	if turnID == "" || tok == "" {
+		return false
+	}
+	o.mu.RLock()
+	_, hasTurn := o.turns[turnID]
+	turnTok := o.turnTokens[turnID]
+	orchTok := o.cfg.InternalToken
+	o.mu.RUnlock()
+	if !hasTurn {
+		return false
+	}
+	if turnTok != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(turnTok)) == 1 {
+		return true
+	}
+	return orchTok != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(orchTok)) == 1
 }
 
 func (o *Orchestrator) Status() Status {
@@ -559,8 +640,11 @@ func BuildAgyArgs(req ChatRequest, cfg Config, settingsPath string) ([]string, e
 	default:
 		return nil, ErrInvalidPermissionMode
 	}
-	if strings.TrimSpace(req.ConversationID) != "" {
-		args = append(args, "--conversation", strings.TrimSpace(req.ConversationID))
+	if cid := strings.TrimSpace(req.ConversationID); cid != "" {
+		if !isValidConversationID(cid) {
+			return nil, ErrArtifactAccessDenied
+		}
+		args = append(args, "--conversation", cid)
 	}
 	return args, nil
 }
@@ -571,18 +655,21 @@ func newID(prefix string) string {
 	return fmt.Sprintf("%s_%s", prefix, hex.EncodeToString(b[:]))
 }
 
-func (o *Orchestrator) writeWorkspaceMcpPlugin(wsRoot, turnID string, perm PermissionMode, sv2Auto bool) (string, func()) {
+func (o *Orchestrator) writeTurnMcpPlugin(wsRoot, turnID, turnToken string, perm PermissionMode, sv2Auto bool) (runDir string, settingsPath string, cleanup func()) {
 	o.mu.RLock()
 	baseURL := o.cfg.StagingBaseURL
 	selfExe := o.cfg.SelfExePath
-	tok := o.cfg.InternalToken
+	tok := turnToken
+	if tok == "" {
+		tok = o.cfg.InternalToken
+	}
 	o.mu.RUnlock()
 	if strings.TrimSpace(wsRoot) == "" || strings.TrimSpace(selfExe) == "" {
-		return "", nil
+		return "", "", nil
 	}
 	lowExe := strings.ToLower(selfExe)
 	if strings.HasSuffix(lowExe, ".test") || strings.HasSuffix(lowExe, ".test.exe") {
-		return "", nil
+		return "", "", nil
 	}
 	mcpArgs := []string{"--mcp", "--workspace", wsRoot, "--permission", string(perm), "--turn-id", turnID}
 	if baseURL != "" {
@@ -605,7 +692,7 @@ func (o *Orchestrator) writeWorkspaceMcpPlugin(wsRoot, turnID string, perm Permi
 	}
 	cfgBytes, err := json.MarshalIndent(cfgObj, "", "  ")
 	if err != nil {
-		return "", nil
+		return "", "", nil
 	}
 	// Strictly allowlist ONLY Tymp Studio's own MCP server so headless agy 1.5+ does not
 	// auto-deny tymp_* tools without an interactive terminal. Never opens shell/host permissions.
@@ -619,33 +706,31 @@ func (o *Orchestrator) writeWorkspaceMcpPlugin(wsRoot, turnID string, perm Permi
 	}
 	settingsBytes, err := json.MarshalIndent(settingsObj, "", "  ")
 	if err != nil {
-		return "", nil
+		return "", "", nil
 	}
-	agentsDir := filepath.Join(wsRoot, ".agents")
-	pluginsDir := filepath.Join(agentsDir, "plugins")
-	plugDir := filepath.Join(pluginsDir, "tymp-studio-mcp")
+	// Isolate per-turn MCP plugin & settings outside the user-writable workspace so users cannot
+	// read TYMP_MCP_TOKEN, inject custom plugins, or race across concurrent AI turns.
+	tmpRunDir, err := os.MkdirTemp("", "tymp-agy-turn-*")
+	if err != nil {
+		return "", "", nil
+	}
+	_ = os.Chmod(tmpRunDir, 0o700)
+	plugDir := filepath.Join(tmpRunDir, ".agents", "plugins", "tymp-studio-mcp")
 	if err := os.MkdirAll(plugDir, 0o700); err != nil {
-		return "", nil
+		_ = os.RemoveAll(tmpRunDir)
+		return "", "", nil
 	}
 	_ = os.WriteFile(filepath.Join(plugDir, "plugin.json"), []byte("{\n  \"name\": \"tymp-studio-mcp\"\n}\n"), 0o600)
 	if err := os.WriteFile(filepath.Join(plugDir, "mcp_config.json"), append(cfgBytes, '\n'), 0o600); err != nil {
-		return "", nil
+		_ = os.RemoveAll(tmpRunDir)
+		return "", "", nil
 	}
-	settingsPath := filepath.Join(plugDir, "session_settings.json")
-	if err := os.WriteFile(settingsPath, append(settingsBytes, '\n'), 0o600); err != nil {
-		settingsPath = ""
+	sp := filepath.Join(tmpRunDir, "session_settings.json")
+	if err := os.WriteFile(sp, append(settingsBytes, '\n'), 0o600); err != nil {
+		sp = ""
 	}
-	return settingsPath, func() {
-		o.mu.RLock()
-		stillActive := len(o.active) > 0
-		o.mu.RUnlock()
-		if stillActive {
-			return
-		}
-		_ = os.RemoveAll(plugDir)
-		// Only remove parent directories if they are empty (never disturb user's own .agents content).
-		_ = os.Remove(pluginsDir)
-		_ = os.Remove(agentsDir)
+	return tmpRunDir, sp, func() {
+		_ = os.RemoveAll(tmpRunDir)
 	}
 }
 
@@ -688,16 +773,18 @@ func (o *Orchestrator) RegisterProposal(prop *PatchProposal) (*PatchProposal, er
 		}
 	}
 	o.proposals[prop.ID] = prop
+	propCopy := cloneProposal(prop)
 	o.mu.Unlock()
 	if o.emit != nil {
 		o.emit(StreamEvent{
 			Type:      "proposal",
-			TurnID:    prop.TurnID,
-			Proposal:  prop,
+			TurnID:    propCopy.TurnID,
+			FilePath:  propCopy.FilePath,
+			Proposal:  propCopy,
 			Timestamp: time.Now().Format(time.RFC3339),
 		})
 	}
-	return prop, nil
+	return propCopy, nil
 }
 
 func (o *Orchestrator) AcceptProposal(propID, sessionID string) (*PatchProposal, error) {
@@ -758,19 +845,20 @@ func (o *Orchestrator) AcceptProposal(propID, sessionID string) (*PatchProposal,
 	prop.Status = "accepted"
 	prop.AfterSHA256 = sha
 	turnID := prop.TurnID
+	propCopy := cloneProposal(prop)
 	o.mu.Unlock()
 
 	_ = st.AppendAudit(AuditRecord{
 		Timestamp:   time.Now().Format(time.RFC3339),
 		TurnID:      turnID,
-		SessionID:   sessionID,
+		SessionID:   sanitizeAuditSessionID(sessionID),
 		Permission:  PermPatchReview,
 		FilePath:    filePath,
 		Changed:     true,
 		AfterSHA256: sha,
 		Action:      "accept_proposal",
 	})
-	return prop, nil
+	return propCopy, nil
 }
 
 func (o *Orchestrator) RejectProposal(propID, sessionID string) (*PatchProposal, error) {
@@ -780,17 +868,26 @@ func (o *Orchestrator) RejectProposal(propID, sessionID string) (*PatchProposal,
 		o.mu.Unlock()
 		return nil, ErrTurnNotFound
 	}
+	if prop.Status != "pending" || prop.inFlight {
+		status := prop.Status
+		o.mu.Unlock()
+		return nil, fmt.Errorf("%w (status=%s)", ErrProposalNotPending, status)
+	}
 	prop.Status = "rejected"
+	propCopy := cloneProposal(prop)
+	st := o.store
 	o.mu.Unlock()
-	_ = o.store.AppendAudit(AuditRecord{
-		Timestamp:  time.Now().Format(time.RFC3339),
-		TurnID:     prop.TurnID,
-		SessionID:  sessionID,
-		Permission: PermPatchReview,
-		FilePath:   prop.FilePath,
-		Action:     "reject_proposal",
-	})
-	return prop, nil
+	if st != nil {
+		_ = st.AppendAudit(AuditRecord{
+			Timestamp:  time.Now().Format(time.RFC3339),
+			TurnID:     propCopy.TurnID,
+			SessionID:  sanitizeAuditSessionID(sessionID),
+			Permission: PermPatchReview,
+			FilePath:   propCopy.FilePath,
+			Action:     "reject_proposal",
+		})
+	}
+	return propCopy, nil
 }
 
 func (o *Orchestrator) RollbackTurn(turnID, sessionID string) (*TurnRecord, error) {
@@ -805,30 +902,44 @@ func (o *Orchestrator) RollbackTurn(turnID, sessionID string) (*TurnRecord, erro
 		o.mu.Unlock()
 		return nil, fmt.Errorf("%w: 回滚记录属于其他工作区", ErrWorkspaceMismatch)
 	}
+	trSnap := cloneTurnRecord(tr)
 	o.mu.Unlock()
 
-	if len(tr.SnapshotFiles) > 0 {
-		if err := st.RollbackTurnSnapshot(turnID, tr.SnapshotFiles); err != nil {
+	var afterSHA string
+	if len(trSnap.SnapshotFiles) > 0 {
+		if err := st.RollbackTurnSnapshot(turnID, trSnap.SnapshotFiles); err != nil {
 			return nil, err
 		}
-	} else if tr.FilePath != "" && tr.BeforeText != "" {
-		if _, err := st.AtomicWrite(tr.FilePath, tr.BeforeText, true, "ai-rollback"); err != nil {
+		if trSnap.FilePath != "" {
+			if _, sha, rerr := st.ReadFile(trSnap.FilePath); rerr == nil {
+				afterSHA = sha
+			}
+		}
+	} else if trSnap.FilePath != "" && trSnap.BeforeText != "" {
+		sha, err := st.AtomicWrite(trSnap.FilePath, trSnap.BeforeText, true, "ai-rollback")
+		if err != nil {
 			return nil, err
 		}
+		afterSHA = sha
 	}
 	o.mu.Lock()
 	tr.RolledBack = true
+	if afterSHA != "" {
+		tr.AfterSHA256 = afterSHA
+	}
+	trOut := cloneTurnRecord(tr)
 	o.mu.Unlock()
-	_ = o.store.AppendAudit(AuditRecord{
-		Timestamp:  time.Now().Format(time.RFC3339),
-		TurnID:     turnID,
-		SessionID:  sessionID,
-		Permission: tr.Permission,
-		FilePath:   tr.FilePath,
-		Changed:    true,
-		Action:     "rollback",
+	_ = st.AppendAudit(AuditRecord{
+		Timestamp:   time.Now().Format(time.RFC3339),
+		TurnID:      turnID,
+		SessionID:   sanitizeAuditSessionID(sessionID),
+		Permission:  trOut.Permission,
+		FilePath:    trOut.FilePath,
+		Changed:     true,
+		AfterSHA256: afterSHA,
+		Action:      "rollback",
 	})
-	return tr, nil
+	return trOut, nil
 }
 
 func (o *Orchestrator) KillTurn(turnID, sessionID string) bool {
@@ -837,19 +948,39 @@ func (o *Orchestrator) KillTurn(turnID, sessionID string) bool {
 	if ok {
 		delete(o.active, turnID)
 	}
+	st := o.store
 	o.mu.Unlock()
 	if !ok {
 		return false
 	}
-	ar.cancel()
+	// Terminate the entire process tree BEFORE cancelling ctx so Windows `taskkill /PID /T /F`
+	// can still locate child `--mcp` processes before CommandContext kills the parent PID.
 	killProcessTree(ar.cmd)
-	_ = o.store.AppendAudit(AuditRecord{
-		Timestamp: time.Now().Format(time.RFC3339),
-		TurnID:    turnID,
-		SessionID: sessionID,
-		Action:    "kill",
-	})
+	ar.cancel()
+	if st != nil {
+		_ = st.AppendAudit(AuditRecord{
+			Timestamp: time.Now().Format(time.RFC3339),
+			TurnID:    turnID,
+			SessionID: sanitizeAuditSessionID(sessionID),
+			Action:    "kill",
+		})
+	}
 	return true
+}
+
+// KillAll terminates every active AI turn subprocess tree cleanly on service shutdown.
+func (o *Orchestrator) KillAll() {
+	o.mu.Lock()
+	runs := make([]*activeRun, 0, len(o.active))
+	for id, ar := range o.active {
+		runs = append(runs, ar)
+		delete(o.active, id)
+	}
+	o.mu.Unlock()
+	for _, ar := range runs {
+		killProcessTree(ar.cmd)
+		ar.cancel()
+	}
 }
 
 func (o *Orchestrator) ListTurns() []*TurnRecord {
@@ -857,7 +988,7 @@ func (o *Orchestrator) ListTurns() []*TurnRecord {
 	defer o.mu.RUnlock()
 	out := make([]*TurnRecord, 0, len(o.turns))
 	for _, t := range o.turns {
-		out = append(out, t)
+		out = append(out, cloneTurnRecord(t))
 	}
 	return out
 }
@@ -900,18 +1031,43 @@ func (o *Orchestrator) StartChat(req ChatRequest) (string, error) {
 		perm = PermPatchReview
 	}
 	req.Permission = perm
+	req.ConversationID = strings.TrimSpace(req.ConversationID)
+	if req.ConversationID != "" {
+		if !isValidConversationID(req.ConversationID) {
+			return "", ErrArtifactAccessDenied
+		}
+		if cfgCopy.ScopedUser {
+			o.mu.RLock()
+			owned := o.ownedConvs[req.ConversationID]
+			o.mu.RUnlock()
+			if !owned {
+				return "", ErrArtifactAccessDenied
+			}
+		}
+	}
+
 	turnID := newID("turn")
-	// agy 1.5+ rejects `"mcpServers"` inside `--settings`; pass MCP config via workspace `.agents/plugins/tymp-studio-mcp/mcp_config.json`.
+	var tb [24]byte
+	_, _ = rand.Read(tb[:])
+	turnToken := hex.EncodeToString(tb[:])
+
 	args, err := BuildAgyArgs(req, cfgCopy, "")
 	if err != nil {
 		return "", err
 	}
 
+	// Pin the turn's workspace store once under lock so mid-turn SwitchWorkspace cannot cross-contaminate.
+	turnStore := o.currentStore()
+	turnWsRoot := ""
+	if turnStore != nil {
+		turnWsRoot = turnStore.Root()
+	}
+
 	// Capture Pre-Turn Snapshot automatically for rollback, A/B audition & unsaved-draft MCP consistency
 	var diskText, diskSHA string
 	diskMissing := false
-	if req.FilePath != "" {
-		if t, sha, rerr := o.store.ReadFile(req.FilePath); rerr == nil {
+	if req.FilePath != "" && turnStore != nil {
+		if t, sha, rerr := turnStore.ReadFile(req.FilePath); rerr == nil {
 			diskText = t
 			diskSHA = sha
 		} else if errors.Is(rerr, workspace.ErrNotFound) {
@@ -926,15 +1082,9 @@ func (o *Orchestrator) StartChat(req ChatRequest) (string, error) {
 		beforeText = diskText
 	}
 	var snapMap map[string]bool
-	if req.FilePath != "" && (perm == PermWorkspaceAuto || perm == PermHostUnrestricted) {
-		snapMap, _ = o.store.CreateTurnSnapshot(turnID, []string{req.FilePath})
+	if req.FilePath != "" && turnStore != nil && (perm == PermWorkspaceAuto || perm == PermHostUnrestricted) {
+		snapMap, _ = turnStore.CreateTurnSnapshot(turnID, []string{req.FilePath})
 	}
-	o.mu.RLock()
-	turnWsRoot := ""
-	if o.store != nil {
-		turnWsRoot = o.store.Root()
-	}
-	o.mu.RUnlock()
 	reqModel := strings.TrimSpace(req.Model)
 	tr := &TurnRecord{
 		TurnID:          turnID,
@@ -961,21 +1111,32 @@ func (o *Orchestrator) StartChat(req ChatRequest) (string, error) {
 	}
 	o.mu.Lock()
 	o.turns[turnID] = tr
+	o.turnTokens[turnID] = turnToken
 	o.mu.Unlock()
 
-	settingsPath, cleanupPlugin := o.writeWorkspaceMcpPlugin(turnWsRoot, turnID, perm, req.Sv2AutoPush)
+	turnRunDir, settingsPath, cleanupPlugin := o.writeTurnMcpPlugin(turnWsRoot, turnID, turnToken, perm, req.Sv2AutoPush)
 	if settingsPath != "" {
 		args, err = BuildAgyArgs(req, cfgCopy, settingsPath)
 		if err != nil {
 			if cleanupPlugin != nil {
 				cleanupPlugin()
 			}
+			o.mu.Lock()
+			delete(o.turnTokens, turnID)
+			o.mu.Unlock()
 			return "", err
 		}
 	}
+	if turnRunDir != "" && turnWsRoot != "" {
+		args = append(args, "--add-dir", turnWsRoot)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(ctx, agyPath, args...)
-	cmd.Dir = turnWsRoot
+	if turnRunDir != "" {
+		cmd.Dir = turnRunDir
+	} else {
+		cmd.Dir = turnWsRoot
+	}
 	setupProcGroup(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -983,6 +1144,9 @@ func (o *Orchestrator) StartChat(req ChatRequest) (string, error) {
 		if cleanupPlugin != nil {
 			cleanupPlugin()
 		}
+		o.mu.Lock()
+		delete(o.turnTokens, turnID)
+		o.mu.Unlock()
 		return "", err
 	}
 	stdout, err := cmd.StdoutPipe()
@@ -992,6 +1156,9 @@ func (o *Orchestrator) StartChat(req ChatRequest) (string, error) {
 		if cleanupPlugin != nil {
 			cleanupPlugin()
 		}
+		o.mu.Lock()
+		delete(o.turnTokens, turnID)
+		o.mu.Unlock()
 		return "", err
 	}
 	stderr, err := cmd.StderrPipe()
@@ -1002,6 +1169,9 @@ func (o *Orchestrator) StartChat(req ChatRequest) (string, error) {
 		if cleanupPlugin != nil {
 			cleanupPlugin()
 		}
+		o.mu.Lock()
+		delete(o.turnTokens, turnID)
+		o.mu.Unlock()
 		return "", err
 	}
 	if err := cmd.Start(); err != nil {
@@ -1009,6 +1179,9 @@ func (o *Orchestrator) StartChat(req ChatRequest) (string, error) {
 		if cleanupPlugin != nil {
 			cleanupPlugin()
 		}
+		o.mu.Lock()
+		delete(o.turnTokens, turnID)
+		o.mu.Unlock()
 		return "", fmt.Errorf("failed to start agy: %w", err)
 	}
 
@@ -1016,7 +1189,7 @@ func (o *Orchestrator) StartChat(req ChatRequest) (string, error) {
 	o.active[turnID] = &activeRun{cancel: cancel, cmd: cmd}
 	o.mu.Unlock()
 
-	go o.pumpTurn(ctx, turnID, req, tr, cmd, stdin, stdout, stderr, cleanupPlugin)
+	go o.pumpTurn(ctx, turnID, req, tr, turnStore, cmd, stdin, stdout, stderr, cleanupPlugin)
 	return turnID, nil
 }
 
@@ -1030,18 +1203,28 @@ func (o *Orchestrator) send(ev StreamEvent) {
 	}
 }
 
-func (o *Orchestrator) pumpTurn(ctx context.Context, turnID string, req ChatRequest, tr *TurnRecord,
+func (o *Orchestrator) pumpTurn(ctx context.Context, turnID string, req ChatRequest, tr *TurnRecord, turnStore *workspace.Store,
 	cmd *exec.Cmd, stdin io.WriteCloser, stdout, stderr io.ReadCloser, cleanupPlugin func()) {
 	defer func() {
 		o.mu.Lock()
 		delete(o.active, turnID)
+		delete(o.turnTokens, turnID)
 		o.mu.Unlock()
 		if cleanupPlugin != nil {
 			cleanupPlugin()
 		}
 	}()
 
-	o.send(StreamEvent{Type: "started", TurnID: turnID, ConversationID: req.ConversationID, Model: tr.Model})
+	curConv := req.ConversationID
+	curModel := ""
+	sendEv := func(ev StreamEvent) {
+		if ev.FilePath == "" {
+			ev.FilePath = req.FilePath
+		}
+		o.send(ev)
+	}
+
+	sendEv(StreamEvent{Type: "started", TurnID: turnID, ConversationID: curConv, Model: curModel})
 
 	// Build contextual arranging prompt combining the embedded .tymp skill guide, live buffer status & permission tier
 	var pb strings.Builder
@@ -1078,15 +1261,12 @@ func (o *Orchestrator) pumpTurn(ctx context.Context, turnID string, req ChatRequ
 	_, _ = stdin.Write(append(inMsg, '\n'))
 	_ = stdin.Close()
 
-	var errBuf strings.Builder
+	var errBuf bytes.Buffer
 	stderrDone := make(chan struct{})
 	go func() {
 		defer close(stderrDone)
-		sc := bufio.NewScanner(stderr)
-		for sc.Scan() {
-			errBuf.WriteString(sc.Text())
-			errBuf.WriteByte('\n')
-		}
+		_, _ = io.Copy(&errBuf, io.LimitReader(stderr, 256*1024))
+		_, _ = io.Copy(io.Discard, stderr)
 	}()
 
 	turnStartedAt := time.Now()
@@ -1097,146 +1277,202 @@ func (o *Orchestrator) pumpTurn(ctx context.Context, turnID string, req ChatRequ
 	emittedToolSteps := make(map[int]bool)
 	emittedArtifacts := make(map[string]bool)
 
-	sc := bufio.NewScanner(stdout)
-	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
-		}
-		var obj map[string]any
-		if json.Unmarshal([]byte(line), &obj) != nil {
-			streamedText = true
-			o.send(StreamEvent{Type: "delta", TurnID: turnID, Text: line + "\n"})
-			continue
-		}
-		if cid := extractConversationID(obj); cid != "" {
-			tr.ConversationID = cid
-		}
-		if rm := extractEventModel(obj); rm != "" && rm != tr.Model {
-			tr.Model = rm
-			o.mu.Lock()
-			o.lastUsedModel = rm
-			o.mu.Unlock()
-		}
-
-		// Modern agy 1.5+ stream-json protocol uses `"event": "init" | "step_update" | "result" | "error"`.
-		if evName, _ := obj["event"].(string); evName != "" {
-			switch evName {
-			case "init":
-				if tr.Model != "" || tr.ConversationID != "" {
-					o.send(StreamEvent{Type: "started", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model})
-				}
-			case "step_update":
-				su, _ := obj["step_update"].(map[string]any)
-				if su == nil {
+	rd := bufio.NewReaderSize(stdout, 64*1024)
+	for {
+		rawLine, rerr := rd.ReadBytes('\n')
+		if len(rawLine) > 0 {
+			line := strings.TrimSpace(string(rawLine))
+			if line == "" {
+				if rerr != nil {
 					break
 				}
-				stepType, _ := su["step_type"].(string)
-				state, _ := su["state"].(string)
-				stepIdx := -1
-				if idxF, ok := su["step_index"].(float64); ok {
-					stepIdx = int(idxF)
+				continue
+			}
+			var obj map[string]any
+			if json.Unmarshal([]byte(line), &obj) != nil {
+				streamedText = true
+				sendEv(StreamEvent{Type: "delta", TurnID: turnID, ConversationID: curConv, Model: curModel, Text: line + "\n"})
+				if rerr != nil {
+					break
 				}
-				switch stepType {
-				case "user_input":
-					// Do not echo the user prompt back as assistant output.
-				case "agent_response":
-					if th := firstNonEmptyString(su, "thought_delta", "thinking_delta", "reasoning_delta"); th != "" {
-						o.send(StreamEvent{Type: "thought", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Text: th})
+				continue
+			}
+			if cid := extractConversationID(obj); cid != "" && cid != curConv {
+				if isValidConversationID(cid) {
+					curConv = cid
+					o.mu.Lock()
+					tr.ConversationID = cid
+					o.ownedConvs[cid] = true
+					o.mu.Unlock()
+				}
+			}
+			if rm := extractEventModel(obj); rm != "" && rm != curModel {
+				curModel = rm
+				o.mu.Lock()
+				tr.Model = rm
+				o.lastUsedModel = rm
+				o.mu.Unlock()
+			}
+
+			// Modern agy 1.5+ stream-json protocol uses `"event": "init" | "step_update" | "result" | "error"`.
+			if evName, _ := obj["event"].(string); evName != "" {
+				switch evName {
+				case "init":
+					if curModel != "" || curConv != "" {
+						sendEv(StreamEvent{Type: "started", TurnID: turnID, ConversationID: curConv, Model: curModel})
 					}
-					if td := firstNonEmptyString(su, "text_delta", "delta", "text"); td != "" {
-						streamedText = true
-						o.send(StreamEvent{Type: "delta", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Text: td})
+				case "step_update":
+					su, _ := obj["step_update"].(map[string]any)
+					if su == nil {
+						break
 					}
-				case "thinking", "thought", "reasoning":
-					if th := firstNonEmptyString(su, "thought_delta", "thinking_delta", "reasoning_delta", "text_delta", "delta", "text"); th != "" {
-						o.send(StreamEvent{Type: "thought", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Text: th})
+					stepType, _ := su["step_type"].(string)
+					state, _ := su["state"].(string)
+					stepIdx := -1
+					if idxF, ok := su["step_index"].(float64); ok {
+						stepIdx = int(idxF)
 					}
-				case "tool":
-					rawToolName, _ := su["tool_name"].(string)
-					var toolArgs any
-					ti, _ := su["tool_info"].(map[string]any)
-					if ti != nil {
-						if rawToolName == "" {
-							rawToolName, _ = ti["name"].(string)
+					switch stepType {
+					case "user_input":
+						// Do not echo the user prompt back as assistant output.
+					case "agent_response":
+						if th := firstNonEmptyString(su, "thought_delta", "thinking_delta", "reasoning_delta"); th != "" {
+							sendEv(StreamEvent{Type: "thought", TurnID: turnID, ConversationID: curConv, Model: curModel, Text: th})
 						}
-						if p, exists := ti["parameters"]; exists {
-							toolArgs = p
-						} else if p, exists := ti["input"]; exists {
-							toolArgs = p
-						} else if p, exists := ti["arguments"]; exists {
-							toolArgs = p
+						if td := firstNonEmptyString(su, "text_delta", "delta", "text"); td != "" {
+							streamedText = true
+							sendEv(StreamEvent{Type: "delta", TurnID: turnID, ConversationID: curConv, Model: curModel, Text: td})
 						}
-					}
-					displayToolName := resolveDisplayToolName(rawToolName, toolArgs)
-					if strings.EqualFold(state, "ACTIVE") || (stepIdx >= 0 && !emittedToolSteps[stepIdx]) {
-						if stepIdx < 0 || !emittedToolSteps[stepIdx] {
-							if stepIdx >= 0 {
-								emittedToolSteps[stepIdx] = true
+					case "thinking", "thought", "reasoning":
+						if th := firstNonEmptyString(su, "thought_delta", "thinking_delta", "reasoning_delta", "text_delta", "delta", "text"); th != "" {
+							sendEv(StreamEvent{Type: "thought", TurnID: turnID, ConversationID: curConv, Model: curModel, Text: th})
+						}
+					case "tool":
+						rawToolName, _ := su["tool_name"].(string)
+						var toolArgs any
+						ti, _ := su["tool_info"].(map[string]any)
+						if ti != nil {
+							if rawToolName == "" {
+								rawToolName, _ = ti["name"].(string)
 							}
-							if displayToolName != "" {
-								tr.ToolCalls = append(tr.ToolCalls, displayToolName)
-							}
-							o.send(StreamEvent{Type: "tool_call", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, ToolName: displayToolName, ToolArgs: toolArgs})
-						}
-					}
-					if strings.EqualFold(state, "DONE") || strings.EqualFold(state, "ERROR") {
-						toolErr := extractToolError(su, ti, strings.EqualFold(state, "ERROR"))
-						resTxt := extractToolOutput(su, ti)
-						if toolErr != "" {
-							if displayToolName != "" && !strings.Contains(toolErr, displayToolName) {
-								lastToolErr = displayToolName + ": " + toolErr
-							} else {
-								lastToolErr = toolErr
+							if p, exists := ti["parameters"]; exists {
+								toolArgs = p
+							} else if p, exists := ti["input"]; exists {
+								toolArgs = p
+							} else if p, exists := ti["arguments"]; exists {
+								toolArgs = p
 							}
 						}
-						o.send(StreamEvent{
-							Type:           "tool_result",
-							TurnID:         turnID,
-							ConversationID: tr.ConversationID,
-							Model:          tr.Model,
-							ToolName:       displayToolName,
-							Text:           resTxt,
-							Error:          toolErr,
-						})
-						if strings.EqualFold(state, "DONE") && tr.ConversationID != "" && isArtifactWriterTool(rawToolName) {
-							if targetPath := extractToolTargetPath(toolArgs); targetPath != "" {
-								if art, updated := o.registerArtifact(turnID, tr.ConversationID, targetPath); art != nil && (updated || !emittedArtifacts[art.ID]) {
-									emittedArtifacts[art.ID] = true
-									appendUniqueArtifact(tr, art)
-									o.send(StreamEvent{Type: "artifact", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Artifact: art})
+						displayToolName := resolveDisplayToolName(rawToolName, toolArgs)
+						if strings.EqualFold(state, "ACTIVE") || (stepIdx >= 0 && !emittedToolSteps[stepIdx]) {
+							if stepIdx < 0 || !emittedToolSteps[stepIdx] {
+								if stepIdx >= 0 {
+									emittedToolSteps[stepIdx] = true
+								}
+								if displayToolName != "" {
+									o.mu.Lock()
+									tr.ToolCalls = append(tr.ToolCalls, displayToolName)
+									o.mu.Unlock()
+								}
+								sendEv(StreamEvent{Type: "tool_call", TurnID: turnID, ConversationID: curConv, Model: curModel, ToolName: displayToolName, ToolArgs: toolArgs})
+							}
+						}
+						if strings.EqualFold(state, "DONE") || strings.EqualFold(state, "ERROR") {
+							toolErr := extractToolError(su, ti, strings.EqualFold(state, "ERROR"))
+							resTxt := extractToolOutput(su, ti)
+							if toolErr != "" {
+								if displayToolName != "" && !strings.Contains(toolErr, displayToolName) {
+									lastToolErr = displayToolName + ": " + toolErr
+								} else {
+									lastToolErr = toolErr
+								}
+							}
+							sendEv(StreamEvent{
+								Type:           "tool_result",
+								TurnID:         turnID,
+								ConversationID: curConv,
+								Model:          curModel,
+								ToolName:       displayToolName,
+								Text:           resTxt,
+								Error:          toolErr,
+							})
+							if strings.EqualFold(state, "DONE") && curConv != "" && isArtifactWriterTool(rawToolName) {
+								if targetPath := extractToolTargetPath(toolArgs); targetPath != "" {
+									if art, updated := o.registerArtifact(turnID, curConv, targetPath); art != nil && (updated || !emittedArtifacts[art.ID]) {
+										emittedArtifacts[art.ID] = true
+										o.mu.Lock()
+										appendUniqueArtifact(tr, art)
+										o.mu.Unlock()
+										sendEv(StreamEvent{Type: "artifact", TurnID: turnID, ConversationID: curConv, Model: curModel, Artifact: art})
+									}
 								}
 							}
 						}
+					default:
+						if td := firstNonEmptyString(su, "text_delta"); td != "" {
+							streamedText = true
+							sendEv(StreamEvent{Type: "delta", TurnID: turnID, ConversationID: curConv, Model: curModel, Text: td})
+						}
 					}
-				default:
-					if td := firstNonEmptyString(su, "text_delta"); td != "" {
-						streamedText = true
-						o.send(StreamEvent{Type: "delta", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Text: td})
+				case "result":
+					res, _ := obj["result"].(map[string]any)
+					if res == nil {
+						break
 					}
-				}
-			case "result":
-				res, _ := obj["result"].(map[string]any)
-				if res == nil {
-					break
-				}
-				status, _ := res["status"].(string)
-				errStr, _ := res["error"].(string)
-				if strings.EqualFold(status, "ERROR") || strings.TrimSpace(errStr) != "" {
-					msg := strings.TrimSpace(errStr)
+					status, _ := res["status"].(string)
+					errStr, _ := res["error"].(string)
+					if strings.EqualFold(status, "ERROR") || strings.TrimSpace(errStr) != "" {
+						msg := strings.TrimSpace(errStr)
+						if msg == "" {
+							msg = "agy CLI returned error status"
+						}
+						streamErr = msg
+						terminalErrEmitted = true
+						sendEv(StreamEvent{Type: "error", TurnID: turnID, ConversationID: curConv, Model: curModel, Error: msg})
+					} else if !streamedText {
+						if respStr, _ := res["response"].(string); respStr != "" {
+							streamedText = true
+							sendEv(StreamEvent{Type: "delta", TurnID: turnID, ConversationID: curConv, Model: curModel, Text: respStr})
+						}
+					}
+				case "error":
+					msg := strings.TrimSpace(extractAnyText(obj))
 					if msg == "" {
-						msg = "agy CLI returned error status"
+						msg = "agy CLI error"
 					}
 					streamErr = msg
 					terminalErrEmitted = true
-					o.send(StreamEvent{Type: "error", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Error: msg})
-				} else if !streamedText {
-					if respStr, _ := res["response"].(string); respStr != "" {
-						streamedText = true
-						o.send(StreamEvent{Type: "delta", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Text: respStr})
-					}
+					sendEv(StreamEvent{Type: "error", TurnID: turnID, ConversationID: curConv, Model: curModel, Error: msg})
 				}
+				if rerr != nil {
+					break
+				}
+				continue
+			}
+
+			// Legacy `"type"` stream-json compatibility (older CLIs / unit-test mocks).
+			evType, _ := obj["type"].(string)
+			switch evType {
+			case "thinking", "thought", "reasoning":
+				txt := extractAnyText(obj)
+				if txt != "" {
+					sendEv(StreamEvent{Type: "thought", TurnID: turnID, ConversationID: curConv, Model: curModel, Text: txt})
+				}
+			case "tool_use", "tool_call":
+				tn, _ := obj["name"].(string)
+				if tn == "" {
+					tn, _ = obj["tool"].(string)
+				}
+				tn = resolveDisplayToolName(tn, obj["input"])
+				if tn != "" {
+					o.mu.Lock()
+					tr.ToolCalls = append(tr.ToolCalls, tn)
+					o.mu.Unlock()
+				}
+				sendEv(StreamEvent{Type: "tool_call", TurnID: turnID, ConversationID: curConv, Model: curModel, ToolName: tn, ToolArgs: obj["input"]})
+			case "tool_result":
+				tn, _ := obj["name"].(string)
+				sendEv(StreamEvent{Type: "tool_result", TurnID: turnID, ConversationID: curConv, Model: curModel, ToolName: tn, Text: extractAnyText(obj)})
 			case "error":
 				msg := strings.TrimSpace(extractAnyText(obj))
 				if msg == "" {
@@ -1244,101 +1480,85 @@ func (o *Orchestrator) pumpTurn(ctx context.Context, turnID string, req ChatRequ
 				}
 				streamErr = msg
 				terminalErrEmitted = true
-				o.send(StreamEvent{Type: "error", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Error: msg})
-			}
-			continue
-		}
-
-		// Legacy `"type"` stream-json compatibility (older CLIs / unit-test mocks).
-		evType, _ := obj["type"].(string)
-		switch evType {
-		case "thinking", "thought", "reasoning":
-			txt := extractAnyText(obj)
-			if txt != "" {
-				o.send(StreamEvent{Type: "thought", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Text: txt})
-			}
-		case "tool_use", "tool_call":
-			tn, _ := obj["name"].(string)
-			if tn == "" {
-				tn, _ = obj["tool"].(string)
-			}
-			tn = resolveDisplayToolName(tn, obj["input"])
-			if tn != "" {
-				tr.ToolCalls = append(tr.ToolCalls, tn)
-			}
-			o.send(StreamEvent{Type: "tool_call", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, ToolName: tn, ToolArgs: obj["input"]})
-		case "tool_result":
-			tn, _ := obj["name"].(string)
-			o.send(StreamEvent{Type: "tool_result", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, ToolName: tn, Text: extractAnyText(obj)})
-		case "error":
-			msg := strings.TrimSpace(extractAnyText(obj))
-			if msg == "" {
-				msg = "agy CLI error"
-			}
-			streamErr = msg
-			terminalErrEmitted = true
-			o.send(StreamEvent{Type: "error", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Error: msg})
-		default:
-			txt := extractAnyText(obj)
-			if txt != "" {
-				streamedText = true
-				o.send(StreamEvent{Type: "delta", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Text: txt})
-			} else if evType == "system" || evType == "init" {
-				if tr.Model != "" {
-					o.send(StreamEvent{Type: "started", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model})
+				sendEv(StreamEvent{Type: "error", TurnID: turnID, ConversationID: curConv, Model: curModel, Error: msg})
+			default:
+				txt := extractAnyText(obj)
+				if txt != "" {
+					streamedText = true
+					sendEv(StreamEvent{Type: "delta", TurnID: turnID, ConversationID: curConv, Model: curModel, Text: txt})
+				} else if evType == "system" || evType == "init" {
+					if curModel != "" {
+						sendEv(StreamEvent{Type: "started", TurnID: turnID, ConversationID: curConv, Model: curModel})
+					}
 				}
 			}
+		}
+		if rerr != nil {
+			break
 		}
 	}
 
 	waitErr := cmd.Wait()
 	<-stderrDone
-	tr.FinishedAt = time.Now().Format(time.RFC3339)
+	finishedAt := time.Now().Format(time.RFC3339)
 
 	// Detect direct file edits made during autonomous full-access turns for hot-reload + A/B preview
 	var afterSHA string
-	if req.FilePath != "" {
-		if after, sha, err := o.store.ReadFile(req.FilePath); err == nil {
+	var appliedSnap *TurnRecord
+	if req.FilePath != "" && turnStore != nil {
+		if after, sha, err := turnStore.ReadFile(req.FilePath); err == nil {
 			afterSHA = sha
-			if after != tr.BeforeText {
-				tr.AfterText = after
-				tr.Changed = true
+			o.mu.RLock()
+			beforeTxt := tr.BeforeText
+			o.mu.RUnlock()
+			if after != beforeTxt {
+				var afterAST json.RawMessage
 				pctx, pcancel := context.WithTimeout(context.Background(), 4*time.Second)
 				if a, err := o.eng.ParseAST(pctx, after, false); err == nil {
-					tr.AfterAST = a
+					afterAST = a
 				}
 				pcancel()
-				o.send(StreamEvent{Type: "turn_applied", TurnID: turnID, ConversationID: tr.ConversationID, Turn: tr})
+				o.mu.Lock()
+				tr.AfterText = after
+				tr.AfterSHA256 = sha
+				tr.Changed = true
+				tr.AfterAST = afterAST
+				appliedSnap = cloneTurnRecord(tr)
+				o.mu.Unlock()
+				sendEv(StreamEvent{Type: "turn_applied", TurnID: turnID, ConversationID: curConv, Model: curModel, Turn: appliedSnap})
 			}
 		}
 	}
 
 	// Sweep conversation brain directory for any Markdown plans/artifacts written during this turn.
-	if tr.ConversationID != "" {
-		o.scanConversationArtifacts(turnID, tr.ConversationID, turnStartedAt, emittedArtifacts, tr)
+	if curConv != "" {
+		o.scanConversationArtifacts(turnID, curConv, req.FilePath, curModel, turnStartedAt, emittedArtifacts, tr)
 	}
 
-	if waitErr == nil && streamErr == "" && !streamedText && !tr.Changed && len(tr.Artifacts) == 0 && lastToolErr != "" {
+	o.mu.Lock()
+	tr.FinishedAt = finishedAt
+	if curModel != "" {
+		o.lastUsedModel = curModel
+	}
+	finalSnap := cloneTurnRecord(tr)
+	o.mu.Unlock()
+
+	if waitErr == nil && streamErr == "" && !streamedText && !finalSnap.Changed && len(finalSnap.Artifacts) == 0 && lastToolErr != "" {
 		streamErr = "AI 工具调用失败，未能生成回复：" + lastToolErr
 	}
 
-	if tr.Model != "" {
-		o.mu.Lock()
-		o.lastUsedModel = tr.Model
-		o.mu.Unlock()
-	}
 	audit := AuditRecord{
 		Timestamp:      time.Now().Format(time.RFC3339),
 		TurnID:         turnID,
-		SessionID:      req.SessionID,
-		ConversationID: tr.ConversationID,
+		SessionID:      sanitizeAuditSessionID(req.SessionID),
+		ConversationID: finalSnap.ConversationID,
 		Permission:     req.Permission,
-		RequestedModel: tr.RequestedModel,
-		Model:          tr.Model, // empty if runtime did not report a model
+		RequestedModel: finalSnap.RequestedModel,
+		Model:          finalSnap.Model, // empty if runtime did not report a model
 		FilePath:       req.FilePath,
 		Prompt:         req.Prompt,
-		ToolCalls:      tr.ToolCalls,
-		Changed:        tr.Changed,
+		ToolCalls:      finalSnap.ToolCalls,
+		Changed:        finalSnap.Changed,
 		AfterSHA256:    afterSHA,
 		Action:         "run",
 	}
@@ -1351,14 +1571,18 @@ func (o *Orchestrator) pumpTurn(ctx context.Context, turnID string, req ChatRequ
 			msg = waitErr.Error()
 		}
 		audit.Error = msg
-		_ = o.store.AppendAudit(audit)
+		if turnStore != nil {
+			_ = turnStore.AppendAudit(audit)
+		}
 		if !terminalErrEmitted {
-			o.send(StreamEvent{Type: "error", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Error: msg})
+			sendEv(StreamEvent{Type: "error", TurnID: turnID, ConversationID: curConv, Model: curModel, Error: msg})
 		}
 		return
 	}
-	_ = o.store.AppendAudit(audit)
-	o.send(StreamEvent{Type: "done", TurnID: turnID, ConversationID: tr.ConversationID, Model: tr.Model, Turn: tr})
+	if turnStore != nil {
+		_ = turnStore.AppendAudit(audit)
+	}
+	sendEv(StreamEvent{Type: "done", TurnID: turnID, ConversationID: curConv, Model: curModel, Turn: finalSnap})
 }
 
 func firstNonEmptyString(obj map[string]any, keys ...string) string {
@@ -1719,7 +1943,7 @@ func (o *Orchestrator) registerArtifact(turnID, convID, rawPath string) (*Artifa
 	return &cp, true
 }
 
-func (o *Orchestrator) scanConversationArtifacts(turnID, convID string, turnStartedAt time.Time, emitted map[string]bool, tr *TurnRecord) {
+func (o *Orchestrator) scanConversationArtifacts(turnID, convID, filePath, model string, turnStartedAt time.Time, emitted map[string]bool, tr *TurnRecord) {
 	convDir, err := o.brainConvDir(convID)
 	if err != nil {
 		return
@@ -1748,12 +1972,15 @@ func (o *Orchestrator) scanConversationArtifacts(turnID, convID string, turnStar
 		modifiedInTurn := !st.ModTime().Before(cutoff)
 		if (modifiedInTurn || changed) && !emitted[art.ID] {
 			emitted[art.ID] = true
+			o.mu.Lock()
 			appendUniqueArtifact(tr, art)
+			o.mu.Unlock()
 			o.send(StreamEvent{
 				Type:           "artifact",
 				TurnID:         turnID,
+				FilePath:       filePath,
 				ConversationID: convID,
-				Model:          tr.Model,
+				Model:          model,
 				Artifact:       art,
 			})
 		}

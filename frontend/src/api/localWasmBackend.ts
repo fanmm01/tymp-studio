@@ -8,6 +8,7 @@
 import { unzipSync, zipSync } from 'fflate';
 import { renderJianpuSVG } from '../export/jianpuSvg';
 import { buildSmfFromAst } from '../export/smfBuilder';
+import { APP_BUNDLE_VERSION } from '../platform/appUpdater';
 import { exportNativeFile } from '../platform/mobileBridge';
 import { localWorkspace, normalizeRelPath } from '../storage/opfsStore';
 import { wasmCore } from '../workers/tympCoreClient';
@@ -201,7 +202,7 @@ export class LocalWasmBackend implements StudioBackend {
 
   public async systemInfo(): Promise<SystemInfo> {
     return {
-      version: '1.4.1',
+      version: APP_BUNDLE_VERSION,
       mode: 'web',
       workspaceRoot: 'local://TympStudio',
       authEnabled: false,
@@ -256,9 +257,10 @@ export class LocalWasmBackend implements StudioBackend {
     path: string,
     content: string,
     reason = 'save',
-    opts?: { expectedSha256?: string; workspaceRoot?: string; force?: boolean }
+    opts?: { expectedSha256?: string; workspaceRoot?: string; force?: boolean },
+    scopeKey?: string
   ) {
-    const res = await localWorkspace.writeFile(path, content, reason, true, undefined,
+    const res = await localWorkspace.writeFile(path, content, reason, true, scopeKey,
       opts?.force ? undefined : opts?.expectedSha256);
     return { ok: true, sha256: res.sha256 };
   }
@@ -491,7 +493,7 @@ export class LocalWasmBackend implements StudioBackend {
     return exportNativeFile(res.filename, res.bytes, res.mime);
   }
 
-  public async importUpload(file: File, targetPath = '', parts = '') {
+  public async importUpload(file: File, targetPath = '', parts = '', scopeKey?: string) {
     const buf = new Uint8Array(await file.arrayBuffer());
     if (buf.byteLength === 0) {
       throw new Error(`文件 "${file.name}" 为空（0 字节），已拒绝导入`);
@@ -515,8 +517,8 @@ export class LocalWasmBackend implements StudioBackend {
     }
     const base = targetPath.trim() || file.name.replace(/\.[^.]+$/, '') + '.tymp';
     const norm = normalizeRelPath(base.toLowerCase().endsWith('.tymp') ? base : `${base}.tymp`);
-    const saved = await localWorkspace.writeFile(norm, tympText, 'import', true);
-    const meta = await localWorkspace.readMeta(norm);
+    const saved = await localWorkspace.writeFile(norm, tympText, 'import', true, scopeKey);
+    const meta = await localWorkspace.readMeta(norm, scopeKey);
     const ast = await wasmCore.parseAST(tympText, false);
     return {
       file: { path: norm, content: tympText, sha256: saved.sha256, meta, ast },

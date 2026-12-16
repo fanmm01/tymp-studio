@@ -33,17 +33,18 @@ var (
 )
 
 type Config struct {
-	Enabled           bool
-	PasswordHash      string   // format: argon2id$v=19$m=65536,t=3,p=2$<saltB64>$<hashB64>
-	APITokenSHA256    string   // optional hex sha256 of static Bearer token (also serves as AI invite code!)
-	UsersFilePath     string   // optional path to persistent .tymp-users.json for multi-user login/register
-	SessionsFilePath  string   // optional path to persistent .tymp-sessions.json (hashed tokens only, mode 0600)
-	AllowRegister     bool     // whether public POST /api/v1/auth/register is allowed (when UsersFilePath is set)
-	AllowedOrigins    []string // optional explicit WS/CORS origins; empty = same-host only
-	SecureCookie      bool
-	AllowAIFullAccess bool
-	BindAddr          string
-	UnsafeNoAuth      bool
+	Enabled            bool
+	PasswordHash       string   // format: argon2id$v=19$m=65536,t=3,p=2$<saltB64>$<hashB64>
+	APITokenSHA256     string   // optional hex sha256 of static admin Bearer token
+	AIInviteCodeSHA256 string   // optional hex sha256 of dedicated AI invite code for RoleUser accounts (strictly separate from admin --token)
+	UsersFilePath      string   // optional path to persistent .tymp-users.json for multi-user login/register
+	SessionsFilePath   string   // optional path to persistent .tymp-sessions.json (hashed tokens only, mode 0600)
+	AllowRegister      bool     // whether public POST /api/v1/auth/register is allowed (when UsersFilePath is set)
+	AllowedOrigins     []string // optional explicit WS/CORS origins; same-host is also permitted
+	SecureCookie       bool
+	AllowAIFullAccess  bool
+	BindAddr           string
+	UnsafeNoAuth       bool
 }
 
 type Session struct {
@@ -68,14 +69,30 @@ type wsTicket struct {
 }
 
 type Manager struct {
-	cfg       Config
-	mu        sync.RWMutex
-	users     map[string]*UserRecord
-	sessions  map[string]*Session
-	persisted map[string]*persistedSession
-	wsTickets map[string]wsTicket
-	rlMu      sync.Mutex
-	buckets   map[string]*bucket
+	cfg           Config
+	mu            sync.RWMutex
+	users         map[string]*UserRecord
+	sessions      map[string]*Session
+	syntheticElev map[string]time.Time // elevation deadlines for synthetic IDs ("bearer"/"local"), never used for session auth lookup
+	persisted     map[string]*persistedSession
+	wsTickets     map[string]wsTicket
+	rlMu          sync.Mutex
+	buckets       map[string]*bucket
+}
+
+// IsSyntheticSessionID reports whether id is a reserved synthetic session identifier
+// that must never be accepted as a lookup credential in m.sessions.
+func IsSyntheticSessionID(id string) bool {
+	return id == "bearer" || id == "local" || id == "desktop"
+}
+
+// SessionFingerprint returns a non-reversible short fingerprint safe for audit logs.
+func SessionFingerprint(sid string) string {
+	s := strings.TrimSpace(sid)
+	if s == "" || IsSyntheticSessionID(s) {
+		return s
+	}
+	return "sid:" + HashToken(s)[:16]
 }
 
 func IsLoopbackAddr(addr string) bool {
@@ -112,12 +129,13 @@ func NewManager(cfg Config) (*Manager, error) {
 		return nil, err
 	}
 	m := &Manager{
-		cfg:       cfg,
-		users:     make(map[string]*UserRecord),
-		sessions:  make(map[string]*Session),
-		persisted: make(map[string]*persistedSession),
-		wsTickets: make(map[string]wsTicket),
-		buckets:   make(map[string]*bucket),
+		cfg:           cfg,
+		users:         make(map[string]*UserRecord),
+		sessions:      make(map[string]*Session),
+		syntheticElev: make(map[string]time.Time),
+		persisted:     make(map[string]*persistedSession),
+		wsTickets:     make(map[string]wsTicket),
+		buckets:       make(map[string]*bucket),
 	}
 	if err := m.loadUsersLocked(); err != nil {
 		return nil, err
@@ -270,11 +288,31 @@ func (m *Manager) Logout(sid string) {
 	h := HashToken(sid)
 	m.mu.Lock()
 	delete(m.sessions, sid)
+	delete(m.syntheticElev, sid)
 	if _, ok := m.persisted[h]; ok {
 		delete(m.persisted, h)
 		_ = m.saveSessionsLocked()
 	}
 	m.mu.Unlock()
+}
+
+// IsSessionActive reports whether a previously authenticated session ID is still valid
+// and has not expired or been logged out.
+func (m *Manager) IsSessionActive(sid string) bool {
+	if !m.cfg.Enabled {
+		return true
+	}
+	if sid == "" {
+		return false
+	}
+	if sid == "bearer" {
+		return m.cfg.APITokenSHA256 != ""
+	}
+	if IsSyntheticSessionID(sid) {
+		return false
+	}
+	_, ok := m.lookupOrHydrateSession(sid)
+	return ok
 }
 
 func (m *Manager) SetSessionCookie(w http.ResponseWriter, s *Session) {
@@ -334,8 +372,18 @@ func (m *Manager) AuthenticateRequest(r *http.Request) (*Session, bool) {
 }
 
 func (m *Manager) Elevate(sid, secret string, ttl time.Duration) (time.Time, error) {
+	return m.ElevateFromIP("", sid, secret, ttl)
+}
+
+func (m *Manager) ElevateFromIP(ip, sid, secret string, ttl time.Duration) (time.Time, error) {
 	if !m.cfg.AllowAIFullAccess {
 		return time.Time{}, errors.New("server has not enabled --allow-ai-full-access")
+	}
+	if strings.TrimSpace(ip) != "" && !m.AllowRate("elev:"+ip) {
+		return time.Time{}, ErrRateLimited
+	}
+	if sid == "" {
+		return time.Time{}, ErrUnauthorized
 	}
 	m.mu.RLock()
 	existing := m.sessions[sid]
@@ -343,8 +391,11 @@ func (m *Manager) Elevate(sid, secret string, ttl time.Duration) (time.Time, err
 	if existing != nil && existing.Role == RoleUser {
 		return time.Time{}, ErrAdminRequired
 	}
+	if !IsSyntheticSessionID(sid) && existing == nil && m.cfg.Enabled {
+		return time.Time{}, ErrUnauthorized
+	}
 	if m.cfg.Enabled {
-		// When an admin password is configured alongside --token (AI invite code),
+		// When an admin password is configured alongside --token,
 		// Tier 4 host-unrestricted elevation requires the admin password strictly.
 		if m.cfg.PasswordHash != "" {
 			if !VerifyPassword(secret, m.cfg.PasswordHash) {
@@ -359,21 +410,35 @@ func (m *Manager) Elevate(sid, secret string, ttl time.Duration) (time.Time, err
 	}
 	until := time.Now().Add(ttl)
 	m.mu.Lock()
-	if s, ok := m.sessions[sid]; ok {
+	if IsSyntheticSessionID(sid) {
+		// Never insert synthetic IDs ("bearer"/"local") into m.sessions so they cannot be used as auth tokens.
+		m.syntheticElev[sid] = until
+	} else if s, ok := m.sessions[sid]; ok {
+		if s.Role == RoleUser {
+			m.mu.Unlock()
+			return time.Time{}, ErrAdminRequired
+		}
 		s.ElevatedTo = until
 	} else {
-		m.sessions[sid] = &Session{ID: sid, Role: RoleAdmin, AIEnabled: true, CreatedAt: time.Now(), ExpiresAt: until.Add(time.Hour), ElevatedTo: until}
+		m.mu.Unlock()
+		return time.Time{}, ErrUnauthorized
 	}
 	m.mu.Unlock()
 	return until, nil
 }
 
 func (m *Manager) IsElevated(sid string) (bool, time.Time) {
-	if !m.cfg.AllowAIFullAccess {
+	if !m.cfg.AllowAIFullAccess || sid == "" {
 		return false, time.Time{}
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if IsSyntheticSessionID(sid) {
+		if until, ok := m.syntheticElev[sid]; ok && time.Now().Before(until) {
+			return true, until
+		}
+		return false, time.Time{}
+	}
 	s, ok := m.sessions[sid]
 	if !ok {
 		return false, time.Time{}
@@ -443,6 +508,9 @@ func (m *Manager) CheckOrigin(r *http.Request) bool {
 	if err != nil {
 		return false
 	}
+	if strings.EqualFold(u.Host, r.Host) && u.Host != "" {
+		return true
+	}
 	if len(m.cfg.AllowedOrigins) > 0 {
 		for _, ao := range m.cfg.AllowedOrigins {
 			if strings.EqualFold(strings.TrimRight(ao, "/"), strings.TrimRight(origin, "/")) {
@@ -451,7 +519,7 @@ func (m *Manager) CheckOrigin(r *http.Request) bool {
 		}
 		return false
 	}
-	return strings.EqualFold(u.Host, r.Host)
+	return false
 }
 
 func ClientIP(r *http.Request) string {

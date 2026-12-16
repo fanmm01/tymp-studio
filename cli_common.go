@@ -28,6 +28,7 @@ type cliFlags struct {
 	password          string
 	passwordHash      string
 	apiToken          string
+	aiInviteCode      string
 	allowedOrigins    string
 	secureCookie      bool
 	unsafeNoAuth      bool
@@ -55,7 +56,8 @@ func parseFlags() cliFlags {
 	flag.StringVar(&f.agyPath, "agy", "", "Path to Antigravity agy CLI executable")
 	flag.StringVar(&f.password, "password", os.Getenv("TYMP_PASSWORD"), "Web login password (or set TYMP_PASSWORD)")
 	flag.StringVar(&f.passwordHash, "password-hash", os.Getenv("TYMP_PASSWORD_HASH"), "Pre-computed Argon2id password hash")
-	flag.StringVar(&f.apiToken, "token", os.Getenv("TYMP_API_TOKEN"), "Static Bearer API token (or set TYMP_API_TOKEN)")
+	flag.StringVar(&f.apiToken, "token", os.Getenv("TYMP_API_TOKEN"), "Static admin Bearer API token (or set TYMP_API_TOKEN)")
+	flag.StringVar(&f.aiInviteCode, "ai-invite-code", os.Getenv("TYMP_AI_INVITE_CODE"), "Dedicated AI invite code for registered user accounts (separate from admin --token)")
 	flag.StringVar(&f.allowedOrigins, "allowed-origins", "", "Comma-separated allowed WebSocket origins")
 	flag.BoolVar(&f.secureCookie, "secure-cookie", false, "Set Secure flag on session cookie (enable behind HTTPS)")
 	flag.BoolVar(&f.unsafeNoAuth, "unsafe-no-auth", false, "Explicitly allow unauthenticated non-loopback binding")
@@ -151,6 +153,10 @@ func runHTTPServer(f cliFlags) int {
 	if f.apiToken != "" {
 		tokHash = auth.HashToken(f.apiToken)
 	}
+	inviteHash := ""
+	if f.aiInviteCode != "" {
+		inviteHash = auth.HashToken(f.aiInviteCode)
+	}
 	authEnabled := passHash != "" || tokHash != ""
 	var origins []string
 	for _, o := range strings.Split(f.allowedOrigins, ",") {
@@ -169,14 +175,15 @@ func runHTTPServer(f cliFlags) int {
 		DisableRegister:   f.disableRegister,
 		IsDesktop:         false,
 		AuthConfig: auth.Config{
-			Enabled:           authEnabled,
-			PasswordHash:      passHash,
-			APITokenSHA256:    tokHash,
-			AllowedOrigins:    origins,
-			SecureCookie:      f.secureCookie,
-			AllowAIFullAccess: f.allowAIFullAccess,
-			BindAddr:          addr,
-			UnsafeNoAuth:      f.unsafeNoAuth,
+			Enabled:            authEnabled,
+			PasswordHash:       passHash,
+			APITokenSHA256:     tokHash,
+			AIInviteCodeSHA256: inviteHash,
+			AllowedOrigins:     origins,
+			SecureCookie:       f.secureCookie,
+			AllowAIFullAccess:  f.allowAIFullAccess,
+			BindAddr:           addr,
+			UnsafeNoAuth:       f.unsafeNoAuth,
 		},
 	})
 	if err != nil {

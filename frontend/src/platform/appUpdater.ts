@@ -6,7 +6,7 @@
 import pkg from '../../package.json';
 import { getNativeAppInfo, isCapacitorNative, nativeFetchReleaseText } from './mobileBridge';
 
-export const APP_BUNDLE_VERSION: string = (pkg as { version?: string }).version || '1.4.3';
+export const APP_BUNDLE_VERSION: string = (pkg as { version?: string }).version || '1.4.4';
 
 export type UpdateSourcePolicy =
   | 'server-first'
@@ -367,10 +367,11 @@ async function fetchLatestFromServer(
         const rec = JSON.parse(res.text) as RawReleaseRecord;
         if (rec && !rec.draft && typeof rec.tag_name === 'string' && rec.tag_name.trim()) {
           const tag = rec.tag_name.trim();
+          const fallbackHtmlUrl = base.startsWith('https://') ? `${base}/` : `${DEFAULT_UPDATE_SERVER_URL}/`;
           const htmlUrl =
             typeof rec.html_url === 'string' && isSafeReleaseDownloadUrl(rec.html_url)
               ? rec.html_url.trim()
-              : `${base}/`;
+              : fallbackHtmlUrl;
           return {
             release: {
               source: 'server',

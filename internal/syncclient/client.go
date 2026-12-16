@@ -644,7 +644,8 @@ func (m *Manager) doJSON(ctx context.Context, baseURL, token, method, path strin
 		if resp.StatusCode == http.StatusUnauthorized &&
 			strings.TrimSpace(token) != "" &&
 			!strings.HasPrefix(path, "/api/v1/auth/login") &&
-			!strings.HasPrefix(path, "/api/v1/auth/register") {
+			!strings.HasPrefix(path, "/api/v1/auth/register") &&
+			!strings.HasPrefix(path, "/api/v1/ai/elevate") {
 			if m.handleSessionExpired(baseURL, token, ErrSessionExpired.Error()) {
 				return ErrSessionExpired
 			}
@@ -1407,8 +1408,23 @@ func (m *Manager) SyncNow(ctx context.Context, store *workspace.Store) (*SyncSum
 					summary.Errors = append(summary.Errors, fmt.Sprintf("拉取 %s 失败: %v", rel, ferr))
 					continue
 				}
-				newSha, werr := store.AtomicWrite(rel, opened.Content, true, "cloud-pull")
+				newSha, werr := store.AtomicWriteIfMatch(rel, opened.Content, locSha, true, "cloud-pull")
 				if werr != nil {
+					var ce *workspace.ConflictError
+					if errors.As(werr, &ce) {
+						ci := ConflictInfo{
+							Path:         rel,
+							Kind:         "modify",
+							LocalSHA256:  ce.CurrentSHA,
+							RemoteSHA256: remEnt.SHA256,
+							BaseSHA256:   baseSha,
+							RemoteMTime:  remEnt.MTime,
+							Detail:       "拉取云端修改期间本地文件已变更",
+						}
+						setConflict(idx, scope, ci)
+						summary.Conflicts = append(summary.Conflicts, ci)
+						continue
+					}
 					summary.Errors = append(summary.Errors, fmt.Sprintf("写入本地 %s 失败: %v", rel, werr))
 					continue
 				}
@@ -1559,11 +1575,24 @@ func (m *Manager) SyncNow(ctx context.Context, store *workspace.Store) (*SyncSum
 			}
 
 			if locSha == baseSha {
-				// Deleted remotely while untouched locally -> snapshot backup then delete local
-				if orig, _, rerr := store.ReadFile(rel); rerr == nil {
-					_, _ = store.AtomicWrite(rel, orig, true, "cloud-remote-delete")
-				}
-				if derr := store.DeleteFile(rel); derr != nil && !errors.Is(derr, workspace.ErrNotFound) {
+				// Deleted remotely while untouched locally -> unconditionally snapshot backup then CAS-delete local
+				_ = store.SaveSnapshot(rel, "cloud-remote-delete")
+				if derr := store.DeleteFileIfMatch(rel, locSha); derr != nil && !errors.Is(derr, workspace.ErrNotFound) {
+					var ce *workspace.ConflictError
+					if errors.As(derr, &ce) {
+						// Local file was modified while SyncNow was in flight -> protect local edit as conflict!
+						ci := ConflictInfo{
+							Path:         rel,
+							Kind:         "delete-modified",
+							LocalSHA256:  ce.CurrentSHA,
+							RemoteSHA256: "",
+							BaseSHA256:   baseSha,
+							Detail:       "同步删除期间本地文件已变更，已保留本地编辑",
+						}
+						setConflict(idx, scope, ci)
+						summary.Conflicts = append(summary.Conflicts, ci)
+						continue
+					}
 					summary.Errors = append(summary.Errors, fmt.Sprintf("同步删除本地 %s 失败: %v", rel, derr))
 					continue
 				}
@@ -1933,10 +1962,8 @@ func (m *Manager) ResolveConflict(ctx context.Context, store *workspace.Store, r
 
 	case "use-remote":
 		if target != nil && target.Kind == "delete-modified" && target.RemoteSHA256 == "" {
-			// Remote deleted and user agrees to remove local (snapshot first!)
-			if orig, _, rerr := store.ReadFile(rel); rerr == nil {
-				_, _ = store.AtomicWrite(rel, orig, true, "cloud-resolve-delete")
-			}
+			// Remote deleted and user agrees to remove local (unconditional snapshot first!)
+			_ = store.SaveSnapshot(rel, "cloud-resolve-delete")
 			_ = store.DeleteFile(rel)
 			delete(recs, rel)
 			clearConflict(idx, scope, rel)
@@ -2043,6 +2070,44 @@ func (m *Manager) AutoPushFileIfTracked(store *workspace.Store, rawRel string) {
 	}()
 }
 
+// RecordMirrorBaseline advances the sync index BaseSHA256 when a Cloud AI edit is mirrored
+// onto the local desktop workspace so the next manual/auto save does not trigger a false 409.
+func (m *Manager) RecordMirrorBaseline(store *workspace.Store, rawRel, newSHA string) {
+	if store == nil || strings.TrimSpace(rawRel) == "" || strings.TrimSpace(newSHA) == "" {
+		return
+	}
+	m.syncMu.Lock()
+	defer m.syncMu.Unlock()
+	m.mu.RLock()
+	c := m.cfg
+	m.mu.RUnlock()
+	if !c.Enabled || strings.TrimSpace(c.Token) == "" {
+		return
+	}
+	rel := filepath.ToSlash(strings.TrimPrefix(strings.TrimSpace(rawRel), "./"))
+	scope := BuildScopeKey(c.ServerURL, c.Username, c.RemoteWorkspace)
+	idx := loadIndex(store.Root())
+	if idx.Scopes[scope] == nil {
+		idx.Scopes[scope] = make(map[string]*SyncRecord)
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	rec := idx.Scopes[scope][rel]
+	if rec == nil {
+		idx.Scopes[scope][rel] = &SyncRecord{
+			Path:        rel,
+			BaseSHA256:  newSHA,
+			RemoteMTime: nowStr,
+			UpdatedAt:   nowStr,
+		}
+	} else {
+		rec.BaseSHA256 = newSHA
+		rec.RemoteMTime = nowStr
+		rec.UpdatedAt = nowStr
+	}
+	clearConflict(idx, scope, rel)
+	_ = saveIndex(store.Root(), idx)
+}
+
 // AutoPushMetaIfTracked pushes updated sidecar metadata (lyric drafts / mixer) for already-tracked scores.
 func (m *Manager) AutoPushMetaIfTracked(store *workspace.Store, rawRel string) {
 	m.mu.RLock()
@@ -2052,23 +2117,34 @@ func (m *Manager) AutoPushMetaIfTracked(store *workspace.Store, rawRel string) {
 		return
 	}
 	rel := filepath.ToSlash(strings.TrimPrefix(strings.TrimSpace(rawRel), "./"))
-	scope := BuildScopeKey(c.ServerURL, c.Username, c.RemoteWorkspace)
+	origScope := BuildScopeKey(c.ServerURL, c.Username, c.RemoteWorkspace)
 	idx := loadIndex(store.Root())
-	if _, tracked := idx.Scopes[scope][rel]; !tracked {
+	if _, tracked := idx.Scopes[origScope][rel]; !tracked {
 		return
 	}
 	go func() {
 		m.syncMu.Lock()
 		defer m.syncMu.Unlock()
+		// Re-read active config inside syncMu so logout/server switch cannot push stale credentials.
+		m.mu.RLock()
+		live := m.cfg
+		m.mu.RUnlock()
+		if !live.Enabled || !live.AutoSyncOnSave || strings.TrimSpace(live.Token) == "" {
+			return
+		}
+		liveScope := BuildScopeKey(live.ServerURL, live.Username, live.RemoteWorkspace)
+		if liveScope != origScope || live.Token != c.Token {
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		pm, err := store.LoadMeta(rel)
 		if err != nil || pm == nil {
 			return
 		}
-		if err := m.pushRemoteMeta(ctx, c, c.RemoteWorkspace, rel, pm); err == nil {
+		if err := m.pushRemoteMeta(ctx, live, live.RemoteWorkspace, rel, pm); err == nil {
 			curIdx := loadIndex(store.Root())
-			if rec := curIdx.Scopes[scope][rel]; rec != nil {
+			if rec := curIdx.Scopes[liveScope][rel]; rec != nil {
 				rec.BaseMetaSHA256 = m.localMetaSHA(store, rel)
 				rec.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 				_ = saveIndex(store.Root(), curIdx)

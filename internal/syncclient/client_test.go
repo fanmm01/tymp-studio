@@ -27,10 +27,11 @@ func startRemoteServer(t *testing.T, inviteTok string) (*app.Service, *httptest.
 		DisableAI:    true,
 		IsDesktop:    false,
 		AuthConfig: auth.Config{
-			Enabled:        true,
-			APITokenSHA256: auth.HashToken(inviteTok),
-			BindAddr:       "0.0.0.0:27865",
-			AllowedOrigins: []string{"https://localhost", "capacitor://localhost"},
+			Enabled:            true,
+			APITokenSHA256:     auth.HashToken("admin-sync-tok"),
+			AIInviteCodeSHA256: auth.HashToken(inviteTok),
+			BindAddr:           "0.0.0.0:27865",
+			AllowedOrigins:     []string{"https://localhost", "capacitor://localhost"},
 		},
 	})
 	if err != nil {

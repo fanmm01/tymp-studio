@@ -52,6 +52,7 @@ type fileConfig struct {
 	Password               string `json:"password"`
 	PasswordHash           string `json:"passwordHash"`
 	Token                  string `json:"token"`
+	AIInviteCode           string `json:"aiInviteCode"`
 	AllowedOrigins         string `json:"allowedOrigins"`
 	NoDefaultMobileOrigins *bool  `json:"noDefaultMobileOrigins"`
 	SecureCookie           *bool  `json:"secureCookie"`
@@ -80,6 +81,7 @@ type cliOptions struct {
 	password               string
 	passwordHash           string
 	apiToken               string
+	aiInviteCode           string
 	allowedOrigins         string
 	noDefaultMobileOrigins bool
 	secureCookie           bool
@@ -146,6 +148,7 @@ func applyFileConfig(opts *cliOptions, fc fileConfig, setFlags map[string]bool) 
 	setStr("password", &opts.password, fc.Password)
 	setStr("password-hash", &opts.passwordHash, fc.PasswordHash)
 	setStr("token", &opts.apiToken, fc.Token)
+	setStr("ai-invite-code", &opts.aiInviteCode, fc.AIInviteCode)
 	setStr("allowed-origins", &opts.allowedOrigins, fc.AllowedOrigins)
 	setStr("tls-cert", &opts.tlsCert, fc.TLSCert)
 	setStr("tls-key", &opts.tlsKey, fc.TLSKey)
@@ -180,7 +183,8 @@ func parseOptions(args []string) (cliOptions, error) {
 	fs.BoolVar(&o.allowAIFullAccess, "allow-ai-full-access", false, "Allow Tier 4 host-unrestricted AI (requires auth + secondary password elevation)")
 	fs.StringVar(&o.password, "password", os.Getenv("TYMP_PASSWORD"), "Login password (prefer --password-hash or TYMP_PASSWORD_HASH)")
 	fs.StringVar(&o.passwordHash, "password-hash", os.Getenv("TYMP_PASSWORD_HASH"), "Pre-computed Argon2id password hash")
-	fs.StringVar(&o.apiToken, "token", os.Getenv("TYMP_API_TOKEN"), "Static Bearer API token")
+	fs.StringVar(&o.apiToken, "token", os.Getenv("TYMP_API_TOKEN"), "Static admin Bearer API token")
+	fs.StringVar(&o.aiInviteCode, "ai-invite-code", os.Getenv("TYMP_AI_INVITE_CODE"), "Dedicated AI unlock invite code for regular accounts (separate from admin --token)")
 	fs.StringVar(&o.allowedOrigins, "allowed-origins", os.Getenv("TYMP_ALLOWED_ORIGINS"), "Extra comma-separated CORS/WS origins (merged with mobile Capacitor origins)")
 	fs.BoolVar(&o.noDefaultMobileOrigins, "no-default-mobile-origins", false, "Do not auto-allow https://localhost and capacitor://localhost")
 	fs.BoolVar(&o.secureCookie, "secure-cookie", false, "Set Secure flag on session cookies (auto-enabled with --tls-cert)")
@@ -422,6 +426,10 @@ func main() {
 	if opts.apiToken != "" {
 		tokHash = auth.HashToken(opts.apiToken)
 	}
+	inviteHash := ""
+	if opts.aiInviteCode != "" {
+		inviteHash = auth.HashToken(opts.aiInviteCode)
+	}
 	authEnabled := passHash != "" || tokHash != ""
 	origins := mergeAllowedOrigins(opts.allowedOrigins, !opts.noDefaultMobileOrigins)
 
@@ -452,14 +460,15 @@ func main() {
 		AllowAIFullAccess: opts.allowAIFullAccess,
 		IsDesktop:         false,
 		AuthConfig: auth.Config{
-			Enabled:           authEnabled,
-			PasswordHash:      passHash,
-			APITokenSHA256:    tokHash,
-			AllowedOrigins:    origins,
-			SecureCookie:      opts.secureCookie,
-			AllowAIFullAccess: opts.allowAIFullAccess && !opts.disableAI,
-			BindAddr:          opts.listen,
-			UnsafeNoAuth:      opts.unsafeNoAuth,
+			Enabled:            authEnabled,
+			PasswordHash:       passHash,
+			APITokenSHA256:     tokHash,
+			AIInviteCodeSHA256: inviteHash,
+			AllowedOrigins:     origins,
+			SecureCookie:       opts.secureCookie,
+			AllowAIFullAccess:  opts.allowAIFullAccess && !opts.disableAI,
+			BindAddr:           opts.listen,
+			UnsafeNoAuth:       opts.unsafeNoAuth,
 		},
 	})
 	if err != nil {
@@ -469,6 +478,9 @@ func main() {
 
 	hs := server.New(svc, staticFS)
 	defer hs.Close()
+	if strings.TrimSpace(opts.publicURL) != "" {
+		hs.SetPublicBaseURL(opts.publicURL)
+	}
 	if strings.TrimSpace(opts.releasesDir) != "" {
 		if absRel, rerr := filepath.Abs(opts.releasesDir); rerr == nil {
 			hs.SetReleasesDir(absRel)

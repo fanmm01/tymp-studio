@@ -4,6 +4,7 @@
  * ==========================================================================*/
 #include "tympImpl.h"
 #include <ctype.h>
+#include <math.h>
 
 int g_verbose = 0;
 int g_diag_line = 0;
@@ -101,11 +102,21 @@ void strip_trailing_spaces(char *line) {
 }
 
 int utf8_len_of(const char *s) {
+    if (!s || !s[0]) return 1;
     unsigned char c = (unsigned char)s[0];
     if (c < 0x80) return 1;
-    if ((c & 0xE0) == 0xC0) return 2;
-    if ((c & 0xF0) == 0xE0) return 3;
-    if ((c & 0xF8) == 0xF0) return 4;
+    if ((c & 0xE0) == 0xC0) {
+        return (((unsigned char)s[1] & 0xC0) == 0x80) ? 2 : 1;
+    }
+    if ((c & 0xF0) == 0xE0) {
+        return (((unsigned char)s[1] & 0xC0) == 0x80 &&
+                ((unsigned char)s[2] & 0xC0) == 0x80) ? 3 : 1;
+    }
+    if ((c & 0xF8) == 0xF0) {
+        return (((unsigned char)s[1] & 0xC0) == 0x80 &&
+                ((unsigned char)s[2] & 0xC0) == 0x80 &&
+                ((unsigned char)s[3] & 0xC0) == 0x80) ? 4 : 1;
+    }
     return 1;
 }
 
@@ -563,6 +574,33 @@ void parse_keyspec(const char *tok, GroupState *g) {
     for (int i = 0; i < 8; i++) g->fixed_alter[i] = 0;
 }
 
+/* 严格解析无符号十进制正浮点数(禁止 e/E/x/X/p/P/inf/nan), 返回消耗字节数(0=失败) */
+static int parse_strict_positive_decimal(const char *s, double *out_val) {
+    if (!s || (!isdigit((unsigned char)s[0]) && s[0] != '.')) return 0;
+    int i = 0, digits = 0, dots = 0;
+    while (s[i]) {
+        unsigned char ch = (unsigned char)s[i];
+        if (isdigit(ch)) {
+            digits++;
+            i++;
+        } else if (ch == '.' && dots == 0) {
+            dots = 1;
+            i++;
+        } else {
+            break;
+        }
+    }
+    if (digits == 0 || i <= 0 || i >= 32) return 0;
+    char buf[32];
+    memcpy(buf, s, (size_t)i);
+    buf[i] = '\0';
+    char *ep = NULL;
+    double v = strtod(buf, &ep);
+    if (ep != buf + i || !isfinite(v) || !(v > 0.0)) return 0;
+    if (out_val) *out_val = v;
+    return i;
+}
+
 /* 解析 |vbX (恒为四分音符) 或 |vbrX (3/8倍数拍为附点四分，其余为四分)。
  * 返回: 1 = |vbX, 2 = |vbrX, 0 = 非速度记号 */
 int parse_tempo_mark(const char *tok, GroupState *g) {
@@ -579,9 +617,10 @@ int parse_tempo_mark(const char *tok, GroupState *g) {
     } else {
         return 0;
     }
-    char *ep = NULL;
-    double t = strtod(nump, &ep);
-    if (ep == nump || t <= 0) return 0;
+    double t = 0.0;
+    int used = parse_strict_positive_decimal(nump, &t);
+    if (used <= 0 || !isfinite(t) || t < 1.0 || t > 10000.0) return 0;
+    const char *ep = nump + used;
     if (*ep && *ep != ' ' && *ep != '\t' && *ep != '\r' && *ep != '\n' &&
         *ep != '|' && *ep != '\\' && *ep != '}') {
         return 0;
@@ -613,15 +652,15 @@ int parse_tempo_ratio_mark(const char *tok, double *out_a, double *out_b) {
     if (wn <= 2) return 0;
     const char *p = w + 2;
     if (!isdigit((unsigned char)*p) && *p != '-' && *p != '.') return 0;
-    char *ep1 = NULL;
-    double a = strtod(p, &ep1);
-    if (ep1 == p || *ep1 != '-') return -1;
-    const char *p2 = ep1 + 1;
+    double a = 0.0;
+    int u1 = parse_strict_positive_decimal(p, &a);
+    if (u1 <= 0 || p[u1] != '-') return -1;
+    const char *p2 = p + u1 + 1;
     if (!*p2) return -1;
-    char *ep2 = NULL;
-    double b = strtod(p2, &ep2);
-    if (ep2 == p2 || *ep2 != '\0') return -1;
-    if (!(a > 0.0) || !(b > 0.0) || a > 1000.0 || b > 1000.0) return -1;
+    double b = 0.0;
+    int u2 = parse_strict_positive_decimal(p2, &b);
+    if (u2 <= 0 || p2[u2] != '\0') return -1;
+    if (!isfinite(a) || !isfinite(b) || a < 0.001 || b < 0.001 || a > 1000.0 || b > 1000.0) return -1;
     if (out_a) *out_a = a;
     if (out_b) *out_b = b;
     return 1;

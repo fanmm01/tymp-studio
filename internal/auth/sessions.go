@@ -144,7 +144,7 @@ func (m *Manager) persistSessionLocked(s *Session) {
 // persisted hashed sessions (surviving server restarts), extending active remembered
 // sessions on a sliding 30-day window when < 15 days remain.
 func (m *Manager) lookupOrHydrateSession(tok string) (*Session, bool) {
-	if tok == "" {
+	if tok == "" || IsSyntheticSessionID(tok) {
 		return nil, false
 	}
 	now := time.Now()

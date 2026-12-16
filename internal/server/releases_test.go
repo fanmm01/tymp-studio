@@ -62,8 +62,9 @@ func TestServerHostedReleasesEndpoints(t *testing.T) {
 	defer hs.Close()
 	hs.SetReleasesDir(relDir)
 
-	// 1. Public GET /api/v1/releases/latest works WITHOUT auth and resolves HTTPS proxy URLs + real sizes
+	// 1. Public GET /api/v1/releases/latest works WITHOUT auth and resolves HTTPS proxy URLs from trusted loopback proxy + real sizes
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/releases/latest", nil)
+	req.RemoteAddr = "127.0.0.1:41234"
 	req.Host = "xingxu-fz.fun"
 	req.Header.Set("X-Forwarded-Proto", "https")
 	req.Header.Set("Origin", "https://xingxu-fz.fun")

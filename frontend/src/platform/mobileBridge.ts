@@ -536,9 +536,22 @@ export async function nativeInstallDownloadedApk(
 }
 
 export async function openExternalHttpsUrl(url: string): Promise<void> {
-  const isAllowedUrl =
-    /^https:\/\//i.test(url) ||
-    /^http:\/\/154\.8\.155\.71:27865\/api\/v1\/releases\//i.test(url);
+  let isAllowedUrl = false;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === 'https:') {
+      isAllowedUrl = Boolean(parsed.hostname);
+    } else if (
+      parsed.protocol === 'http:' &&
+      parsed.hostname === '154.8.155.71' &&
+      parsed.port === '27865' &&
+      parsed.pathname.startsWith('/api/v1/releases/')
+    ) {
+      isAllowedUrl = true;
+    }
+  } catch {
+    isAllowedUrl = false;
+  }
   if (!url || !isAllowedUrl) {
     throw new Error('仅允许打开 HTTPS 或官方服务器分发链接');
   }

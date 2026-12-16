@@ -916,3 +916,198 @@ describe('same-voice lyric repair using real WASM slots', () => {
     expect(t.text()).not.toContain('风');
   });
 });
+
+describe('v1.4.4 review regressions: C99 WASM core, AudioEngine, Jianpu SVG & SMF parity', () => {
+  it('P0-6: truncated UTF-8 lyric byte never causes WASM OOB trap or invalid JSON', async () => {
+    const m = await loadWasm();
+    const prefix = enc.encode('UTF8Wasm\n{ |4/4 |=C |vb120 }||\n>4||1   2   3   4   |\n/*lyrics*/ ||');
+    const suffix = enc.encode('\n}||\n');
+    const badBytes = new Uint8Array(prefix.length + 1 + suffix.length);
+    badBytes.set(prefix, 0);
+    badBytes[prefix.length] = 0xe4; // truncated 3-byte UTF-8 sequence directly before newline
+    badBytes.set(suffix, prefix.length + 1);
+    const outLen = m._malloc(4);
+    const ptr = m._malloc(badBytes.length + 1);
+    m.HEAPU8.set(badBytes, ptr);
+    m.HEAPU8[ptr + badBytes.length] = 0;
+    try {
+      const resPtr = m._tymp_wasm_parse_ast(ptr, badBytes.length, 0, outLen);
+      const parsed = JSON.parse(dec.decode(takeBuf(m, resPtr, outLen))) as AstResponse;
+      expect(parsed.voices.length).toBe(1);
+    } finally {
+      m._free(ptr);
+      m._free(outLen);
+    }
+  });
+
+  it('P1-8: G major ~ resets both k=0 and k>=1 uniformly to key-diatonic F# and inline 7~ cancels |@[7-]', async () => {
+    const m = await loadWasm();
+    const gScore = 'GKey\n{ |4/4 |=G |vb120 }||\n  ||~   ~           |\n>4||7   7           |\n}||\n';
+    const gAst = wasmParseAst(m, gScore);
+    expect(gAst.voices[0].notes.slice(0, 2).map((n) => n.midi)).toEqual([66, 66]);
+
+    const fixScore = 'FixCancel\n{ |4/4 |=C |vb120 }||\n  |||@[7-]          |\n>4||7   7~  7       |\n}||\n';
+    const fixAst = wasmParseAst(m, fixScore);
+    expect(fixAst.voices[0].notes.slice(0, 3).map((n) => n.midi)).toEqual([70, 71, 70]);
+  });
+
+  it('P1-9 & P1-10 & P1-11 & P1-12: empty continuation group, cross-barline tuplet, prime LCM & extreme tempo', async () => {
+    const m = await loadWasm();
+    const exportXml = (src: string, dumpExpanded = 0) => {
+      const outLen = m._malloc(4);
+      const inp = allocStr(m, src);
+      try {
+        const p = m._tymp_wasm_export_musicxml(inp.ptr, inp.len, 0, dumpExpanded, 0, outLen);
+        return dec.decode(takeBuf(m, p, outLen));
+      } finally {
+        m._free(inp.ptr);
+        m._free(outLen);
+      }
+    };
+
+    // P1-9: Empty continuation group must not clobber Group 0 meter/tempo
+    const emptyCont = 'EmptyCont\n{ |4/4 |=C |vb120 }||\n>4||1   2   3   4   |\n}||\n{ |3/4 |vb90 }||\n>4||                |\n}||\n';
+    const ecAst = wasmParseAst(m, emptyCont);
+    const seg0 = ecAst.timeSegs.filter((s) => s.startCol === 0);
+    expect(seg0.every((s) => s.beats === 4 && Math.abs(s.tempo - 120) < 0.1)).toBe(true);
+
+    // P1-10: Cross-barline %123 emits 5 pitched non-tie-stop onsets (C, D, C, D, E), not 8!
+    const crossBar = 'CrossBar\n{ |4/4 |=C |vb120 }||\n>4||1           2 %123  |\n}||\n';
+    const crossXml = exportXml(crossBar);
+    expect(crossXml).not.toContain('<duration>0</duration>');
+    const noteBlocks = crossXml.match(/<note>[\s\S]*?<\/note>/g) ?? [];
+    const onsets = noteBlocks
+      .filter((b) => !b.includes('<rest') && !b.includes('<tie type="stop"'))
+      .map((b) => b.match(/<step>([A-G])<\/step>/)?.[1] ?? '');
+    expect(onsets).toEqual(['C', 'D', 'C', 'D', 'E']);
+
+    // P1-11: Prime brackets never overflow int32 divisions into negative/zero duration
+    const primes = 'Primes\n{ |4/4 |=C |vb120 }||\n>4||[1234567]       [12345671234]   [1234567123456] [12345671234567123] [1234567123456712345] [12345671234567123456712] |\n}||\n';
+    const primeXml = exportXml(primes);
+    expect(primeXml).not.toContain('<duration>-');
+    expect(primeXml).not.toContain('<duration>0<');
+
+    // P1-12: Extreme tempo / ratio stays finite JSON
+    const extTempo = 'ExtTempo\n{ |4/4 |=C |vb1e309 }||\n  |||vs1e-308-1000 |vb0x1p7 |\n>4||1   2   3   4           |\n}||\n';
+    const extAst = wasmParseAst(m, extTempo);
+    expect(extAst.timeSegs.every((s) => Number.isFinite(s.tempo) && s.tempo > 0)).toBe(true);
+    expect(extAst.directions.every((d) => Number.isFinite(d.tempo))).toBe(true);
+  });
+
+  it('P1-14, P1-15, P2-8, P2-9: chord hold _, SVP rit. after meter switch, contiguous |vs and UTF-8 cols', async () => {
+    const m = await loadWasm();
+    // P1-14: {135}   _ sustains all 3 tones & %123-   0   _ does not tie across rest
+    const holdChord = 'HoldChord\n{ |4/4 |=C |vb120 }||\n>4||{135}   _       |\n}||\n';
+    const hcAst = wasmParseAst(m, holdChord);
+    const heldMidis = hcAst.voices[0].notes.filter((n) => n.tieStop).map((n) => n.midi).sort((a, b) => a - b);
+    expect(heldMidis).toEqual([60, 64, 67]);
+
+    const holdGap = 'HoldGap\n{ |4/4 |=C |vb120 }||\n>4||%123-   0   _   |\n}||\n';
+    const hgAst = wasmParseAst(m, holdGap);
+    expect(hgAst.voices[0].notes.some((n) => n.col >= 12 && n.tieStop)).toBe(false);
+
+    // P1-15: SVP rit. after 6/8 |vbr100 -> |4/4 ramps DOWN from 100 (never jumps up to 141.75)
+    const ritScore = 'SVPRit\n{ |6/8 |=C |vbr100 |4/4             }||\n  ||                |rit.           |\n>4||1 2 3 4 5 6     1   2   3   4   |\n}||\n';
+    const outLen = m._malloc(4);
+    const inp = allocStr(m, ritScore);
+    const opts = allocStr(m, JSON.stringify({ vocalsOnly: true, workIdx: 0 }));
+    let svpJson: { time: { tempo: { position: number; bpm: number }[] } };
+    try {
+      const p = m._tymp_wasm_export_svp(inp.ptr, inp.len, opts.ptr, outLen);
+      svpJson = JSON.parse(dec.decode(takeBuf(m, p, outLen)));
+    } finally {
+      m._free(inp.ptr);
+      m._free(opts.ptr);
+      m._free(outLen);
+    }
+    const bar2Pos = 3 * 705600000;
+    const afterTempos = svpJson.time.tempo.filter((t) => t.position >= bar2Pos);
+    expect(afterTempos.length).toBeGreaterThan(0);
+    expect(afterTempos.every((t) => t.bpm <= 100.5)).toBe(true);
+
+    // P2-8: Contiguous |4/4|vs6-4 does not double-modulate
+    const contigVs = 'ContigVS\n{ |6/8 |=C |vbr100  |4/4|vs6-4      }||\n>4||1 2 3 4 5 6     1   2   3   4   |\n}||\n';
+    const cvAst = wasmParseAst(m, contigVs);
+    expect(cvAst.directions.filter((d) => d.kind === 'tempo').every((d) => d.tempo >= 80)).toBe(true);
+
+    // P2-9: UTF-8 chord symbol Cø7 preserves char column 8 for Am7
+    const utf8Chord = 'UTF8Cols\n{ |4/4 |=C |vb120 }||\nchords:||Cø7     Am7     |\n>4||1   2   3   4   |\n}||\n';
+    const ucAst = wasmParseAst(m, utf8Chord);
+    expect(ucAst.chords.length).toBeGreaterThanOrEqual(2);
+    expect(ucAst.chords[1].col).toBe(8);
+  });
+
+  it('P2-7 TS, P2-10, P2-11 TS, P3-2 TS: Jianpu barline beams, AudioEngine dynamics, mixed grpId & SMF clamp', async () => {
+    const { computeVoiceNoteSpans, extractNotes } = await import('../../audio/AudioEngine');
+
+    // P2-11 TS: computeVoiceNoteSpans re-anchors on dden !== grpDen
+    const mixedNotes = [
+      { col: 0, dur: 1, durNum: 15, durDen: 1, grpId: 1, grpOrd: 0, midi: 60, step: 'C', octave: 4, alter: 0, degree: 1, isRest: false, isChord: false, tieStart: false, tieStop: false, lyricSlot: -1, lyric: null, tieLyric: false, originKind: 0, tmActual: 0, tmNormal: 0 },
+      { col: 0, dur: 1, durNum: 10, durDen: 3, grpId: 1, grpOrd: 1, midi: 62, step: 'D', octave: 4, alter: 0, degree: 2, isRest: false, isChord: false, tieStart: false, tieStop: false, lyricSlot: -1, lyric: null, tieLyric: false, originKind: 0, tmActual: 3, tmNormal: 2 },
+      { col: 0, dur: 1, durNum: 10, durDen: 3, grpId: 1, grpOrd: 2, midi: 64, step: 'E', octave: 4, alter: 0, degree: 3, isRest: false, isChord: false, tieStart: false, tieStop: false, lyricSlot: -1, lyric: null, tieLyric: false, originKind: 0, tmActual: 3, tmNormal: 2 },
+      { col: 0, dur: 1, durNum: 10, durDen: 3, grpId: 1, grpOrd: 3, midi: 65, step: 'F', octave: 4, alter: 0, degree: 4, isRest: false, isChord: false, tieStart: false, tieStop: false, lyricSlot: -1, lyric: null, tieLyric: false, originKind: 0, tmActual: 3, tmNormal: 2 },
+      { col: 0, dur: 1, durNum: 15, durDen: 1, grpId: 1, grpOrd: 4, midi: 67, step: 'G', octave: 4, alter: 0, degree: 5, isRest: false, isChord: false, tieStart: false, tieStop: false, lyricSlot: -1, lyric: null, tieLyric: false, originKind: 0, tmActual: 0, tmNormal: 0 },
+    ] as unknown as AstResponse['voices'][0]['notes'];
+    const spans = computeVoiceNoteSpans(mixedNotes);
+    for (let i = 1; i < spans.length; i++) {
+      expect(spans[i].startTick60).toBeGreaterThanOrEqual(spans[i - 1].endTick60 - 1e-6);
+    }
+    expect(spans[4].endTick60).toBeCloseTo(40, 4);
+
+    // P2-10: AudioEngine getDynamicVel filters by workIdx, scope (0/1/2), partRow === voice.line, and max d.col <= col
+    const dynAst: AstResponse = {
+      version: 1, parseMs: 0, headWidth: 10,
+      works: [{ index: 0, title: 'D', author: '', maxCol: 32, maxMeasure: 2 }],
+      groups: [], rows: [], chords: [], marks: [], diagnostics: [],
+      timeSegs: [{ work: 0, group: 0, startCol: 0, measureBase: 0, mcols: 16, beats: 4, beatType: 4, accu: 4, fifths: 0, isMinor: false, tempo: 120 }],
+      directions: [
+        { work: 1, col: 0, kind: 'dynamic', scope: 0, partRow: -1, level: 10, text: 'fff', tempo: 0 }, // other work -> ignore!
+        { work: 0, col: 16, kind: 'dynamic', scope: 1, partRow: -1, level: 9, text: 'ff', tempo: 0 }, // vocal-only at col 16
+        { work: 0, col: 4, kind: 'dynamic', scope: 0, partRow: -1, level: 2, text: 'pp', tempo: 0 }, // earlier col listed later in array -> must NOT overwrite col 16!
+      ],
+      voices: [
+        { index: 0, id: 'V1', protoId: '', nameEn: 'V', nameZh: '人声', line: 5, groupIdx: 0, workIdx: 0, isMelody: true, isHarmony: false, isAccomp: false, program: 1, kind: 0, unpitched: 0, clef: 'G', transpose: 0, octaveBase: 4, auxAboveLines: [], auxBelowLines: [], lyricLines: [], notes: [{ ...mixedNotes[0], col: 20, grpId: 0, durNum: 0, durDen: 0 }] },
+        { index: 1, id: 'P1', protoId: '', nameEn: 'P', nameZh: '伴奏', line: 8, groupIdx: 0, workIdx: 0, isMelody: false, isHarmony: false, isAccomp: true, program: 1, kind: 0, unpitched: 0, clef: 'G', transpose: 0, octaveBase: 4, auxAboveLines: [], auxBelowLines: [], lyricLines: [], notes: [{ ...mixedNotes[0], col: 20, grpId: 0, durNum: 0, durDen: 0 }] },
+      ],
+    };
+    const sched = extractNotes(dynAst, (c) => c * 0.125, 0);
+    const vocalNote = sched.find((n) => n.voiceIdx === 0)!;
+    const accompNote = sched.find((n) => n.voiceIdx === 1)!;
+    // Vocal gets scope=1 level=9 (ff -> vel ~105), Accomp ignores scope=1 and uses scope=0 level=2 (pp -> vel ~45)!
+    expect(vocalNote.vel).toBeGreaterThan(95);
+    expect(accompNote.vel).toBeLessThan(55);
+
+    // P2-7 TS: 3/8 Jianpu SVG emits 2 measure-scoped underline beams (never crossing middle barline)
+    const ast38: AstResponse = {
+      ...dynAst,
+      works: [{ index: 0, title: 'T38', author: '', maxCol: 12, maxMeasure: 2 }],
+      timeSegs: [{ work: 0, group: 0, startCol: 0, measureBase: 0, mcols: 6, beats: 3, beatType: 8, accu: 4, fifths: 0, isMinor: false, tempo: 120 }],
+      directions: [],
+      voices: [{
+        ...dynAst.voices[0],
+        notes: [0, 2, 4, 6, 8, 10].map((col) => ({ ...mixedNotes[0], col, dur: 2, grpId: 0, durNum: 0, durDen: 0 })),
+      }],
+    };
+    const jp = renderJianpuSVG(ast38, { measuresPerRow: 4 });
+    const ulMatches = [...jp.pages[0].matchAll(/<line x1="([0-9.]+)"[^>]*x2="([0-9.]+)"[^>]*class="jp-ul"/g)];
+    expect(ulMatches.length).toBe(2);
+
+    // P3-2 TS & P2-11 TS: SMF builder clamps 2.0 BPM to 0xFFFFFF and keeps mixed-denom grpId monotonic
+    const lowBpmAst: AstResponse = {
+      ...dynAst,
+      timeSegs: [{ work: 0, group: 0, startCol: 0, measureBase: 0, mcols: 16, beats: 4, beatType: 4, accu: 4, fifths: 0, isMinor: false, tempo: 2.0, tempoValid: true }],
+      directions: [],
+      voices: [{ ...dynAst.voices[0], notes: mixedNotes }],
+    };
+    const smf = buildSmfFromAst(lowBpmAst, 0);
+    // Find FF 51 03 FF FF FF
+    let foundClamped = false;
+    for (let i = 0; i + 5 < smf.length; i++) {
+      if (smf[i] === 0xff && smf[i + 1] === 0x51 && smf[i + 2] === 0x03 && smf[i + 3] === 0xff && smf[i + 4] === 0xff && smf[i + 5] === 0xff) {
+        foundClamped = true;
+        break;
+      }
+    }
+    expect(foundClamped).toBe(true);
+  });
+});

@@ -14,6 +14,7 @@ import {
   buildBatchAuxPopTx,
   buildEnsureBelowAuxRowTx,
   buildInsertAuxRowTx,
+  buildMultiRowPasteBundleTx,
   buildPasteVoiceBundleTx,
   buildPreferAuxSuffixTx,
   canVoiceHaveBareBelowAux,
@@ -300,6 +301,15 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
   const pastePlainOnlyRef = useRef(false);
   const pasteHandledTsRef = useRef(0);
   const auxPopBusyRef = useRef(false);
+  const editQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const enqueueEdit = useCallback(<T,>(fn: () => Promise<T>): Promise<T> => {
+    const run = editQueueRef.current.then(fn, fn);
+    editQueueRef.current = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }, []);
   const [gridFocused, setGridFocused] = useState(false);
   const [size, setSize] = useState({ w: 960, h: 520 });
   const [scrollX, setScrollX] = useState(0);
@@ -3098,7 +3108,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     ]
   );
 
-  const editGrid = useCallback(async (key: EditKey | 'delete') => {
+  const editGridInner = useCallback(async (key: EditKey | 'delete') => {
     const st = useStudioStore.getState();
     if (!st.ast || st.modal || st.unsavedPrompt || st.saveConflict) return;
     lastTypedNoteRef.current = null;
@@ -3120,9 +3130,15 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     else await commitTransaction(tx);
   }, [clearSelections, commitTransaction, ensureCaretVisible, setCaret, showToast]);
 
+  const editGrid = useCallback(
+    (key: EditKey | 'delete') => enqueueEdit(() => editGridInner(key)),
+    [editGridInner, enqueueEdit]
+  );
+
   // Shared fresh-state character commit helper (used by BOTH keydown AND IME onChange so rapid typing & Chinese IME never drop chars!)
   const commitTypedText = useCallback(
-    async (rawText: string) => {
+    (rawText: string) =>
+      enqueueEdit(async () => {
       if (!rawText) return;
       for (const rawCh of Array.from(rawText)) {
         const st = useStudioStore.getState();
@@ -3199,7 +3215,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         if (ch.length !== 1 || code < 32 || code >= 127) continue;
 
         if (ch === ' ') {
-          await editGrid('space');
+          await editGridInner('space');
           continue;
         }
 
@@ -3271,8 +3287,8 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           }
         }
       }
-    },
-    [editGrid, applyAuxSymbol, commitTransaction, ensureCaretVisible, getCaretScreenPos, openLyricPillAt, refreshAutocomplete, setCaret, showToast]
+      }),
+    [editGridInner, enqueueEdit, applyAuxSymbol, commitTransaction, ensureCaretVisible, getCaretScreenPos, openLyricPillAt, refreshAutocomplete, setCaret, showToast]
   );
 
   // Full Keyboard Handler on the hidden IME input / canvas host
@@ -3674,27 +3690,38 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     // 4) AUX-INS Backspace / Delete pops topmost aux mark (supports batch multi-selection!)
     if (st.editMode === 'aux-ins' && (e.key === 'Backspace' || e.key === 'Delete')) {
       e.preventDefault();
-      if (auxPopBusyRef.current) return;
-      auxPopBusyRef.current = true;
-      try {
-        if (curSels.length > 0) {
-          const { tx, count } = buildBatchAuxPopTx(curContent, curSels, curAst, curCaret);
-          if (tx) {
-            await commitTransaction(tx);
-            showToast(`已批量移除 ${count} 个机动符号`, 'info');
-          } else {
-            showToast('选区上方没有可移除的机动符号', 'info');
+      await enqueueEdit(async () => {
+        if (auxPopBusyRef.current) return;
+        auxPopBusyRef.current = true;
+        try {
+          const fresh = useStudioStore.getState();
+          if (!fresh.ast) return;
+          if (fresh.selections.length > 0) {
+            const { tx, count } = buildBatchAuxPopTx(fresh.content, fresh.selections, fresh.ast, fresh.caret);
+            if (tx) {
+              await commitTransaction(tx);
+              showToast(`已批量移除 ${count} 个机动符号`, 'info');
+            } else {
+              showToast('选区上方没有可移除的机动符号', 'info');
+            }
+            return;
           }
-          return;
+          const av = fresh.ast.voices.find((v) => v.line === fresh.caret.line);
+          if (av) {
+            const tx = buildAuxPopTx(
+              fresh.content,
+              av.line,
+              fresh.caret.col,
+              fresh.ast,
+              new Set(fresh.autoCreatedAuxLines)
+            );
+            if (tx) await commitTransaction(tx);
+            else showToast('当前列上方没有可移除的机动符号', 'info');
+          }
+        } finally {
+          auxPopBusyRef.current = false;
         }
-        if (activeVoice) {
-          const tx = buildAuxPopTx(curContent, activeVoice.line, curCaret.col, curAst, new Set(st.autoCreatedAuxLines));
-          if (tx) await commitTransaction(tx);
-          else showToast('当前列上方没有可移除的机动符号', 'info');
-        }
-      } finally {
-        auxPopBusyRef.current = false;
-      }
+      });
       return;
     }
 
@@ -3726,62 +3753,28 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
   };
 
   const applyPasteBundle = useCallback(
-    async (cb: VoiceClipboardBundle, includeAux: boolean) => {
-      const st = useStudioStore.getState();
-      const curAst = st.ast;
-      if (!curAst) return;
-      const curCaret = st.caret;
-      const curContent = st.content;
-      const curLines = splitDocLines(curContent).lines;
-      const headWidth = curAst.headWidth > 0 ? curAst.headWidth : detectHeadWidth(curLines);
-      if (cb.multiRows && cb.multiRows.length > 1) {
-        const startNav = Math.max(0, navLines.indexOf(curCaret.line));
-        const ops: DocOp[] = [];
-        for (const mr of cb.multiRows) {
-          const targetLine = navLines[startNav + mr.rowOffset];
-          if (!targetLine) continue;
-          const tCol = curCaret.col + mr.colOffset;
-          ops.push({
-            kind: 'splice_music',
-            line: targetLine,
-            start: tCol,
-            deleteCount: mr.bundle.width,
-            insert: mr.bundle.numericSlice,
-            headWidth,
-          });
-          if (includeAux && mr.bundle.auxAboveSlices.length > 0) {
-            const tv = curAst.voices.find((v) => v.line === targetLine);
-            const above = tv?.auxAboveLines ?? [];
-            for (let ai = 0; ai < Math.min(above.length, mr.bundle.auxAboveSlices.length); ai++) {
-              ops.push({
-                kind: 'splice_music',
-                line: above[ai],
-                start: tCol,
-                deleteCount: mr.bundle.width,
-                insert: mr.bundle.auxAboveSlices[ai],
-                headWidth,
-              });
-            }
+    (cb: VoiceClipboardBundle, includeAux: boolean) =>
+      enqueueEdit(async () => {
+        const st = useStudioStore.getState();
+        const curAst = st.ast;
+        if (!curAst) return;
+        const curCaret = st.caret;
+        const curContent = st.content;
+        if (cb.multiRows && cb.multiRows.length > 1) {
+          const tx = buildMultiRowPasteBundleTx(curContent, curCaret, navLines, cb, includeAux, curAst);
+          if (tx) {
+            await commitTransaction(tx);
+            clearSelections();
+            showToast(`已批量粘贴 ${cb.multiRows.length} 处${includeAux ? '（含上下机动行）' : '（纯数字）'}`, 'success');
           }
-        }
-        if (ops.length > 0) {
-          await commitTransaction({
-            label: `批量粘贴 ${cb.multiRows.length} 处`,
-            ops,
-            prevCaret: curCaret,
-            nextCaret: { line: curCaret.line, col: curCaret.col + cb.width },
-          });
+        } else {
+          const tx = buildPasteVoiceBundleTx(curContent, curCaret.line, curCaret.col, cb, includeAux, curAst);
+          await commitTransaction(tx);
           clearSelections();
-          showToast(`已批量粘贴 ${cb.multiRows.length} 处${includeAux ? '（含既有机动行）' : '（纯数字）'}`, 'success');
+          showToast(includeAux ? '已粘贴音符及联动机动行' : '已仅粘贴纯数字音符', 'success');
         }
-      } else {
-        const tx = buildPasteVoiceBundleTx(curContent, curCaret.line, curCaret.col, cb, includeAux, curAst);
-        await commitTransaction(tx);
-        clearSelections();
-        showToast(includeAux ? '已粘贴音符及联动机动行' : '已仅粘贴纯数字音符', 'success');
-      }
-    },
-    [clearSelections, commitTransaction, navLines, showToast]
+      }),
+    [clearSelections, commitTransaction, enqueueEdit, navLines, showToast]
   );
 
   const handleCopyEvent = useCallback((e: React.ClipboardEvent) => {

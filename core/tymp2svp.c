@@ -176,15 +176,40 @@ static int cmp_tempo(const void *a, const void *b) {
 }
 
 typedef struct {
-    DirEv ev;
-    int   seq;
-} SvpDirRef;
+    SvpTempo t;
+    int      seq;
+} SvpTempoRanked;
 
-static int cmp_dir_ref(const void *a, const void *b) {
-    const SvpDirRef *da = (const SvpDirRef *)a;
-    const SvpDirRef *db = (const SvpDirRef *)b;
-    if (da->ev.col != db->ev.col) return da->ev.col - db->ev.col;
-    return da->seq - db->seq;
+static int cmp_tempo_ranked(const void *a, const void *b) {
+    const SvpTempoRanked *ta = (const SvpTempoRanked *)a;
+    const SvpTempoRanked *tb = (const SvpTempoRanked *)b;
+    if (ta->t.position < tb->t.position) return -1;
+    if (ta->t.position > tb->t.position) return 1;
+    return ta->seq - tb->seq;
+}
+
+typedef struct {
+    int64_t pos;
+    int     is_seg; /* 1=TimeSeg tempo point, 0=DirEv */
+    double  seg_bpm;
+    DirEv   ev;
+    int     seq;
+} SvpTempoEvent;
+
+static int cmp_tempo_event(const void *a, const void *b) {
+    const SvpTempoEvent *ea = (const SvpTempoEvent *)a;
+    const SvpTempoEvent *eb = (const SvpTempoEvent *)b;
+    if (ea->pos < eb->pos) return -1;
+    if (ea->pos > eb->pos) return 1;
+    if (ea->is_seg != eb->is_seg) return eb->is_seg - ea->is_seg; /* TimeSeg before DirEv at same pos */
+    return ea->seq - eb->seq;
+}
+
+static double svp_safe_bpm(double bpm) {
+    if (!isfinite(bpm) || !(bpm > 0.0)) return 120.0;
+    if (bpm < 1.0) return 1.0;
+    if (bpm > 10000.0) return 10000.0;
+    return bpm;
 }
 
 int svp_load_midi_tempo_map(const char *mid_path, SvpTempo **out_tempos, int *out_n) {
@@ -434,9 +459,13 @@ static int build_voice_notes(const Voice *v, const SvpExportOpts *opts, SvpRng *
                 dur = new_end - grp_prev_end;
                 grp_prev_end = new_end;
             } else {
+                grp_base_blick = grp_prev_end;
+                grp_den = dden;
+                grp_acc_num = dnum;
+                int64_t new_end = grp_base_blick + svp_mul_div_i64(grp_acc_num, SV_TICK60_BLICKS, grp_den);
                 onset = grp_prev_end;
-                dur = svp_mul_div_i64(dnum, SV_TICK60_BLICKS, dden);
-                grp_prev_end = onset + dur;
+                dur = new_end - grp_prev_end;
+                grp_prev_end = new_end;
             }
         } else {
             cur_gid = 0;
@@ -579,57 +608,90 @@ static void build_time_axis(const TympParsedView *view, const SvpExportOpts *opt
     }
 
     int cap = 64, nt = 0;
-    SvpTempo *ts_arr = (SvpTempo *)malloc((size_t)cap * sizeof(SvpTempo));
+    SvpTempoRanked *tr_arr = (SvpTempoRanked *)malloc((size_t)cap * sizeof(SvpTempoRanked));
+    int ev_cap = view->nsegs + view->ndirs + 4;
+    SvpTempoEvent *evs = (SvpTempoEvent *)malloc((size_t)ev_cap * sizeof(SvpTempoEvent));
+    int nevs = 0;
     double base_bpm = 120.0;
+    int first_seg = 1;
     for (int s = 0; s < view->nsegs; s++) {
         const TimeSeg *ts = &view->segs[s];
         if (ts->work != wk) continue;
-        double bpm = ts->tempo > 0 ? ts->tempo : base_bpm;
-        if (nt == 0) base_bpm = bpm;
-        if (ts->tempo_valid || nt == 0) {
-            if (nt >= cap) { cap *= 2; ts_arr = (SvpTempo *)realloc(ts_arr, (size_t)cap * sizeof(SvpTempo)); }
-            ts_arr[nt].position = (int64_t)ts->start_col * SV_COL16_BLICKS;
-            ts_arr[nt].bpm = bpm;
-            nt++;
+        double bpm = (ts->tempo > 0 && isfinite(ts->tempo)) ? svp_safe_bpm(ts->tempo) : base_bpm;
+        if (first_seg) { base_bpm = bpm; }
+        if (ts->tempo_valid || first_seg) {
+            SvpTempoEvent e; memset(&e, 0, sizeof(e));
+            e.pos = (int64_t)ts->start_col * SV_COL16_BLICKS;
+            e.is_seg = 1;
+            e.seg_bpm = bpm;
+            e.seq = nevs;
+            evs[nevs++] = e;
+            first_seg = 0;
         }
     }
-    /* 加入组中 |vbN 与 1 拍插值的 rit./rall./accel. 速度曲线(先按列升序排序避免跨行乱序) */
-    SvpDirRef *sdirs = NULL;
-    int nsdirs = 0;
-    if (view->ndirs > 0) {
-        sdirs = (SvpDirRef *)malloc((size_t)view->ndirs * sizeof(SvpDirRef));
-        for (int i = 0; i < view->ndirs; i++) {
-            if (view->dirs[i].work != wk) continue;
-            sdirs[nsdirs].ev = view->dirs[i];
-            sdirs[nsdirs].seq = i;
-            nsdirs++;
-        }
-        if (nsdirs > 1) qsort(sdirs, (size_t)nsdirs, sizeof(SvpDirRef), cmp_dir_ref);
+    for (int i = 0; i < view->ndirs; i++) {
+        if (view->dirs[i].work != wk) continue;
+        SvpTempoEvent e; memset(&e, 0, sizeof(e));
+        e.pos = (int64_t)view->dirs[i].col * SV_COL16_BLICKS;
+        e.is_seg = 0;
+        e.ev = view->dirs[i];
+        e.seq = nevs;
+        evs[nevs++] = e;
     }
+    if (nevs > 1) qsort(evs, (size_t)nevs, sizeof(SvpTempoEvent), cmp_tempo_event);
+
+    /* 按统一时间轴顺序处理 TimeSeg 速度变化 + 组中 |vbN/|vbrN/|vs + rit./rall./accel./A tempo 渐变 */
     int ramp_dir = 0; /* -1=rit/rall, +1=accel */
     int64_t ramp_start = 0;
-    double cur_bpm = nt > 0 ? ts_arr[0].bpm : 120.0;
-    for (int i = 0; i < nsdirs; i++) {
-        const DirEv *de = &sdirs[i].ev;
-        int64_t pos = (int64_t)de->col * SV_COL16_BLICKS;
-        if (de->kind == 1 && de->tempo > 0) {
+    double cur_bpm = base_bpm;
+    for (int i = 0; i < nevs; i++) {
+        const SvpTempoEvent *ev = &evs[i];
+        int64_t pos = ev->pos;
+        if (ev->is_seg) {
+            double seg_bpm = svp_safe_bpm(ev->seg_bpm);
             if (ramp_dir != 0 && pos > ramp_start) {
                 int steps = (int)((pos - ramp_start) / SV_QUARTER_BLICKS);
                 if (steps > 64) steps = 64;
                 for (int k = 1; k < steps; k++) {
                     double frac = (double)k / (double)steps;
-                    if (nt >= cap) { cap *= 2; ts_arr = (SvpTempo *)realloc(ts_arr, (size_t)cap * sizeof(SvpTempo)); }
-                    ts_arr[nt].position = ramp_start + (int64_t)k * SV_QUARTER_BLICKS;
-                    ts_arr[nt].bpm = cur_bpm + frac * (de->tempo - cur_bpm);
+                    if (nt >= cap) { cap *= 2; tr_arr = (SvpTempoRanked *)realloc(tr_arr, (size_t)cap * sizeof(SvpTempoRanked)); }
+                    tr_arr[nt].t.position = ramp_start + (int64_t)k * SV_QUARTER_BLICKS;
+                    tr_arr[nt].t.bpm = svp_safe_bpm(cur_bpm + frac * (seg_bpm - cur_bpm));
+                    tr_arr[nt].seq = nt;
                     nt++;
                 }
                 ramp_dir = 0;
             }
-            if (nt >= cap) { cap *= 2; ts_arr = (SvpTempo *)realloc(ts_arr, (size_t)cap * sizeof(SvpTempo)); }
-            ts_arr[nt].position = pos;
-            ts_arr[nt].bpm = de->tempo;
+            if (nt >= cap) { cap *= 2; tr_arr = (SvpTempoRanked *)realloc(tr_arr, (size_t)cap * sizeof(SvpTempoRanked)); }
+            tr_arr[nt].t.position = pos;
+            tr_arr[nt].t.bpm = seg_bpm;
+            tr_arr[nt].seq = nt;
             nt++;
-            cur_bpm = de->tempo;
+            cur_bpm = seg_bpm;
+            continue;
+        }
+        const DirEv *de = &ev->ev;
+        if (de->kind == 1 && de->tempo > 0) {
+            double dst_bpm = svp_safe_bpm(de->tempo);
+            if (ramp_dir != 0 && pos > ramp_start) {
+                int steps = (int)((pos - ramp_start) / SV_QUARTER_BLICKS);
+                if (steps > 64) steps = 64;
+                for (int k = 1; k < steps; k++) {
+                    double frac = (double)k / (double)steps;
+                    if (nt >= cap) { cap *= 2; tr_arr = (SvpTempoRanked *)realloc(tr_arr, (size_t)cap * sizeof(SvpTempoRanked)); }
+                    tr_arr[nt].t.position = ramp_start + (int64_t)k * SV_QUARTER_BLICKS;
+                    tr_arr[nt].t.bpm = svp_safe_bpm(cur_bpm + frac * (dst_bpm - cur_bpm));
+                    tr_arr[nt].seq = nt;
+                    nt++;
+                }
+                ramp_dir = 0;
+            }
+            if (nt >= cap) { cap *= 2; tr_arr = (SvpTempoRanked *)realloc(tr_arr, (size_t)cap * sizeof(SvpTempoRanked)); }
+            tr_arr[nt].t.position = pos;
+            tr_arr[nt].t.bpm = dst_bpm;
+            tr_arr[nt].seq = nt;
+            nt++;
+            cur_bpm = dst_bpm;
         } else if (de->kind == 2) {
             if (!strcmp(de->text, "rit.") || !strcmp(de->text, "rall.")) {
                 ramp_dir = -1; ramp_start = pos;
@@ -642,23 +704,25 @@ static void build_time_axis(const TympParsedView *view, const SvpExportOpts *opt
                     if (steps > 64) steps = 64;
                     for (int k = 1; k < steps; k++) {
                         double frac = (double)k / (double)steps;
-                        if (nt >= cap) { cap *= 2; ts_arr = (SvpTempo *)realloc(ts_arr, (size_t)cap * sizeof(SvpTempo)); }
-                        ts_arr[nt].position = ramp_start + (int64_t)k * SV_QUARTER_BLICKS;
-                        ts_arr[nt].bpm = cur_bpm + frac * (end_bpm - cur_bpm);
+                        if (nt >= cap) { cap *= 2; tr_arr = (SvpTempoRanked *)realloc(tr_arr, (size_t)cap * sizeof(SvpTempoRanked)); }
+                        tr_arr[nt].t.position = ramp_start + (int64_t)k * SV_QUARTER_BLICKS;
+                        tr_arr[nt].t.bpm = svp_safe_bpm(cur_bpm + frac * (end_bpm - cur_bpm));
+                        tr_arr[nt].seq = nt;
                         nt++;
                     }
                     ramp_dir = 0;
                 }
-                double ret_bpm = (de->tempo > 0) ? de->tempo : end_bpm;
-                if (nt >= cap) { cap *= 2; ts_arr = (SvpTempo *)realloc(ts_arr, (size_t)cap * sizeof(SvpTempo)); }
-                ts_arr[nt].position = pos;
-                ts_arr[nt].bpm = ret_bpm;
+                double ret_bpm = svp_safe_bpm((de->tempo > 0) ? de->tempo : end_bpm);
+                if (nt >= cap) { cap *= 2; tr_arr = (SvpTempoRanked *)realloc(tr_arr, (size_t)cap * sizeof(SvpTempoRanked)); }
+                tr_arr[nt].t.position = pos;
+                tr_arr[nt].t.bpm = ret_bpm;
+                tr_arr[nt].seq = nt;
                 nt++;
                 cur_bpm = ret_bpm;
             }
         }
     }
-    free(sdirs);
+    free(evs);
     if (ramp_dir != 0 && max_blick > ramp_start) {
         int64_t end_p = ramp_start + 8LL * SV_QUARTER_BLICKS;
         if (end_p > max_blick) end_p = max_blick;
@@ -667,28 +731,32 @@ static void build_time_axis(const TympParsedView *view, const SvpExportOpts *opt
         if (steps > 32) steps = 32;
         for (int k = 1; k <= steps; k++) {
             double frac = (double)k / (double)(steps > 0 ? steps : 1);
-            if (nt >= cap) { cap *= 2; ts_arr = (SvpTempo *)realloc(ts_arr, (size_t)cap * sizeof(SvpTempo)); }
-            ts_arr[nt].position = ramp_start + (int64_t)k * SV_QUARTER_BLICKS;
-            ts_arr[nt].bpm = cur_bpm + frac * (target - cur_bpm);
+            if (nt >= cap) { cap *= 2; tr_arr = (SvpTempoRanked *)realloc(tr_arr, (size_t)cap * sizeof(SvpTempoRanked)); }
+            tr_arr[nt].t.position = ramp_start + (int64_t)k * SV_QUARTER_BLICKS;
+            tr_arr[nt].t.bpm = svp_safe_bpm(cur_bpm + frac * (target - cur_bpm));
+            tr_arr[nt].seq = nt;
             nt++;
         }
     }
+    SvpTempo *ts_arr = NULL;
     if (nt == 0) {
+        ts_arr = (SvpTempo *)malloc(sizeof(SvpTempo));
         ts_arr[0].position = 0; ts_arr[0].bpm = 120.0; nt = 1;
     } else {
-        qsort(ts_arr, (size_t)nt, sizeof(SvpTempo), cmp_tempo);
+        qsort(tr_arr, (size_t)nt, sizeof(SvpTempoRanked), cmp_tempo_ranked);
+        ts_arr = (SvpTempo *)malloc((size_t)(nt + 1) * sizeof(SvpTempo));
         int w = 0;
         for (int i = 0; i < nt; i++) {
-            if (w > 0 && ts_arr[w - 1].position == ts_arr[i].position) ts_arr[w - 1] = ts_arr[i];
-            else ts_arr[w++] = ts_arr[i];
+            if (w > 0 && ts_arr[w - 1].position == tr_arr[i].t.position) ts_arr[w - 1] = tr_arr[i].t;
+            else ts_arr[w++] = tr_arr[i].t;
         }
         nt = w;
         if (ts_arr[0].position > 0) {
-            ts_arr = (SvpTempo *)realloc(ts_arr, (size_t)(nt + 1) * sizeof(SvpTempo));
             memmove(ts_arr + 1, ts_arr, (size_t)nt * sizeof(SvpTempo));
             ts_arr[0].position = 0; ts_arr[0].bpm = ts_arr[1].bpm; nt++;
         }
     }
+    free(tr_arr);
     *out_t = ts_arr; *out_nt = nt;
 }
 
@@ -895,7 +963,7 @@ int tymp_export_svp_view(const TympParsedView *view, const SvpExportOpts *opts_i
         for (int i = 0; i < ntempos; i++) {
             if (i) fputc(',', out);
             fprintf(out, "{\"position\":%" PRId64 ",\"bpm\":%.6f}",
-                    tempos[i].position, tempos[i].bpm);
+                    tempos[i].position, svp_safe_bpm(tempos[i].bpm));
         }
         fputs("],\"tracks\":[", out);
         int h_ord = 0;
@@ -935,7 +1003,7 @@ int tymp_export_svp_view(const TympParsedView *view, const SvpExportOpts *opts_i
         for (int i = 0; i < ntempos; i++) {
             if (i) fputc(',', out);
             fprintf(out, "{\"position\":%" PRId64 ",\"bpm\":%.6f}",
-                    tempos[i].position, tempos[i].bpm);
+                    tempos[i].position, svp_safe_bpm(tempos[i].bpm));
         }
         fputs("],\"startTimeSeconds\":0.0},\"library\":[],\"tracks\":[", out);
 

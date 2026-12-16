@@ -122,7 +122,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   const hasAppUpdate = appUpdateResult?.status === 'update-available';
   const setRightTab = useStudioStore((s) => s.setRightTab);
   const setBottomTab = useStudioStore((s) => s.setBottomTab);
-  const refreshAuth = useStudioStore((s) => s.refreshAuth);
+  const logoutAccount = useStudioStore((s) => s.logoutAccount);
   const showToast = useStudioStore((s) => s.showToast);
 
   const [sfState, setSfState] = useState(() => audioEngine.getStatus());
@@ -490,8 +490,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                     style={{ minHeight: 40, marginLeft: 'auto' }}
                     onClick={async () => {
                       setOverflowOpen(false);
-                      await api.logout();
-                      await refreshAuth();
+                      await logoutAccount();
                     }}
                   >
                     <LogOut size={14} /> 退出
@@ -756,8 +755,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               <button
                 className="btn btn-icon"
                 onClick={async () => {
-                  await api.logout();
-                  await refreshAuth();
+                  await logoutAccount();
                 }}
                 title="退出登录"
               >
@@ -885,8 +883,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                       className="desktop-overflow-item danger"
                       onClick={async () => {
                         setDesktopOverflowOpen(false);
-                        await api.logout();
-                        await refreshAuth();
+                        await logoutAccount();
                       }}
                     >
                       <LogOut size={13} /> <span>退出登录</span>

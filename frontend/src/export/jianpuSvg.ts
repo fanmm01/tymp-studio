@@ -338,7 +338,7 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
         }
       }
 
-      const uls: { x1: number; x2: number; lines: number; beat: number; grpId: number }[] = [];
+      const uls: { x1: number; x2: number; lines: number; measure: number; beat: number; grpId: number }[] = [];
       const tupletMap = new Map<number, { tmActual: number; count: number; x1: number; x2: number; topY: number }>();
       const tupletOrder: number[] = [];
 
@@ -402,7 +402,17 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
         }
         if (nUL > 0) {
           const halfW = isFracGrp ? Math.min(5.2, Math.max(3.2, visDurF * colW * 0.42)) : 5.2;
-          uls.push({ x1: nx - halfW, x2: nx + halfW, lines: nUL, beat: Math.floor((visStartF - cLo) / 4), grpId: nt.grpId });
+          let measIdx = mStart;
+          for (let m = mStart; m < mEnd; m++) {
+            if (visStartF + 1e-6 >= spans[m].startCol && visStartF + 1e-6 < spans[m].endCol) {
+              measIdx = m;
+              break;
+            }
+          }
+          const mSpan = spans[measIdx];
+          const beatCols = mSpan.beatType === 8 && mSpan.beats >= 3 && mSpan.beats % 3 === 0 ? 6 : 4;
+          const beatInMeas = Math.max(0, Math.floor((visStartF - mSpan.startCol + 1e-6) / beatCols));
+          uls.push({ x1: nx - halfW, x2: nx + halfW, lines: nUL, measure: measIdx, beat: beatInMeas, grpId: nt.grpId });
         }
         if (!nt.isRest && !isFracGrp && visDurF >= 7.9) {
           const visDurI = Math.round(visDurF);
@@ -477,6 +487,7 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
           while (
             j + 1 < uls.length &&
             uls[j + 1].lines >= lvl &&
+            uls[j + 1].measure === uls[i].measure &&
             ((uls[i].grpId > 0 && uls[j + 1].grpId === uls[i].grpId) ||
               (uls[i].grpId === 0 && uls[j + 1].grpId === 0 && uls[j + 1].beat === uls[i].beat))
           ) {

@@ -392,6 +392,7 @@ export interface TurnRecord {
   finishedAt?: string;
   beforeText?: string;
   afterText?: string;
+  afterSha256?: string;
   beforeAst?: AstResponse;
   afterAst?: AstResponse;
   changed: boolean;
@@ -405,6 +406,7 @@ export interface AiStreamEvent {
   source?: AiSource;
   turnId: string;
   conversationId?: string;
+  filePath?: string;
   model?: string;
   text?: string;
   toolName?: string;

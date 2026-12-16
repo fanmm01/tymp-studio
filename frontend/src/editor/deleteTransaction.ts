@@ -56,15 +56,34 @@ export interface GridDeleteResult {
   shiftedAuxCount: number;
   preservedPipeCollision: boolean;
   protectedUntouched: boolean;
+  /** Original pre-edit column ranges structurally removed (net column shift for aux/drafts). */
   deletedRangesByLine: Map<number, DeleteRange[]>;
+  /** Original pre-edit column ranges whose characters were erased (includes separator-replaced cols). */
+  erasedRangesByLine: Map<number, DeleteRange[]>;
 }
 
 export interface SafeRippleLinePlan {
   nextMusic: string;
-  /** Ranges actually deleted on this line (in original pre-edit column coordinates). */
+  /** Disjoint original pre-edit column ranges structurally removed (net left-shift intervals). */
   effectiveDeletedRanges: { colStart: number; colEnd: number }[];
+  /** Disjoint original pre-edit column ranges whose original characters were erased (including separator-replaced chars). */
+  erasedRanges: { colStart: number; colEnd: number }[];
   /** True when at least one protected multi-char token or token-separator space was kept untouched. */
   protectedUntouched: boolean;
+}
+
+function colsToDisjointRanges(cols: Iterable<number>): { colStart: number; colEnd: number }[] {
+  const sorted = [...new Set(cols)].filter((c) => c >= 0).sort((a, b) => a - b);
+  const out: { colStart: number; colEnd: number }[] = [];
+  for (const c of sorted) {
+    const prev = out[out.length - 1];
+    if (prev && c === prev.colEnd) {
+      prev.colEnd = c + 1;
+    } else {
+      out.push({ colStart: c, colEnd: c + 1 });
+    }
+  }
+  return out.reverse();
 }
 
 function normalizeDisjointSpans(spans: readonly [number, number][], maxLen: number): [number, number][] {
@@ -132,12 +151,16 @@ export function planSafeRippleDeleteLine(
   preserveTokenGap = false
 ): SafeRippleLinePlan {
   if (!rawMusic || rangesDesc.length === 0) {
-    return { nextMusic: rawMusic, effectiveDeletedRanges: [], protectedUntouched: false };
+    return { nextMusic: rawMusic, effectiveDeletedRanges: [], erasedRanges: [], protectedUntouched: false };
   }
 
   let cur = rawMusic;
+  // Track each current column's original pre-edit column index so multi-range splices and
+  // locked-token space absorption always report exact, disjoint original coordinates.
+  const origCols = Array.from({ length: rawMusic.length }, (_, i) => i);
   const spans = normalizeDisjointSpans(protectedSpans, cur.length);
-  const effectiveDeletedRanges: { colStart: number; colEnd: number }[] = [];
+  const shiftedOrigCols = new Set<number>();
+  const erasedOrigCols = new Set<number>();
   let protectedUntouched = false;
 
   const spliceOut = (start: number, count: number) => {
@@ -145,6 +168,11 @@ export function planSafeRippleDeleteLine(
     const actualCount = Math.min(count, cur.length - start);
     if (actualCount <= 0) return;
     cur = cur.slice(0, start) + cur.slice(start + actualCount);
+    const removed = origCols.splice(start, actualCount);
+    for (const oc of removed) {
+      shiftedOrigCols.add(oc);
+      erasedOrigCols.add(oc);
+    }
     for (let i = spans.length - 1; i >= 0; i--) {
       const [s, e] = spans[i];
       if (e <= start) continue;
@@ -155,7 +183,6 @@ export function planSafeRippleDeleteLine(
         spans.splice(i, 1);
       }
     }
-    effectiveDeletedRanges.push({ colStart: start, colEnd: start + actualCount });
   };
 
   for (const r of rangesDesc) {
@@ -182,8 +209,13 @@ export function planSafeRippleDeleteLine(
         } else if (cur[boundedEnd - 1] === ' ') {
           spliceOut(delStart, slice.length - 1);
         } else {
-          // Non-space token deleted directly between two other non-space tokens: keep 1 separator space
+          // Non-space token deleted directly between two other non-space tokens: keep 1 separator space.
+          // Every original column in [delStart, boundedEnd) was erased, while net column shift is (len - 1);
+          // keep the last original column index as the surviving placeholder space in `origCols`.
           cur = cur.slice(0, delStart) + ' ' + cur.slice(boundedEnd);
+          const replaced = origCols.splice(delStart, boundedEnd - delStart, origCols[boundedEnd - 1]);
+          for (const oc of replaced) erasedOrigCols.add(oc);
+          for (let k = 0; k < replaced.length - 1; k++) shiftedOrigCols.add(replaced[k]);
           const netDelta = slice.length - 1;
           for (let i = spans.length - 1; i >= 0; i--) {
             const [s, e] = spans[i];
@@ -191,7 +223,6 @@ export function planSafeRippleDeleteLine(
             if (s >= boundedEnd) spans[i] = [s - netDelta, e - netDelta];
             else spans.splice(i, 1);
           }
-          effectiveDeletedRanges.push({ colStart: delStart, colEnd: delStart + netDelta });
         }
         protectedUntouched = true;
       } else {
@@ -245,7 +276,8 @@ export function planSafeRippleDeleteLine(
 
   return {
     nextMusic: cur,
-    effectiveDeletedRanges,
+    effectiveDeletedRanges: colsToDisjointRanges(shiftedOrigCols),
+    erasedRanges: colsToDisjointRanges(erasedOrigCols),
     protectedUntouched,
   };
 }
@@ -424,6 +456,7 @@ export function buildGridDeleteTx(
   let preservedPipeCollision = false;
   let protectedUntouched = false;
   const deletedRangesByLine = new Map<number, DeleteRange[]>();
+  const erasedRangesByLine = new Map<number, DeleteRange[]>();
 
   for (const [lineNo, rawRanges] of byLine.entries()) {
     // Normalize and merge overlapping ranges on this line, then process right-to-left
@@ -444,6 +477,7 @@ export function buildGridDeleteTx(
 
     // 1) Primary line ops
     let effectiveLineRanges: DeleteRange[] = merged;
+    let erasedLineRanges: DeleteRange[] = merged;
     if (opts.kind === 'ripple-backspace' && protectedCfg) {
       const plan = planSafeRippleDeleteLine(
         lineMusic,
@@ -453,6 +487,11 @@ export function buildGridDeleteTx(
       );
       if (plan.protectedUntouched) protectedUntouched = true;
       effectiveLineRanges = plan.effectiveDeletedRanges.map((r) => ({
+        line: lineNo,
+        colStart: r.colStart,
+        colEnd: r.colEnd,
+      }));
+      erasedLineRanges = plan.erasedRanges.map((r) => ({
         line: lineNo,
         colStart: r.colStart,
         colEnd: r.colEnd,
@@ -491,16 +530,17 @@ export function buildGridDeleteTx(
       }
     }
     deletedRangesByLine.set(lineNo, effectiveLineRanges);
+    erasedRangesByLine.set(lineNo, erasedLineRanges);
 
     const voice = ast.voices.find((v) => v.line === lineNo);
     if (!voice) continue;
 
-    // 2) Identify direct pitched notes being deleted on this voice line
+    // 2) Identify direct pitched notes being deleted on this voice line (use erasedLineRanges so separator-replaced notes are included)
     const deletedNotes = voice.notes.filter((n) => {
       if (n.isRest || n.isChord || n.originKind !== 0) return false;
       const sc = noteSourceCol(n);
       if (sc < 0) return false;
-      return effectiveLineRanges.some((r) => sc >= r.colStart && sc < r.colEnd);
+      return erasedLineRanges.some((r) => sc >= r.colStart && sc < r.colEnd);
     });
     const deletedNoteCols = [...new Set(deletedNotes.map((n) => noteSourceCol(n)).filter((c) => c >= 0))];
     const deletedLyricSlots = [...new Set(deletedNotes.map((n) => n.lyricSlot).filter((s) => s >= 0))].sort(
@@ -516,13 +556,14 @@ export function buildGridDeleteTx(
     ].filter((ln) => !explicitLines.has(ln));
 
     if (opts.kind === 'ripple-backspace') {
+      const effectiveLineRangesDesc = [...effectiveLineRanges].sort((a, b) => b.colStart - a.colStart);
       for (const auxLine of opts.shiftOwnedAux === false ? [] : ownedAuxLines) {
         const rawLine = lines[auxLine - 1];
         if (rawLine === undefined) continue;
         const { head, hasBar, music: auxMusic } = splitHeadMusic(rawLine);
         const rowInfo = ast.rows.find((r) => r.line === auxLine);
         const pipeSpans = rowInfo?.pipeSpans ?? [];
-        const res = rippleShiftAuxMusicLeft(auxMusic, pipeSpans, rangesDesc);
+        const res = rippleShiftAuxMusicLeft(auxMusic, pipeSpans, effectiveLineRangesDesc);
         shiftedAuxCount += res.shiftedCount;
         removedAuxCount += res.droppedCount;
         if (res.preservedPipeCollision) preservedPipeCollision = true;
@@ -628,6 +669,7 @@ export function buildGridDeleteTx(
     preservedPipeCollision,
     protectedUntouched,
     deletedRangesByLine,
+    erasedRangesByLine,
   };
 }
 

@@ -265,6 +265,7 @@ interface StudioState {
   // Actions
   boot: () => Promise<void>;
   refreshAuth: () => Promise<void>;
+  logoutAccount: () => Promise<boolean>;
   clearSessionExpiredNotice: () => void;
   handleSessionExpired: (reason?: string) => Promise<void>;
   verifyActiveSession: () => Promise<void>;
@@ -384,6 +385,19 @@ let approving = false;
 let boundScope = '';
 let boundIdentity = '';
 let parsedContent = '';
+const recentSelfSavedShas: string[] = [];
+let pendingAiSend: { filePath: string; sessionId: string; source: AiSource } | null = null;
+function recordSelfSavedSha(sha: string | undefined) {
+  if (!sha) return;
+  recentSelfSavedShas.push(sha);
+  if (recentSelfSavedShas.length > 16) recentSelfSavedShas.shift();
+}
+function consumeSelfSavedSha(sha: string): boolean {
+  const idx = recentSelfSavedShas.indexOf(sha);
+  if (idx < 0) return false;
+  recentSelfSavedShas.splice(idx, 1);
+  return true;
+}
 const intervals = [0, 1, 3, 5, 10, 30];
 function readDelay() {
   try {
@@ -406,6 +420,8 @@ function detachDocument() {
   inFlight = null;
   approving = false;
   boundIdentity = boundScope = parsedContent = '';
+  recentSelfSavedShas.length = 0;
+  pendingAiSend = null;
 }
 // If the browser refuses sessionStorage, keep the draft in this tab until re-login.
 const memoryDrafts = new Map<string, {content: string; base: string}>();
@@ -941,6 +957,17 @@ export const useStudioStore = create<StudioState>((set, get) => {
       set({ auth, ...(auth.authenticated ? { sessionExpiredNotice: '' } : {}) });
     },
 
+    logoutAccount: async () => {
+      const ok = await get().guardUnsavedChanges('退出当前账号');
+      if (!ok) return false;
+      await get().flushPendingMeta();
+      get().clearActiveDocument();
+      set({ files: [], system: null });
+      await api.logout();
+      await get().refreshAuth();
+      return true;
+    },
+
     clearSessionExpiredNotice: () => {
       set({ sessionExpiredNotice: '' });
     },
@@ -1425,6 +1452,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
             return true;
           }
           lastAckedSaveSeq = mySeq;
+          recordSelfSavedSha(res.sha256);
           const stillDirty = cur.content !== reqContent;
           set({
             savedContent: reqContent,
@@ -2659,6 +2687,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
       });
       persistMetaDebounced(targetFilePath, metaAfterUser);
 
+      const sendTag = { filePath: targetFilePath, sessionId: targetSessionId!, source: activeSource };
+      pendingAiSend = sendTag;
       try {
         const effectiveModelForEffort = st.aiModel || st.aiDefaultModel || '';
         const chatPayload = {
@@ -2778,6 +2808,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
             messages: viewingOwner && own ? own.messages : s.messages,
           };
         });
+      } finally {
+        if (pendingAiSend === sendTag) pendingAiSend = null;
       }
     },
 
@@ -2839,6 +2871,21 @@ export const useStudioStore = create<StudioState>((set, get) => {
         const evSource: AiSource = ev.source ?? (desktop ? (s.activeTurnSource ?? s.aiSource) : 'local');
         const evModel = (ev.model || ev.turn?.model || '').trim();
         const evTime = ev.timestamp || new Date().toISOString();
+        const evFilePath = (ev.filePath || ev.turn?.filePath || ev.proposal?.filePath || '').trim();
+
+        // Drop WS events that explicitly belong to a different score than the currently open one!
+        if (evFilePath && s.filePath && evFilePath !== s.filePath) {
+          const ended = ev.type === 'done' || ev.type === 'error';
+          if (s.activeTurnId === ev.turnId && ended) {
+            return {
+              activeTurnId: null,
+              activeTurnSource: null,
+              activeTurnSessionId: null,
+              activeTurnFilePath: null,
+            };
+          }
+          return {};
+        }
 
         // Determine which saved session owns this turn so background turns never corrupt another session!
         let sessions = s.aiSessions;
@@ -2850,7 +2897,15 @@ export const useStudioStore = create<StudioState>((set, get) => {
           sessions.find((sess) => sess.messages.some((m) => m.role === 'ai' && m.turnId === ev.turnId)) ??
           (s.activeTurnId === ev.turnId && s.activeTurnSessionId
             ? sessions.find((sess) => sess.id === s.activeTurnSessionId)
+            : undefined) ??
+          (pendingAiSend && pendingAiSend.filePath === s.filePath && pendingAiSend.source === evSource
+            ? sessions.find((sess) => sess.id === pendingAiSend!.sessionId)
             : undefined);
+
+        // If user switched scores while POST /ai/chat was still in flight, ignore its early WS events.
+        if (!ownerSess && pendingAiSend && s.filePath && pendingAiSend.filePath !== s.filePath && (!evFilePath || evFilePath === pendingAiSend.filePath)) {
+          return {};
+        }
 
         // If user switched to a completely different score while an old turn finished, clear activeTurn cleanly without polluting the new score's chat!
         if (!ownerSess && s.activeTurnId === ev.turnId && s.activeTurnFilePath && s.filePath && s.activeTurnFilePath !== s.filePath) {
@@ -3052,6 +3107,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
         if (sameDoc && !editedInFlight) {
           cancelPendingParse();
           editVersion++;
+          parsedContent = p.proposedText;
+          recordSelfSavedSha(p.afterSha256);
           const entry: AppliedUndo = {
             label: `AI 补丁: ${p.explanation.slice(0, 24)}`,
             beforeText: st.content,
@@ -3124,26 +3181,99 @@ export const useStudioStore = create<StudioState>((set, get) => {
     rollbackTurn: async (turnId) => {
       const before = get();
       const targetTurn = before.turns.find((x) => x.turnId === turnId);
+      if (targetTurn && targetTurn.filePath === before.filePath && before.dirty) {
+        get().showToast('当前谱面有未保存的人工编辑，请先保存或撤销后再回滚该轮 AI 修改', 'warn');
+        return;
+      }
       const useDesktopCloud = isWailsDesktop() && (targetTurn?.source ?? before.aiSource) === 'cloud';
+      const reqGen = docGeneration;
+      const reqEditVer = editVersion;
+      const reqContent = before.content;
+      if (approving || inFlight) return;
+      approving = true;
       try {
         const tr = useDesktopCloud
           ? await desktopCloud.aiRollbackTurn(turnId)
           : await api.aiRollbackTurn(turnId);
-        const st = get();
-        if (tr.filePath === st.filePath && tr.beforeText !== undefined) {
+        const stAfterRpc = get();
+        const sameDocBeforeParse = tr.filePath === stAfterRpc.filePath && docGeneration === reqGen;
+        const editedBeforeParse = sameDocBeforeParse && (editVersion !== reqEditVer || stAfterRpc.content !== reqContent);
+        if (sameDocBeforeParse && tr.beforeText !== undefined && !editedBeforeParse) {
           const ast = await api.parseAST(tr.beforeText, false);
+          const st = get();
+          const sameDocNow = tr.filePath === st.filePath && docGeneration === reqGen;
+          const editedDuringParse = sameDocNow && (editVersion !== reqEditVer || st.content !== reqContent);
+          if (sameDocNow && !editedDuringParse) {
+            cancelPendingParse();
+            editVersion++;
+            parsedContent = tr.beforeText;
+            recordSelfSavedSha(tr.afterSha256);
+            const entry: AppliedUndo = {
+              label: 'AI 回滚',
+              beforeText: st.content,
+              afterText: tr.beforeText,
+              prevCaret: st.caret,
+              nextCaret: st.caret,
+            };
+            set({
+              content: tr.beforeText,
+              savedContent: tr.beforeText,
+              savedSha: tr.afterSha256 || st.savedSha,
+              dirty: false,
+              undoStack: [...st.undoStack.slice(-199), entry],
+              redoStack: [],
+              ast,
+              turns: st.turns.map((x) => (x.turnId === turnId ? { ...x, rolledBack: true } : x)),
+              activeDiffTurnId: st.activeDiffTurnId === turnId ? null : st.activeDiffTurnId,
+            });
+            get().showToast(useDesktopCloud ? '已一键回滚云端与本地该轮 AI 修改' : '已一键回滚该轮 AI 修改', 'success');
+          } else if (editedDuringParse) {
+            set({
+              savedContent: tr.beforeText,
+              savedSha: tr.afterSha256 || st.savedSha,
+              saveState: '存在冲突',
+              dirty: true,
+              turns: st.turns.map((x) => (x.turnId === turnId ? { ...x, rolledBack: true } : x)),
+              activeDiffTurnId: st.activeDiffTurnId === turnId ? null : st.activeDiffTurnId,
+            });
+            get().showToast(
+              '服务端已回滚该轮 AI 修改，但检测到回滚期间您有新输入，已保留当前未保存内容（保存时可对比处理冲突）',
+              'warn'
+            );
+          } else {
+            set({
+              turns: st.turns.map((x) => (x.turnId === turnId ? { ...x, rolledBack: true } : x)),
+              activeDiffTurnId: st.activeDiffTurnId === turnId ? null : st.activeDiffTurnId,
+            });
+            get().showToast(useDesktopCloud ? '已一键回滚云端与本地该轮 AI 修改' : '已一键回滚该轮 AI 修改', 'success');
+          }
+        } else if (editedBeforeParse && tr.beforeText !== undefined) {
           set({
-            content: tr.beforeText,
             savedContent: tr.beforeText,
-            dirty: false,
-            ast,
-            turns: st.turns.map((x) => (x.turnId === turnId ? { ...x, rolledBack: true } : x)),
-            activeDiffTurnId: st.activeDiffTurnId === turnId ? null : st.activeDiffTurnId,
+            savedSha: tr.afterSha256 || stAfterRpc.savedSha,
+            saveState: '存在冲突',
+            dirty: true,
+            turns: stAfterRpc.turns.map((x) => (x.turnId === turnId ? { ...x, rolledBack: true } : x)),
+            activeDiffTurnId: stAfterRpc.activeDiffTurnId === turnId ? null : stAfterRpc.activeDiffTurnId,
           });
+          get().showToast(
+            '服务端已回滚该轮 AI 修改，但检测到回滚期间您有新输入，已保留当前未保存内容（保存时可对比处理冲突）',
+            'warn'
+          );
+        } else {
+          set({
+            turns: stAfterRpc.turns.map((x) => (x.turnId === turnId ? { ...x, rolledBack: true } : x)),
+            activeDiffTurnId: stAfterRpc.activeDiffTurnId === turnId ? null : stAfterRpc.activeDiffTurnId,
+          });
+          get().showToast(useDesktopCloud ? '已一键回滚云端与本地该轮 AI 修改' : '已一键回滚该轮 AI 修改', 'success');
         }
-        get().showToast(useDesktopCloud ? '已一键回滚云端与本地该轮 AI 修改' : '已一键回滚该轮 AI 修改', 'success');
       } catch (e) {
         get().showToast(`回滚失败: ${e instanceof Error ? e.message : String(e)}`, 'danger');
+      } finally {
+        if (docGeneration === reqGen) {
+          approving = false;
+          scheduleSave(get());
+        }
       }
     },
 
@@ -3235,14 +3365,21 @@ export const useStudioStore = create<StudioState>((set, get) => {
       // SaveScoreChecked broadcasts before the writer receives its SHA. Wait for that
       // acknowledgement before classifying the notification, even if typing continued.
       if (source === 'save' && path === get().filePath && sha256) {
-        if (sha256 === get().savedSha) return;
+        if (sha256 === get().savedSha || consumeSelfSavedSha(sha256)) {
+          consumeSelfSavedSha(sha256);
+          return;
+        }
         if (get().saveState === '保存中') {
           // A synchronous bridge can notify before saveCurrentFile assigns inFlight.
           await Promise.resolve();
           if (reqGen !== docGeneration) return;
           const pending = inFlight;
           if (pending) await pending;
-          if (reqGen !== docGeneration || path !== get().filePath || sha256 === get().savedSha) return;
+          if (reqGen !== docGeneration || path !== get().filePath) return;
+          if (sha256 === get().savedSha || consumeSelfSavedSha(sha256)) {
+            consumeSelfSavedSha(sha256);
+            return;
+          }
         }
       }
       const st = get();

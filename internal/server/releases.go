@@ -4,12 +4,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"tymp-studio/internal/auth"
 )
 
 const maxReleaseManifestBytes = 1 << 20 // 1 MiB
@@ -42,6 +44,76 @@ func (s *HTTPServer) SetReleasesDir(dir string) {
 	s.releasesDir = strings.TrimSpace(dir)
 }
 
+// SetPublicBaseURL sets the authoritative external base URL (e.g. from --public-url)
+// so /api/v1/releases/latest does not rely on client-supplied Host or X-Forwarded-* headers.
+func (s *HTTPServer) SetPublicBaseURL(raw string) {
+	raw = strings.TrimRight(strings.TrimSpace(raw), "/")
+	if raw == "" {
+		s.publicBaseURL = ""
+		return
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		return
+	}
+	s.publicBaseURL = u.Scheme + "://" + u.Host
+}
+
+func isValidAuthorityHost(h string) bool {
+	if h == "" || strings.ContainsAny(h, " \t\r\n/\\@?#") {
+		return false
+	}
+	u, err := url.Parse("http://" + h)
+	if err != nil || u.Host != h || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	host := u.Hostname()
+	if host == "" {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		if _, err := net.LookupPort("tcp", port); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func requestExternalBaseURL(r *http.Request, configuredPublicURL string) (baseURL string, fromDynamicHeader bool) {
+	if configuredPublicURL != "" {
+		return configuredPublicURL, false
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	host := strings.TrimSpace(r.Host)
+	if !isValidAuthorityHost(host) {
+		host = ""
+	}
+	// Only honor X-Forwarded-* when the immediate TCP peer is loopback (local trusted reverse proxy).
+	if auth.IsLoopbackAddr(r.RemoteAddr) {
+		if xfp := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); xfp != "" {
+			first := strings.ToLower(strings.TrimSpace(strings.Split(xfp, ",")[0]))
+			if first == "https" || first == "http" {
+				scheme = first
+				fromDynamicHeader = true
+			}
+		}
+		if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
+			first := strings.TrimSpace(strings.Split(xfh, ",")[0])
+			if isValidAuthorityHost(first) {
+				host = first
+				fromDynamicHeader = true
+			}
+		}
+	}
+	if host == "" {
+		return "", fromDynamicHeader
+	}
+	return scheme + "://" + host, true
+}
+
 func isAllowedReleaseAssetFile(name string) bool {
 	if !safeReleaseAssetNameRe.MatchString(name) {
 		return false
@@ -66,30 +138,6 @@ func isAllowedReleaseAssetFile(name string) bool {
 		}
 	}
 	return false
-}
-
-func requestExternalBaseURL(r *http.Request) string {
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
-	if xfp := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); xfp != "" {
-		first := strings.ToLower(strings.TrimSpace(strings.Split(xfp, ",")[0]))
-		if first == "https" || first == "http" {
-			scheme = first
-		}
-	}
-	host := strings.TrimSpace(r.Host)
-	if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
-		first := strings.TrimSpace(strings.Split(xfh, ",")[0])
-		if first != "" && !strings.ContainsAny(first, " /\\@") {
-			host = first
-		}
-	}
-	if host == "" {
-		return ""
-	}
-	return scheme + "://" + host
 }
 
 func resolveSafeReleaseFile(rootDir, name string) (string, error) {
@@ -166,7 +214,10 @@ func (s *HTTPServer) registerReleaseRoutes() {
 			return
 		}
 
-		baseURL := requestExternalBaseURL(r)
+		baseURL, dynamic := requestExternalBaseURL(r, s.publicBaseURL)
+		if dynamic {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		if strings.TrimSpace(manifest.HTMLURL) == "" && baseURL != "" {
 			manifest.HTMLURL = baseURL + "/"
 		} else if strings.HasPrefix(manifest.HTMLURL, "/") && baseURL != "" {

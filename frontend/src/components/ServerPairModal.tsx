@@ -132,12 +132,16 @@ export const ServerPairModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
     const res = await pingServer(prof.url, tok);
     setPings((prev) => ({ ...prev, [prof.id]: res }));
     if (res.ok) {
-      await engineController.upsertProfile({
-        ...prof,
-        lastPingMs: res.latencyMs,
-        lastCapabilities: res.capabilities,
-        lastConnectedAt: new Date().toISOString(),
-      });
+      await engineController.upsertProfile(
+        {
+          ...prof,
+          lastPingMs: res.latencyMs,
+          lastCapabilities: res.capabilities,
+          lastConnectedAt: new Date().toISOString(),
+        },
+        undefined,
+        { activate: false }
+      );
     }
   };
 
