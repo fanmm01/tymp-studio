@@ -79,27 +79,38 @@ type AstVoice struct {
 	Notes      []AstNote `json:"notes"`
 }
 
+type AstGraceNote struct {
+	Degree int `json:"degree"`
+	Midi   int `json:"midi"`
+	Octave int `json:"octave"`
+}
+
 type AstNote struct {
-	Col       int     `json:"col"`
-	SrcCol    int     `json:"srcCol"`
-	Dur       int     `json:"dur"`
-	DurNum    int     `json:"durNum"`
-	DurDen    int     `json:"durDen"`
-	GrpID     int     `json:"grpId"`
-	GrpOrd    int     `json:"grpOrd"`
-	Step      string  `json:"step"`
-	Alter     int     `json:"alter"`
-	Octave    int     `json:"octave"`
-	Degree    int     `json:"degree"`
-	IsRest    bool    `json:"isRest"`
-	IsChord   bool    `json:"isChord"`
-	TmActual  int     `json:"tmActual"`
-	TmNormal  int     `json:"tmNormal"`
-	TupletPos int     `json:"tupletPos"`
-	TieStart  bool    `json:"tieStart"`
-	TieStop   bool    `json:"tieStop"`
-	TieLyric  bool    `json:"tieLyric"`
-	Lyric     *string `json:"lyric"`
+	Col        int            `json:"col"`
+	SrcCol     int            `json:"srcCol"`
+	Dur        int            `json:"dur"`
+	DurNum     int            `json:"durNum"`
+	DurDen     int            `json:"durDen"`
+	GrpID      int            `json:"grpId"`
+	GrpOrd     int            `json:"grpOrd"`
+	Step       string         `json:"step"`
+	Alter      int            `json:"alter"`
+	Octave     int            `json:"octave"`
+	Degree     int            `json:"degree"`
+	IsRest     bool           `json:"isRest"`
+	IsChord    bool           `json:"isChord"`
+	TmActual   int            `json:"tmActual"`
+	TmNormal   int            `json:"tmNormal"`
+	TupletPos  int            `json:"tupletPos"`
+	TieStart   bool           `json:"tieStart"`
+	TieStop    bool           `json:"tieStop"`
+	TieLyric   bool           `json:"tieLyric"`
+	Lyric      *string        `json:"lyric"`
+	LyricRuby  string         `json:"lyricRuby"`
+	GraceKind  string         `json:"graceKind"`
+	Graces     []AstGraceNote `json:"graces"`
+	Ornaments  []string       `json:"ornaments"`
+	TrillAlter int            `json:"trillAlter"`
 }
 
 type noteSpan struct {
@@ -795,7 +806,71 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 					cur.WriteString(fmt.Sprintf(`<path d="M %.1f %.1f Q %.1f %.1f %.1f %.1f" class="jp-tie"/>`,
 						nx+3, noteY-12, (nx+tx2)/2, noteY-19, tx2-2, noteY-12))
 				}
-				// Lyric syllable
+				// Grace notes (v1.5.0)
+				if len(nt.Graces) > 0 && sp.startColF >= float64(cLo)-1e-6 {
+					var gb strings.Builder
+					for _, g := range nt.Graces {
+						deg := g.Degree
+						if deg <= 0 {
+							deg = 1
+						}
+						gb.WriteString(fmt.Sprintf("%d", deg))
+					}
+					gx := nx - 11.5
+					if nt.GraceKind == "after" {
+						gx = nx + 10.5
+					}
+					cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" font-size="8.5" class="jp-num">%s</text>`,
+						gx, noteY-7.5, escXML(gb.String())))
+					if nt.GraceKind == "acciaccatura" {
+						cur.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" stroke="#111827" stroke-width="0.8"/>`,
+							gx-4, noteY-6.5, gx+4, noteY-12.5))
+					}
+				}
+				// Ornaments (v1.5.0)
+				if len(nt.Ornaments) > 0 && sp.startColF >= float64(cLo)-1e-6 {
+					var obs []string
+					for _, o := range nt.Ornaments {
+						switch o {
+						case "trill":
+							if nt.TrillAlter > 0 {
+								obs = append(obs, "tr♯")
+							} else if nt.TrillAlter < 0 {
+								obs = append(obs, "tr♭")
+							} else {
+								obs = append(obs, "tr")
+							}
+						case "mordent":
+							obs = append(obs, "∿")
+						case "inverted-mordent":
+							obs = append(obs, "∿̵")
+						case "turn":
+							obs = append(obs, "∽")
+						case "inverted-turn":
+							obs = append(obs, "∽̵")
+						case "arpeggio":
+							obs = append(obs, "𝆃")
+						case "arpeggio-down":
+							obs = append(obs, "↓𝆃")
+						case "glissando":
+							obs = append(obs, "〰")
+						case "staccato":
+							obs = append(obs, "▼")
+						case "tenuto":
+							obs = append(obs, "—")
+						case "accent":
+							obs = append(obs, ">")
+						case "marcato":
+							obs = append(obs, "^")
+						}
+					}
+					if len(obs) > 0 {
+						oy := noteY - 16 - float64(highDots)*4
+						cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" font-size="9" font-weight="700" font-style="italic" fill="#1f2937">%s</text>`,
+							nx, oy, escXML(strings.Join(obs, " "))))
+					}
+				}
+				// Lyric syllable + ruby pronunciation superscript (v1.5.0)
 				if opts.ShowLyrics && sp.startColF >= float64(cLo)-1e-6 {
 					lyr := ""
 					if nt.Lyric != nil {
@@ -804,8 +879,15 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 						lyr = "—"
 					}
 					if lyr != "" {
-						cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="jp-lyr">%s</text>`,
-							nx, noteY+25, escXML(lyr)))
+						if nt.LyricRuby != "" {
+							cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" font-size="7.5" fill="#4b5563">%s</text>`,
+								nx, noteY+21, escXML(nt.LyricRuby)))
+							cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="jp-lyr">%s</text>`,
+								nx, noteY+31, escXML(lyr)))
+						} else {
+							cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="jp-lyr">%s</text>`,
+								nx, noteY+25, escXML(lyr)))
+						}
 					}
 				}
 			}

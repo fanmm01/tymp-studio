@@ -20,6 +20,7 @@ import {
 import { api, desktopCloud, desktopWindow, engineController, isWailsDesktop, subscribeEvents, type EngineMode } from './api/client';
 import type { DesktopCloudStatus } from './api/types';
 import { audioEngine } from './audio/AudioEngine';
+import { getActiveKeyAtCol, getTempoInfoAtCol } from './audio/tempoMap';
 import { OctaveGridEditor } from './canvas/OctaveGridEditor';
 import type { TouchSelectMode } from './canvas/touchGestureController';
 import { AiDrawer } from './components/AiDrawer';
@@ -227,6 +228,7 @@ const StudioInner: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [booted]);
   const playing = useStudioStore((s) => s.playing);
+  const tempoScale = useStudioStore((s) => s.tempoScale);
   const theme = useStudioStore((s) => s.theme);
   const themeMode = useStudioStore((s) => s.themeMode);
   const themePreset = useStudioStore((s) => s.themePreset);
@@ -252,6 +254,7 @@ const StudioInner: React.FC = () => {
   const globalOctaveLock = useStudioStore((s) => s.globalOctaveLock);
   const showGhostNotes = useStudioStore((s) => s.showGhostNotes);
   const showRawSplit = useStudioStore((s) => s.showRawSplit);
+  const lyricEditSession = useStudioStore((s) => s.lyricEditSession);
   const typingAudition = useStudioStore((s) => s.typingAudition);
   const colWidth = useStudioStore((s) => s.colWidth);
   const showLeft = useStudioStore((s) => s.showLeft);
@@ -501,6 +504,16 @@ const StudioInner: React.FC = () => {
         useStudioStore.getState().setModal('palette');
         return;
       }
+      if (isWailsDesktop() && (e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'o') {
+        e.preventDefault();
+        void useStudioStore.getState().openExternalTympDesktop();
+        return;
+      }
+      if (isWailsDesktop() && (e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        void useStudioStore.getState().saveAsExternalTympDesktop();
+        return;
+      }
       const tag = (document.activeElement?.tagName || '').toLowerCase();
       const isProxy = (document.activeElement as HTMLElement | null)?.dataset?.tympGrid === '1';
       const inTextInput = !isProxy && (tag === 'input' || tag === 'textarea' || tag === 'select');
@@ -553,8 +566,12 @@ const StudioInner: React.FC = () => {
 
   const activeProposal = proposals.find((p) => p.id === activeDiffProposalId && p.status === 'pending');
   const curVoice = ast?.voices?.find((v) => v.line === caret.line);
-  const workIdx = curVoice?.workIdx ?? 0;
+  const curRow = ast?.rows?.find((r) => r.line === caret.line);
+  const curGrp = curRow ? ast?.groups?.find((g) => g.index === curRow.groupIdx) : undefined;
+  const workIdx = curVoice?.workIdx ?? curGrp?.work ?? 0;
   const mb = colToMeasureBeat(ast, workIdx, caret.col);
+  const curTempoInfo = getTempoInfoAtCol(ast, workIdx, caret.col);
+  const curKeyInfo = getActiveKeyAtCol(ast, workIdx, caret.col);
   const curNote = curVoice?.notes?.find((n) => !n.isRest && noteSourceCol(n) === caret.col);
   const diagCount = ast?.diagnostics?.length ?? 0;
   const realVoiceCount = (ast?.voices ?? []).filter((v) => !v.isEmpty).length;
@@ -807,19 +824,20 @@ const StudioInner: React.FC = () => {
             )}
           </div>
 
-          {shouldShowVirtualKeypad(
+          {(shouldShowVirtualKeypad(
             viewport.layoutTier,
             viewport.isCoarsePointer,
             isDesktopApp,
             viewport.keyboardInset,
             showRawSplit,
-          ) && (
+          ) || (!isDesktopApp && isOverlayTier && !showRawSplit && lyricEditSession !== null)) && (
             <MobileNotationKeypad
               touchSelectMode={touchSelectMode}
               onChangeTouchSelectMode={setTouchSelectMode}
               collapsed={keypadCollapsed}
               onToggleCollapsed={() => setKeypadCollapsed((v) => !v)}
               compact={viewport.orientation === 'landscape' && viewport.height <= 500}
+              lyricMode={lyricEditSession !== null}
             />
           )}
 
@@ -854,6 +872,31 @@ const StudioInner: React.FC = () => {
           <span className="status-item" style={{ flexShrink: 0 }}>
             L{caret.line} : C{caret.col} · M{mb.measure}.{mb.beat}.{mb.sub}
           </span>
+          {ast && (
+            <span
+              className="status-item"
+              data-testid="statusbar-tempo"
+              style={{
+                flexShrink: 0,
+                fontWeight: 600,
+                color: curTempoInfo.rampState !== 'steady' ? 'var(--mode-aux)' : 'var(--accent)',
+              }}
+              title={`当前光标处实时速度（${curTempoInfo.label}，基准四分音符 ${curTempoInfo.quarterBpm.toFixed(1)} BPM${tempoScale !== 1 ? ` · 试听倍率 ${tempoScale.toFixed(2)}x` : ''}）`}
+            >
+              {curTempoInfo.label}
+              {tempoScale !== 1 ? ` ×${tempoScale.toFixed(2)}` : ''}
+            </span>
+          )}
+          {ast && (
+            <span
+              className="status-item"
+              data-testid="statusbar-key"
+              style={{ flexShrink: 0, color: 'var(--text-secondary)', fontWeight: 600 }}
+              title={`当前光标处活动调号：${curKeyInfo.display}（记谱指令 ${curKeyInfo.tympDirective}）`}
+            >
+              {curKeyInfo.display}
+            </span>
+          )}
           {selections.length > 0 && (() => {
             const st = selectionStats(selections);
             return (

@@ -102,21 +102,40 @@ static int is_strip_punct_cp(unsigned cp) {
         case 0x300F: /* 』 */
         case 0x3010: /* 【 */
         case 0x3011: /* 】 */
+        case 0x3014: /* 〔 */
+        case 0x3015: /* 〕 */
+        case 0x3000: /* 全角空格 */
+        case 0x00A0: /* NBSP */
+        case 0x2013: /* – */
         case 0x2014: /* — */
+        case 0x2015: /* ― */
         case 0x2018: /* ‘ */
         case 0x2019: /* ’ */
         case 0x201C: /* “ */
         case 0x201D: /* ” */
+        case 0x2022: /* • */
         case 0x2026: /* … */
+        case 0x22EF: /* ⋯ */
+        case 0x203B: /* ※ */
         case 0x00B7: /* · */
+        case 0x301C: /* 〜 */
+        case 0x30FB: /* ・ */
         case 0xFF01: /* ！ */
+        case 0xFF02: /* ＂ */
+        case 0xFF07: /* ＇ */
         case 0xFF08: /* （ */
         case 0xFF09: /* ） */
         case 0xFF0C: /* ， */
+        case 0xFF0D: /* － */
         case 0xFF0E: /* ． */
+        case 0xFF0F: /* ／ */
         case 0xFF1A: /* ： */
         case 0xFF1B: /* ； */
         case 0xFF1F: /* ？ */
+        case 0xFF3B: /* ［ */
+        case 0xFF3D: /* ］ */
+        case 0xFF5B: /* ｛ */
+        case 0xFF5D: /* ｝ */
         case 0xFF5E: /* ～ */
             return 1;
         default:
@@ -409,7 +428,8 @@ static int build_voice_notes(const Voice *v, const SvpExportOpts *opts, SvpRng *
     for (int i = 0; i < v->n; i++) { refs[i].nt = &v->notes[i]; refs[i].orig_idx = i; }
     qsort(refs, (size_t)v->n, sizeof(NoteRef), cmp_noteref);
 
-    SvpNote *arr = (SvpNote *)malloc((size_t)v->n * sizeof(SvpNote));
+    int arr_cap = v->n * 2 + 16;
+    SvpNote *arr = (SvpNote *)malloc((size_t)arr_cap * sizeof(SvpNote));
     if (!arr) { free(refs); return -1; }
     int nn = 0;
 
@@ -490,6 +510,7 @@ static int build_voice_notes(const Voice *v, const SvpExportOpts *opts, SvpRng *
             sn.src_col = nt->col;
 
             const char *raw_lyr = nt->lyric ? nt->lyric : pick->lyric;
+            const char *raw_ruby = nt->lyric_ruby ? nt->lyric_ruby : pick->lyric_ruby;
             if (nt->tie_lyric || pick->tie_lyric) {
                 strcpy(sn.lyrics, "-");
                 sn.is_extend = 1;
@@ -497,7 +518,89 @@ static int build_voice_notes(const Voice *v, const SvpExportOpts *opts, SvpRng *
                 svp_clean_lyric_utf8(raw_lyr, sn.lyrics, sizeof(sn.lyrics));
                 if (!strcmp(sn.lyrics, "-")) sn.is_extend = 1;
             }
-            arr[nn++] = sn;
+            if (raw_ruby && raw_ruby[0]) {
+                strncpy(sn.ruby, raw_ruby, sizeof(sn.ruby) - 1);
+                sn.ruby[sizeof(sn.ruby) - 1] = '\0';
+                if (!strncmp(raw_ruby, "p:", 2) && raw_ruby[2]) {
+                    strncpy(sn.phonemes, raw_ruby + 2, sizeof(sn.phonemes) - 1);
+                    sn.phonemes[sizeof(sn.phonemes) - 1] = '\0';
+                }
+            }
+
+            /* v1.5 倚音簇实演为平滑连唱短音符(预留容量防止越界) */
+            const Note *gsrc = (nt->n_graces > 0 && nt->grace_kind != TYMP_GRACE_NONE) ? nt :
+                               ((pick->n_graces > 0 && pick->grace_kind != TYMP_GRACE_NONE) ? pick : NULL);
+            int ng = gsrc ? gsrc->n_graces : 0;
+            if (nn + ng + 2 >= arr_cap) {
+                arr_cap = (nn + ng + 16) * 2;
+                arr = (SvpNote *)realloc(arr, (size_t)arr_cap * sizeof(SvpNote));
+                if (!arr) { free(refs); return -1; }
+            }
+            if (gsrc && ng > 0 && dur > SV_COL16_BLICKS / 4) {
+                int64_t steal = (gsrc->grace_kind == TYMP_GRACE_APPOGGIATURA)
+                                ? (dur / 2)
+                                : ((SV_COL16_BLICKS / 2) * (int64_t)ng);
+                int64_t max_steal = (gsrc->grace_kind == TYMP_GRACE_APPOGGIATURA)
+                                    ? (dur / 2)
+                                    : ((dur * 35) / 100);
+                if (steal > max_steal) steal = max_steal;
+                int64_t each = steal / (int64_t)ng;
+                if (each > 0 && dur - each * (int64_t)ng > 0) {
+                    int64_t total_g = each * (int64_t)ng;
+                    if (gsrc->grace_kind == TYMP_GRACE_AFTER) {
+                        sn.duration = dur - total_g;
+                        arr[nn++] = sn;
+                        int64_t go = sn.onset + sn.duration;
+                        for (int gi2 = 0; gi2 < ng; gi2++) {
+                            const GraceNote *gn = &gsrc->graces[gi2];
+                            SvpNote gs; memset(&gs, 0, sizeof(gs));
+                            gs.onset = go;
+                            gs.duration = each;
+                            gs.pitch = step_to_midi(gn->step ? gn->step : 'C', gn->alter, gn->octave);
+                            strcpy(gs.lyrics, "-");
+                            gs.is_extend = 1;
+                            gs.seq = sn.seq;
+                            gs.src_col = sn.src_col;
+                            arr[nn++] = gs;
+                            go += each;
+                        }
+                    } else {
+                        /* 前倚音承接歌词起音，主音与后续倚音使用 '-' 连唱实现自然滑音 */
+                        int64_t go = onset;
+                        for (int gi2 = 0; gi2 < ng; gi2++) {
+                            const GraceNote *gn = &gsrc->graces[gi2];
+                            SvpNote gs; memset(&gs, 0, sizeof(gs));
+                            gs.onset = go;
+                            gs.duration = each;
+                            gs.pitch = step_to_midi(gn->step ? gn->step : 'C', gn->alter, gn->octave);
+                            if (gi2 == 0) {
+                                strncpy(gs.lyrics, sn.lyrics, sizeof(gs.lyrics) - 1);
+                                strncpy(gs.phonemes, sn.phonemes, sizeof(gs.phonemes) - 1);
+                                strncpy(gs.ruby, sn.ruby, sizeof(gs.ruby) - 1);
+                                gs.is_extend = sn.is_extend;
+                            } else {
+                                strcpy(gs.lyrics, "-");
+                                gs.is_extend = 1;
+                            }
+                            gs.seq = sn.seq;
+                            gs.src_col = sn.src_col;
+                            arr[nn++] = gs;
+                            go += each;
+                        }
+                        sn.onset = onset + total_g;
+                        sn.duration = dur - total_g;
+                        strcpy(sn.lyrics, "-");
+                        sn.phonemes[0] = '\0';
+                        sn.ruby[0] = '\0';
+                        sn.is_extend = 1;
+                        arr[nn++] = sn;
+                    }
+                } else {
+                    arr[nn++] = sn;
+                }
+            } else {
+                arr[nn++] = sn;
+            }
         }
         i = j;
     }
@@ -984,6 +1087,14 @@ int tymp_export_svp_view(const TympParsedView *view, const SvpExportOpts *opts_i
                 fprintf(out, "{\"onset\":%" PRId64 ",\"duration\":%" PRId64 ",\"pitch\":%d,\"lyrics\":",
                         sn->onset, sn->duration, sn->pitch);
                 tymp_write_json_str(out, sn->lyrics);
+                if (sn->phonemes[0]) {
+                    fputs(",\"phonemes\":", out);
+                    tymp_write_json_str(out, sn->phonemes);
+                }
+                if (sn->ruby[0]) {
+                    fputs(",\"ruby\":", out);
+                    tymp_write_json_str(out, sn->ruby);
+                }
                 fputc('}', out);
             }
             fputs("]}", out);
@@ -1053,7 +1164,9 @@ int tymp_export_svp_view(const TympParsedView *view, const SvpExportOpts *opts_i
                              "\"onset\":%" PRId64 ",\"duration\":%" PRId64 ",\"lyrics\":",
                         sn->uuid, sn->onset, sn->duration);
                 tymp_write_json_str(out, sn->lyrics);
-                fprintf(out, ",\"phonemes\":\"\",\"accent\":\"\",\"pitch\":%d,\"detune\":0,"
+                fputs(",\"phonemes\":", out);
+                tymp_write_json_str(out, sn->phonemes);
+                fprintf(out, ",\"accent\":\"\",\"pitch\":%d,\"detune\":0,"
                              "\"attributes\":{\"evenSyllableDuration\":true,\"muted\":false},"
                              "\"takes\":{\"activeTakeId\":0,\"takes\":[{\"id\":0,\"seedDuration\":0,"
                              "\"seedPitch\":0,\"seedTimbre\":0,\"liked\":false}]}}",

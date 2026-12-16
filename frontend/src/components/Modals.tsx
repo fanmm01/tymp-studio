@@ -38,6 +38,7 @@ import { AppUpdateModal } from './AppUpdateModal';
 import { MarkdownView } from './MarkdownView';
 import { ServerPairModal } from './ServerPairModal';
 import { ThemeModal } from './ThemeSwitcher';
+import { VocalSynthModal } from './VocalSynthModal';
 import { defaults, describeKey, keyLabels, keyNames, scopes, type EditKey, type GridKeys } from '../editor/gridKeys';
 import { useStudioStore } from '../store/studioStore';
 
@@ -645,11 +646,46 @@ const NewScoreModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
       </div>
       <div className="grid-3">
         <div className="field">
-          <label>调号 Key</label>
+          <label>调号 Key（降调支持 bA / Ab / -A）</label>
           <select value={key} onChange={(e) => setKey(e.target.value)}>
-            {['C', 'G', 'D', 'A', 'E', 'F', 'bB', 'bE', 'bA', 'Am', 'Em', 'Bm', '#Fm', 'Dm', 'Gm', 'Cm'].map((k) => (
-              <option key={k} value={k}>{k}</option>
-            ))}
+            <optgroup label="大调 Major (12)">
+              {[
+                ['C', 'C 大调 (0)'],
+                ['G', 'G 大调 (1♯)'],
+                ['D', 'D 大调 (2♯)'],
+                ['A', 'A 大调 (3♯)'],
+                ['E', 'E 大调 (4♯)'],
+                ['B', 'B 大调 (5♯)'],
+                ['#F', '♯F 大调 (6♯)'],
+                ['F', 'F 大调 (1♭)'],
+                ['bB', '♭B 大调 (2♭)'],
+                ['bE', '♭E 大调 (3♭)'],
+                ['bA', '♭A 大调 (4♭ · bA / Ab)'],
+                ['bD', '♭D 大调 (5♭ · bD / Db)'],
+                ['bG', '♭G 大调 (6♭ · bG / Gb)'],
+              ].map(([val, lbl]) => (
+                <option key={val} value={val}>{lbl}</option>
+              ))}
+            </optgroup>
+            <optgroup label="小调 Minor (12)">
+              {[
+                ['Am', 'a 小调 (0)'],
+                ['Em', 'e 小调 (1♯)'],
+                ['Bm', 'b 小调 (2♯)'],
+                ['#Fm', '♯f 小调 (3♯)'],
+                ['#Cm', '♯c 小调 (4♯)'],
+                ['#Gm', '♯g 小调 (5♯)'],
+                ['#Dm', '♯d 小调 (6♯)'],
+                ['Dm', 'd 小调 (1♭)'],
+                ['Gm', 'g 小调 (2♭)'],
+                ['Cm', 'c 小调 (3♭)'],
+                ['Fm', 'f 小调 (4♭)'],
+                ['bBm', '♭b 小调 (5♭)'],
+                ['bEm', '♭e 小调 (6♭)'],
+              ].map(([val, lbl]) => (
+                <option key={val} value={val}>{lbl}</option>
+              ))}
+            </optgroup>
           </select>
         </div>
         <div className="field">
@@ -957,6 +993,10 @@ const Sv2PushModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
 
   const [instances, setInstances] = useState<Sv2Instance[]>([]);
   const [bridgeDir, setBridgeDir] = useState('');
+  const [bridgeInput, setBridgeInput] = useState('');
+  const [hiddenStale, setHiddenStale] = useState(0);
+  const [processRunning, setProcessRunning] = useState(false);
+  const [processCount, setProcessCount] = useState(0);
   const [selectedId, setSelectedId] = useState('');
   const [fileGuardKey, setFileGuardKey] = useState('');
   const [plan, setPlan] = useState<Sv2PushPlan | null>(null);
@@ -968,17 +1008,43 @@ const Sv2PushModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
 
+  const applyScanResult = (res: {
+    instances?: Sv2Instance[];
+    bridgeDir?: string;
+    hiddenStale?: number;
+    processRunning?: boolean;
+    processCount?: number;
+  }) => {
+    const list = res.instances ?? [];
+    setInstances(list);
+    setBridgeDir(res.bridgeDir || '');
+    setBridgeInput(res.bridgeDir || '');
+    setHiddenStale(res.hiddenStale ?? 0);
+    setProcessRunning(Boolean(res.processRunning));
+    setProcessCount(res.processCount ?? 0);
+    const first = list.find((x) => x.online) ?? list[0];
+    if (first && (!selectedId || !list.some((x) => x.instanceId === selectedId))) {
+      setSelectedId(first.instanceId);
+      setFileGuardKey((first.projectFile || '').split(/[/\\]/).pop() || '');
+    }
+  };
+
   const scan = async () => {
     setErr('');
     try {
       const res = await api.sv2Instances();
-      setInstances(res.instances ?? []);
-      setBridgeDir(res.bridgeDir);
-      const first = (res.instances ?? []).find((x) => x.online);
-      if (first && !selectedId) {
-        setSelectedId(first.instanceId);
-        setFileGuardKey(first.projectFile.split(/[/\\]/).pop() || '');
-      }
+      applyScanResult(res);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const updateBridgeDir = async () => {
+    setErr('');
+    try {
+      const res = await api.sv2SetBridgeDir(bridgeInput.trim());
+      applyScanResult(res);
+      showToast('已更新 SV2 桥梁目录并重新扫描', 'success');
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     }
@@ -1045,27 +1111,49 @@ const Sv2PushModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
       <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
         使用纯 C99 <code>tymp2svp.exe --emit-payload-json</code> 计算音符与精确 blicks；通过 <code>sv2-realtime-bridge</code> v2.0 推送，<strong>严格保留目标轨道原有声库与音色参数</strong>，并注入 Lua 文件名守卫防止写错多开窗口。
       </div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <span style={{ fontSize: 11, color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>
-          Bridge: {bridgeDir || '未检测到'}
-        </span>
-        <button className="btn btn-sm btn-ghost-border" onClick={() => void scan()}>
-          <RefreshCw size={11} /> 扫描在线实例
-        </button>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+          <span style={{ fontSize: 11, color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+            Bridge: {bridgeDir || '未检测到'}
+            {hiddenStale > 0 ? `（已折叠 ${hiddenStale} 条历史离线心跳）` : ''}
+          </span>
+          <button className="btn btn-sm btn-ghost-border" onClick={() => void scan()}>
+            <RefreshCw size={11} /> 扫描在线实例
+          </button>
+        </div>
+        {isWailsDesktop() && (
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+            <input
+              value={bridgeInput}
+              onChange={(e) => setBridgeInput(e.target.value)}
+              placeholder="默认 %USERPROFILE%\.sv2-bridge"
+              style={{ flex: 1, fontSize: 11, fontFamily: 'var(--font-mono)' }}
+            />
+            <button className="btn btn-sm btn-ghost-border" onClick={() => void updateBridgeDir()}>
+              应用目录
+            </button>
+          </div>
+        )}
       </div>
 
       {instances.length === 0 ? (
         <div style={{ padding: 12, borderRadius: 7, background: 'var(--bg-panel-alt)', fontSize: 12, color: 'var(--text-muted)' }}>
-          当前未发现在线 SV2 实例。如需离线交付，请使用「导出 → Synthesizer V 2 (.svp)」。
+          {processRunning ? (
+            <>
+              已检测到 <strong>{processCount}</strong> 个 <code>Synthesizer V Studio 2</code> 进程正在运行，但未收到桥梁心跳。请在 SV2 菜单「脚本 → SV2 Realtime Bridge」开启监听并确保心跳目录与上方一致。
+            </>
+          ) : (
+            <>当前未发现在线 SV2 实例。如需离线交付，请使用「导出 → Synthesizer V 2 (.svp)」。</>
+          )}
         </div>
       ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 220, overflowY: 'auto' }}>
           {instances.map((ins) => (
             <div
               key={ins.instanceId}
               onClick={() => {
                 setSelectedId(ins.instanceId);
-                setFileGuardKey(ins.projectFile.split(/[/\\]/).pop() || '');
+                setFileGuardKey((ins.projectFile || '').split(/[/\\]/).pop() || '');
                 setPlan(null);
               }}
               style={{
@@ -1076,13 +1164,19 @@ const Sv2PushModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
                 background: selectedId === ins.instanceId ? 'var(--accent-soft)' : 'var(--bg-panel-alt)',
               }}
             >
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700, fontSize: 12 }}>
-                <span>{ins.label || ins.instanceId}</span>
-                <span className={`badge ${ins.online ? 'badge-success' : 'badge-danger'}`}>
-                  {ins.online ? 'ONLINE' : 'OFFLINE'}
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontWeight: 700, fontSize: 12, gap: 6 }}>
+                <span>
+                  {ins.label || ins.instanceId}
+                  {ins.hostVersion ? <span style={{ fontWeight: 400, fontSize: 10.5, color: 'var(--text-muted)', marginLeft: 6 }}>SV2 {ins.hostVersion}</span> : null}
+                </span>
+                <span style={{ display: 'flex', gap: 4 }}>
+                  {ins.online && !ins.allowEval && <span className="badge badge-warn">未启用 allow_eval</span>}
+                  <span className={`badge ${ins.online ? 'badge-success' : 'badge-danger'}`}>
+                    {ins.online ? 'ONLINE' : (ins.enabled === false ? 'PAUSED' : 'OFFLINE')}
+                  </span>
                 </span>
               </div>
-              <div style={{ fontSize: 11, color: 'var(--text-secondary)', fontFamily: 'var(--font-mono)' }}>
+              <div style={{ fontSize: 11, color: 'var(--text-secondary)', fontFamily: 'var(--font-mono)', wordBreak: 'break-all' }}>
                 {ins.projectFile || '(未保存工程)'}
               </div>
             </div>
@@ -1528,8 +1622,16 @@ const CommandPalette: React.FC<{ onClose: () => void }> = ({ onClose }) => {
       { label: '切换全局统一八度标尺', kbd: '', run: () => st.toggleGlobalOctaveLock() },
       { label: '显示/隐藏展开标记虚影音符', kbd: '', run: () => st.toggleGhostNotes() },
       { label: '保存当前乐谱（无损 .tymp）', kbd: 'Ctrl+S', run: () => void st.saveCurrentFile('manual') },
+      ...(isWailsDesktop()
+        ? [
+            { label: '直接打开本地任意 .tymp 文件（原地编辑）', kbd: 'Ctrl+O', run: () => void st.openExternalTympDesktop() },
+            { label: '另存为本地 .tymp 文件...', kbd: 'Ctrl+Shift+S', run: () => void st.saveAsExternalTympDesktop() },
+            { label: '切换桌面工作区文件夹', kbd: '', run: () => void st.switchWorkspaceDesktop() },
+          ]
+        : []),
       { label: '导出中心 (C99 .svp / MusicXML / PDF / 简谱 / MIDI)', kbd: '', run: () => st.setModal('export') },
       { label: '推送主唱至 Synthesizer V 2 (SV2 Bridge)', kbd: '', run: () => st.setModal('sv2-push') },
+      { label: '开源歌声合成试听与声库管理 (DiffSinger / 离线共振峰)', kbd: '', run: () => st.setModal('vocal-synth') },
       { label: '新建 .tymp 乐谱向导', kbd: '', run: () => st.setModal('new-score') },
       { label: '新增声部 / 段落 (tympTools)', kbd: '', run: () => st.setModal('add-track') },
       { label: '重排拍号与标尺 (tympTools remeter)', kbd: '', run: () => st.setModal('remeter') },
@@ -2186,6 +2288,7 @@ export const StudioModals: React.FC = () => {
       {modal === 'desktop-cloud' && <DesktopCloudSyncModal onClose={close} />}
       {modal === 'theme' && <ThemeModal onClose={close} />}
       {modal === 'app-update' && <AppUpdateModal onClose={close} />}
+      {modal === 'vocal-synth' && <VocalSynthModal onClose={close} />}
       {activeArtifact && <PlanArtifactModal />}
       {unsavedPrompt && <UnsavedGuardModal />}
       {saveConflict && <SaveConflictModal />}

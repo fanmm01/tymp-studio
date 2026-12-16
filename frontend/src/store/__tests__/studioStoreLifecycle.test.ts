@@ -78,6 +78,19 @@ vi.mock('../../api/client', () => ({
     aiRollbackTurn: vi.fn(),
     redeemInvite: vi.fn(),
   },
+  desktopExternal: {
+    listRecent: vi.fn().mockResolvedValue([]),
+    getInitialExternalFile: vi.fn().mockResolvedValue(null),
+    pickOpenTymp: vi.fn().mockResolvedValue(null),
+    pickSaveAsTymp: vi.fn().mockResolvedValue(null),
+  },
+  svsApi: {
+    status: vi.fn().mockResolvedValue({ available: false, singers: [], presets: [] }),
+    installPreset: vi.fn(),
+    importZip: vi.fn(),
+    deleteSinger: vi.fn(),
+    renderPhrase: vi.fn(),
+  },
   isWailsDesktop: () => !mockApi.remote,
   engineController: {
     getMode: () => 'remote',
@@ -95,6 +108,8 @@ vi.mock('../../audio/AudioEngine', () => ({
     setLoop: vi.fn(),
     setMetronome: vi.fn(),
     setMixer: vi.fn(),
+    setVocalConfig: vi.fn(),
+    setSvsFetcher: vi.fn(),
     auditionNote: vi.fn(),
     auditionChord: vi.fn(),
   },

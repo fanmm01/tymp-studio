@@ -33,8 +33,12 @@ import type {
   DesktopCloudSingleResult,
   DesktopCloudStatus,
   DesktopCloudSummary,
+  ExternalFileEntry,
   FileReadResult,
   PatchProposal,
+  SvsPhraseNote,
+  SvsStatus,
+  SvsVoicebankInfo,
   TurnRecord,
 } from './types';
 
@@ -53,6 +57,9 @@ declare global {
           PickImportFile: () => Promise<string>;
           PickAndImportFile: (parts: string) => Promise<{ file: FileReadResult; log: string } | null>;
           PickWorkspaceDir: () => Promise<string>;
+          PickOpenExternalTymp?: () => Promise<FileReadResult | null>;
+          PickSaveAsExternalTymp?: (defaultName: string, content: string) => Promise<FileReadResult | null>;
+          GetInitialExternalFile?: () => Promise<FileReadResult | null>;
           SaveExportDialog: (defName: string) => Promise<string>;
           SaveExportFile: (defName: string, reqJSON: string, content: string) => Promise<string>;
         };
@@ -444,6 +451,7 @@ export const api = {
   importUpload: (file: File, targetPath = '', parts = '') => activeBackend().importUpload(file, targetPath, parts),
 
   sv2Instances: () => activeBackend().sv2Instances(),
+  sv2SetBridgeDir: (dir: string) => activeBackend().sv2SetBridgeDir ? activeBackend().sv2SetBridgeDir!(dir) : Promise.reject(new Error('仅桌面端支持设置 SV2 桥梁目录')),
   sv2Prepare: (body: Parameters<StudioBackend['sv2Prepare']>[0]) => activeBackend().sv2Prepare(body),
   sv2Confirm: (confirmToken: string) => activeBackend().sv2Confirm(confirmToken),
 
@@ -715,5 +723,146 @@ export const desktopWindow = {
     await cloudJSON<{ ok: boolean }>('/api/v1/desktop/confirm-close', {
       method: 'POST',
     });
+  },
+};
+
+/** Desktop-only arbitrary `.tymp` in-place open/save-as helpers (never available on Web server). */
+export const desktopExternal = {
+  async listRecent(): Promise<ExternalFileEntry[]> {
+    if (!isWailsDesktopEnv()) return [];
+    try {
+      const r = await cloudJSON<{ files?: ExternalFileEntry[] }>('/api/v1/external/recent');
+      return Array.isArray(r.files) ? r.files : [];
+    } catch {
+      return [];
+    }
+  },
+  async pickOpenTymp(): Promise<FileReadResult | null> {
+    const fn = window.go?.main?.DesktopApp?.PickOpenExternalTymp;
+    if (!fn) throw new Error('当前版本桌面宿主未提供外部 .tymp 打开能力');
+    return fn();
+  },
+  async pickSaveAsTymp(defaultName: string, content: string): Promise<FileReadResult | null> {
+    const fn = window.go?.main?.DesktopApp?.PickSaveAsExternalTymp;
+    if (!fn) throw new Error('当前版本桌面宿主未提供另存为 .tymp 能力');
+    return fn(defaultName, content);
+  },
+  async getInitialExternalFile(): Promise<FileReadResult | null> {
+    const fn = window.go?.main?.DesktopApp?.GetInitialExternalFile;
+    if (!fn) return null;
+    try {
+      return await fn();
+    } catch {
+      return null;
+    }
+  },
+};
+
+/** Open-source DiffSinger ONNX Singing Voice Synthesis API (works on Desktop local host & paired remote servers). */
+export const svsApi = {
+  async fetchBase(): Promise<{ baseUrl: string; headers: Record<string, string> }> {
+    if (isWailsDesktopEnv()) {
+      const cfg = await resolveDesktopConfig();
+      const headers: Record<string, string> = {};
+      if (cfg.token) headers['X-Tymp-Desktop-Token'] = cfg.token;
+      return { baseUrl: cfg.baseUrl, headers };
+    }
+    const prof = settings.profiles.find((p) => p.id === settings.activeServerId) ?? null;
+    const tok = prof ? await readEffectiveToken(prof.id) : '';
+    const headers: Record<string, string> = {};
+    if (tok) headers['Authorization'] = `Bearer ${tok}`;
+    return { baseUrl: prof?.url ? normalizeServerUrl(prof.url) : '', headers };
+  },
+  async status(refresh = false): Promise<SvsStatus> {
+    if (!isWailsDesktopEnv() && settings.mode === 'offline') {
+      return {
+        available: false,
+        hasOnnxRuntime: false,
+        hasPyPinyin: false,
+        workerLoaded: false,
+        voicebanks: [],
+        cacheCount: 0,
+        cacheBytes: 0,
+        maxCacheBytes: 512 * 1024 * 1024,
+        runtimeHint: '当前为纯离线模式：可使用零下载内置「离线人声共振峰合成器」，或连接桌面/自托管服务端启用 DiffSinger 神经声库。',
+      };
+    }
+    const { baseUrl, headers } = await this.fetchBase();
+    const res = await fetch(`${baseUrl}/api/v1/svs/status${refresh ? '?refresh=1' : ''}`, {
+      credentials: 'include',
+      headers,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return (await res.json()) as SvsStatus;
+  },
+  async installPreset(presetId: string): Promise<{ ok: boolean; started?: boolean }> {
+    const { baseUrl, headers } = await this.fetchBase();
+    const res = await fetch(`${baseUrl}/api/v1/svs/voicebanks/install`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ presetId }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+    return data as { ok: boolean; started?: boolean };
+  },
+  async importZip(file: File): Promise<{ ok: boolean; voicebank: SvsVoicebankInfo }> {
+    const { baseUrl, headers } = await this.fetchBase();
+    const fd = new FormData();
+    fd.append('file', file);
+    const res = await fetch(`${baseUrl}/api/v1/svs/voicebanks/install`, {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: fd,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+    return data as { ok: boolean; voicebank: SvsVoicebankInfo };
+  },
+  async deleteVoicebank(id: string): Promise<void> {
+    const { baseUrl, headers } = await this.fetchBase();
+    const res = await fetch(`${baseUrl}/api/v1/svs/voicebanks?id=${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      credentials: 'include',
+      headers,
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+    }
+  },
+  async clearCache(): Promise<void> {
+    const { baseUrl, headers } = await this.fetchBase();
+    const res = await fetch(`${baseUrl}/api/v1/svs/cache/clear`, {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  },
+  async renderPhrase(req: {
+    voicebankId: string;
+    lang?: string;
+    notes: SvsPhraseNote[];
+  }): Promise<{ wav: ArrayBuffer; cacheHit: boolean; singer: string }> {
+    const { baseUrl, headers } = await this.fetchBase();
+    const res = await fetch(`${baseUrl}/api/v1/svs/render-phrase`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+    }
+    const wav = await res.arrayBuffer();
+    return {
+      wav,
+      cacheHit: res.headers.get('X-Tymp-SVS-Cache') === 'hit',
+      singer: res.headers.get('X-Tymp-SVS-Singer') || req.voicebankId,
+    };
   },
 };

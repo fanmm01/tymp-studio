@@ -71,6 +71,17 @@ type SparseLyricDraft struct {
 	Text      string `json:"text"`
 }
 
+// LyricPronunciation stores optional sidecar pronunciation/ruby overrides for a note slot
+// (v1.5.0 Pillar 2c compatibility alongside inline `字[读音]` syntax).
+type LyricPronunciation struct {
+	VoiceLine int    `json:"voiceLine"`
+	Slot      int    `json:"slot"`
+	Col       int    `json:"col"`
+	LyricText string `json:"lyricText"`
+	Ruby      string `json:"ruby"`
+	Lang      string `json:"lang,omitempty"`
+}
+
 type AIToolError struct {
 	ToolName string `json:"toolName"`
 	Error    string `json:"error"`
@@ -131,6 +142,9 @@ type ProjectMeta struct {
 	Sv2InstanceID          string                  `json:"sv2InstanceId,omitempty"`
 	Sv2ProjectFilter       string                  `json:"sv2ProjectFilter,omitempty"`
 	LyricDrafts            []SparseLyricDraft      `json:"lyricDrafts,omitempty"`
+	LyricPronunciations    []LyricPronunciation    `json:"lyricPronunciations,omitempty"`
+	VocalEngineByVoice     map[string]string       `json:"vocalEngineByVoice,omitempty"`
+	VocalSingerByVoice     map[string]string       `json:"vocalSingerByVoice,omitempty"`
 	CustomKeymap           map[string]string       `json:"customKeymap,omitempty"`
 }
 

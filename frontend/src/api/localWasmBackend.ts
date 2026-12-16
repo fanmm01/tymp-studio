@@ -201,10 +201,11 @@ export class LocalWasmBackend implements StudioBackend {
   }
 
   public async systemInfo(): Promise<SystemInfo> {
+    const saf = await localWorkspace.initSafWorkspace();
     return {
       version: APP_BUNDLE_VERSION,
       mode: 'web',
-      workspaceRoot: 'local://TympStudio',
+      workspaceRoot: saf ? `saf://${saf.displayName}` : 'local://TympStudio',
       authEnabled: false,
       allowAiFullAccess: false,
       capabilities: {

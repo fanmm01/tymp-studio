@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { isWailsDesktop } from '../api/client';
 import type { AstNote, AstResponse, AstVoice, SparseLyricDraft } from '../api/types';
 import { audioEngine, computeVoiceNoteSpans, formatTempoNumber, getActiveTempoInfoAt, type NoteTickSpan } from '../audio/AudioEngine';
+import { ALL_MAJOR_KEYS, ALL_MINOR_KEYS, formatKeyFromSeg, getActiveKeyAtCol } from '../audio/tempoMap';
 import { buildRowTextEditTx, findTokenSpanAtCol } from '../editor/rowTextEdit';
 import { AutocompletePopup } from '../components/AutocompletePopup';
 import { LyricPill, type LyricPillState } from '../components/LyricPill';
@@ -13,6 +14,7 @@ import {
   buildBatchAuxInsertTx,
   buildBatchAuxPopTx,
   buildEnsureBelowAuxRowTx,
+  buildHoistOrnamentTx,
   buildInsertAuxRowTx,
   buildMultiRowPasteBundleTx,
   buildPasteVoiceBundleTx,
@@ -23,6 +25,7 @@ import {
   isAuxSym,
   isBareBelowAuxLine,
   noteSourceCol,
+  parseGraceCaptureInput,
   resolveEditSuffixTargetCol,
   naturalTarget,
   type AuxSym,
@@ -48,6 +51,7 @@ import { buildNoteInputTx } from '../editor/deleteTransaction';
 import { gridEdit, isPlayKey, type EditKey } from '../editor/gridKeys';
 import { naturalize } from '../editor/auxTransaction';
 import {
+  buildLineRefShiftOps,
   detectHeadWidth,
   musicOfLine,
   splitDocLines,
@@ -55,6 +59,11 @@ import {
   type DocOp,
   type Transaction,
 } from '../editor/documentModel';
+import {
+  buildLyricScrollAnchors,
+  computeAlignedCanvasScrollX,
+  computeAlignedInputScrollLeft,
+} from '../editor/lyricScrollSync';
 import {
   inspectInlineLyricDraft,
   mapClickToLyricOffset,
@@ -76,7 +85,7 @@ import { getCompletions, type CompletionItem } from '../intellisense/providers';
 import { getVisualViewportBounds, shouldUseTouchUi, useViewportMode } from '../hooks/useViewportMode';
 import { hapticTap } from '../platform/mobileBridge';
 import { useStudioStore } from '../store/studioStore';
-import { registerGridActionHandler, type GridAction } from './gridActionBus';
+import { registerGridActionHandler, registerLyricActionHandler, type GridAction, type LyricAction } from './gridActionBus';
 import {
   stepMomentum,
   TouchGestureController,
@@ -103,6 +112,7 @@ const RULER_H = 30;
 const WORK_H = 26;
 const CHORD_H = 26;
 const HEAD_H = 23;
+const COMMENT_H = 21;
 const AUX_ROW_H = 18;
 const LYRIC_H = 24;
 const OCT_BAND_H = 24;
@@ -123,7 +133,7 @@ function normalizeFullWidth(ch: string): string {
 }
 
 interface LayoutStrip {
-  kind: 'work_banner' | 'group_head' | 'chord' | 'voice';
+  kind: 'work_banner' | 'group_head' | 'chord' | 'comment' | 'voice';
   line: number; // 1-based physical line (for voice: voice.line)
   groupIdx: number;
   workIdx: number;
@@ -242,6 +252,8 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
   const auxMode = useStudioStore((s) => s.auxMode);
   const shiftTabPreset = useStudioStore((s) => s.shiftTabPreset);
   const lyricGapStrategy = useStudioStore((s) => s.lyricGapStrategy);
+  const showLyricRuby = useStudioStore((s) => s.showLyricRuby);
+  const lyricPronunciations = useStudioStore((s) => s.meta.lyricPronunciations ?? []);
   const globalOctaveLock = useStudioStore((s) => s.globalOctaveLock);
   const showGhostNotes = useStudioStore((s) => s.showGhostNotes);
   const typingAudition = useStudioStore((s) => s.typingAudition);
@@ -276,6 +288,8 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
   const setClipboardBundle = useStudioStore((s) => s.setClipboardBundle);
   const updateLyricDrafts = useStudioStore((s) => s.updateLyricDrafts);
   const setLyricGapStrategy = useStudioStore((s) => s.setLyricGapStrategy);
+  const setLyricEditSession = useStudioStore((s) => s.setLyricEditSession);
+  const setLyricPronunciation = useStudioStore((s) => s.setLyricPronunciation);
   const seekPlay = useStudioStore((s) => s.seekPlay);
   const togglePlay = useStudioStore((s) => s.togglePlay);
   const setLoopRange = useStudioStore((s) => s.setLoopRange);
@@ -316,6 +330,8 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
   const [scrollY, setScrollY] = useState(0);
   const [hoverInfo, setHoverInfo] = useState<{ voiceLine: number; lyricSlot: number; col: number } | null>(null);
   const [lyricPill, setLyricPill] = useState<LyricPillState | null>(null);
+  const lyricPillRef = useRef<LyricPillState | null>(null);
+  lyricPillRef.current = lyricPill;
   const [inlineLyric, setInlineLyric] = useState<InlineLyricState | null>(null);
   const inlineLyricRef = useRef<InlineLyricState | null>(null);
   inlineLyricRef.current = inlineLyric;
@@ -323,9 +339,14 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
   const inlineLyricComposingRef = useRef(false);
   const inlineLyricCommittingRef = useRef(false);
   const inlineLyricSeqRef = useRef(0);
+  const lyricSyncSourceRef = useRef<'none' | 'canvas' | 'input'>('none');
+  const lyricSyncTimerRef = useRef<number | null>(null);
+  const lyricMeasureCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const [acState, setAcState] = useState<{ items: CompletionItem[]; idx: number; x: number; y: number } | null>(null);
   const [segPop, setSegPop] = useState<{ voiceLine: number; col: number; x: number; y: number; text: string } | null>(null);
   const [meterPop, setMeterPop] = useState<{ headLine: number; col: number; x: number; y: number; text: string } | null>(null);
+  const [keyPop, setKeyPop] = useState<{ headLine: number; col: number; x: number; y: number; custom: string } | null>(null);
+  const [graceCap, setGraceCap] = useState<{ voiceLine: number; targetCol: number; caretCol: number; body: string } | null>(null);
   const [textEditPop, setTextEditPop] = useState<{
     line: number;
     col: number;
@@ -450,6 +471,20 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         y += HEAD_H + (isCollapsed ? 6 : 2);
       }
       if (isCollapsed) continue;
+
+      // Comment rows belonging to this group
+      const commentRows = (ast.rows ?? []).filter((r) => r.groupIdx === g.index && r.role === 'comment');
+      for (const cmr of commentRows) {
+        strips.push({
+          kind: 'comment',
+          line: cmr.line,
+          groupIdx: g.index,
+          workIdx: g.work,
+          y,
+          h: COMMENT_H,
+        });
+        y += COMMENT_H + 2;
+      }
 
       // Chord rows in this group
       const chordRows = (ast.rows ?? []).filter((r) => r.groupIdx === g.index && r.role === 'chord');
@@ -745,6 +780,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
       const lyrMusic = lyrLine > 0 ? musicOfLine(docLines, lyrLine) : '';
       const existingToks = tokenizeLyricLine(lyrMusic).tokens;
       const draft = lyricDrafts.find((d) => d.voiceLine === voice.line && d.slot === note.lyricSlot);
+      const sidecarRuby = lyricPronunciations.find((p) => p.voiceLine === voice.line && p.slot === note.lyricSlot)?.ruby;
       const targetCol = noteSourceCol(note) >= 0 ? noteSourceCol(note) : note.col;
       const pos = getCaretScreenPos(voice.line, targetCol, true);
       setLyricPill({
@@ -752,13 +788,14 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         targetSlot: note.lyricSlot,
         targetCol,
         initialText: seedText !== undefined ? seedText : (draft?.text ?? note.lyric ?? ''),
+        initialRuby: note.lyricRuby || sidecarRuby || '',
         x: pos.x,
         y: pos.y,
         hasLeadingGap: existingToks.length === 0 && note.lyricSlot > 0,
         isDraft: Boolean(draft),
       });
     },
-    [docLines, getCaretScreenPos, lyricDrafts, showToast]
+    [docLines, getCaretScreenPos, lyricDrafts, lyricPronunciations, showToast]
   );
 
   // Trigger autocomplete at current caret
@@ -1016,6 +1053,23 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           ctx.fillStyle = accent;
           ctx.fillRect(cx, sy + 1, 2, s.h - 2);
         }
+        continue;
+      }
+
+      if (s.kind === 'comment') {
+        ctx.fillStyle = theme === 'dark' ? 'rgba(16, 185, 129, 0.08)' : 'rgba(5, 150, 105, 0.07)';
+        ctx.fillRect(GUTTER_W, sy, viewW, s.h);
+        ctx.strokeStyle = borderSub;
+        ctx.beginPath();
+        ctx.moveTo(GUTTER_W, sy + s.h);
+        ctx.lineTo(W, sy + s.h);
+        ctx.stroke();
+        const rawLine = (docLines[s.line - 1] ?? '').trim();
+        ctx.fillStyle = theme === 'dark' ? '#6ee7b7' : '#047857';
+        ctx.font = `italic 11px ${fontMono}`;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(rawLine || '// 注释', GUTTER_W + 10, sy + s.h * 0.5);
         continue;
       }
 
@@ -1567,6 +1621,62 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           ctx.quadraticCurveTo(nx + nw + 6, ny - pillH * 0.5 - 8, nx + nw + 12, ny - pillH * 0.5);
           ctx.stroke();
         }
+        // v1.5.0 Grace notes (slashed acciaccatura / appoggiatura / after-grace) with miniature slur
+        if (n.graces && n.graces.length > 0 && !n.isRest) {
+          const isPost = n.graceKind === 'after';
+          const gLabel = n.graces.map((g) => String(g.degree || 1)).join('');
+          const gx = isPost ? nx + nw + 8 : nx - 9;
+          const gy = ny - pillH * 0.5 - 4;
+          ctx.font = `700 9px ${fontMono}`;
+          ctx.fillStyle = modeAux;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(gLabel, gx, gy);
+          if (n.graceKind === 'acciaccatura') {
+            ctx.strokeStyle = modeAux;
+            ctx.lineWidth = 0.9;
+            ctx.beginPath();
+            ctx.moveTo(gx - 5, gy + 3);
+            ctx.lineTo(gx + 5, gy - 4);
+            ctx.stroke();
+          }
+          ctx.strokeStyle = modeAux;
+          ctx.lineWidth = 0.85;
+          ctx.beginPath();
+          if (isPost) {
+            ctx.moveTo(nx + nw - 1, ny - 2);
+            ctx.quadraticCurveTo(nx + nw + 4, gy + 5, gx, gy + 4);
+          } else {
+            ctx.moveTo(gx, gy + 4);
+            ctx.quadraticCurveTo(gx + 5, gy + 7, nx + 1, ny - 2);
+          }
+          ctx.stroke();
+        }
+        // v1.5.0 Ornaments & articulations badge above note pill
+        if (n.ornaments && n.ornaments.length > 0 && !n.isRest) {
+          const ornGlyphs: Record<string, string> = {
+            trill: n.trillAlter && n.trillAlter > 0 ? 'tr♯' : n.trillAlter && n.trillAlter < 0 ? 'tr♭' : 'tr',
+            mordent: '∿',
+            'inverted-mordent': '∿̵',
+            turn: '∽',
+            'inverted-turn': '∽̵',
+            arpeggio: '𝆃',
+            'arpeggio-down': '↓𝆃',
+            glissando: '〰',
+            staccato: '▼',
+            tenuto: '—',
+            accent: '>',
+            marcato: '^',
+          };
+          const ornTxt = n.ornaments.map((o) => ornGlyphs[o] || '').filter(Boolean).join(' ');
+          if (ornTxt) {
+            ctx.font = `italic 700 9.5px ${fontMono}`;
+            ctx.fillStyle = modeAux;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(ornTxt, nx + Math.min(nw, colWidth) * 0.5, ny - pillH * 0.5 - 6);
+          }
+        }
         ctx.restore();
       }
 
@@ -1755,6 +1865,10 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         for (const d of lyricDrafts) {
           if (d.voiceLine === v.line) vDrafts.set(d.slot, d);
         }
+        const vSidecarRuby = new Map<number, string>();
+        for (const pr of lyricPronunciations) {
+          if (pr.voiceLine === v.line && pr.ruby) vSidecarRuby.set(pr.slot, pr.ruby);
+        }
 
         ctx.font = `12px ${fontUi}`;
         ctx.textAlign = 'center';
@@ -1763,8 +1877,10 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         for (const n of v.notes) {
           if (n.lyricSlot < 0 || n.col < visStartCol - 6 || n.col > visEndCol + 4) continue;
           const draft = vDrafts.get(n.lyricSlot);
-          const txt = draft ? draft.text : n.lyric;
+          const rawTxt = draft ? draft.text : n.lyric;
+          const txt = rawTxt || (n.tieLyric ? '—' : '');
           if (!txt) continue;
+          const rubyTxt = showLyricRuby ? (n.lyricRuby || vSidecarRuby.get(n.lyricSlot) || '') : '';
           const headPos = noteHeadBySlot.get(n.lyricSlot);
           const lx = headPos ? headPos.x : GUTTER_W + n.col * colWidth - scrollX + colWidth * 0.5;
           const isHov = hoverInfo?.voiceLine === v.line && hoverInfo?.lyricSlot === n.lyricSlot;
@@ -1791,8 +1907,16 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
               ctx.fillStyle = 'rgba(99,102,241,0.22)';
               ctx.fill();
             }
-            ctx.fillStyle = txt === '-' ? txtMut : txtPri;
-            ctx.fillText(txt, lx, ly + LYRIC_H * 0.5 + 0.5);
+            if (rubyTxt) {
+              ctx.save();
+              ctx.font = `600 8.5px ${fontMono}`;
+              ctx.fillStyle = accent;
+              ctx.fillText(rubyTxt, lx, ly + 5.5);
+              ctx.restore();
+              ctx.font = `12px ${fontUi}`;
+            }
+            ctx.fillStyle = txt === '-' || (!rawTxt && n.tieLyric) ? txtMut : txtPri;
+            ctx.fillText(txt, lx, ly + (rubyTxt ? LYRIC_H * 0.68 : LYRIC_H * 0.5 + 0.5));
           }
 
           // Hover pairing Bezier arc linking lyric syllable <-> exact lyricSlot note!
@@ -1928,6 +2052,19 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
       if (rel < 0) continue;
       const gx = Math.floor(GUTTER_W + c * colWidth - scrollX) + 0.5;
       const isMeterChange = rSegIdx > 0 && c === segStart;
+      const prevSeg = rSegIdx > 0 ? rSegs[rSegIdx - 1] : undefined;
+      const isKeyChange = Boolean(
+        isMeterChange &&
+        curSeg &&
+        prevSeg &&
+        (curSeg.fifths !== prevSeg.fifths || Boolean(curSeg.isMinor) !== Boolean(prevSeg.isMinor))
+      );
+      const isMeterActuallyChanged = Boolean(
+        isMeterChange &&
+        curSeg &&
+        prevSeg &&
+        (curSeg.beats !== prevSeg.beats || curSeg.beatType !== prevSeg.beatType)
+      );
       if (isMeterChange || rel % mcols === 0) {
         const mb = colToMeasureBeat(ast, rulerWorkIdx, c);
         ctx.strokeStyle = isMeterChange ? modeAux : cBar;
@@ -1943,20 +2080,34 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
         ctx.fillText(mLabel, gx + 4, 15);
-        if (isMeterChange && curSeg) {
+        let badgeX = gx + 7 + ctx.measureText(mLabel).width;
+        if (isMeterActuallyChanged && curSeg) {
           const tsTxt = `${curSeg.beats}/${curSeg.beatType}`;
-          const mW = ctx.measureText(mLabel).width;
           ctx.font = `700 9.5px ${fontMono}`;
           const pillW = ctx.measureText(tsTxt).width + 8;
-          const px = gx + 7 + mW;
-          drawRoundedRect(ctx, px, 7, pillW, 15, 3.5);
+          drawRoundedRect(ctx, badgeX, 7, pillW, 15, 3.5);
           ctx.fillStyle = 'rgba(245, 158, 11, 0.22)';
           ctx.fill();
           ctx.strokeStyle = modeAux;
           ctx.lineWidth = 0.9;
           ctx.stroke();
           ctx.fillStyle = modeAux;
-          ctx.fillText(tsTxt, px + 4, 15);
+          ctx.fillText(tsTxt, badgeX + 4, 15);
+          badgeX += pillW + 4;
+        }
+        if (isKeyChange && curSeg) {
+          const kInfo = formatKeyFromSeg(curSeg);
+          const kTxt = kInfo.display;
+          ctx.font = `700 9.5px ${fontMono}`;
+          const pillW = ctx.measureText(kTxt).width + 8;
+          drawRoundedRect(ctx, badgeX, 7, pillW, 15, 3.5);
+          ctx.fillStyle = 'rgba(99, 102, 241, 0.22)';
+          ctx.fill();
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 0.9;
+          ctx.stroke();
+          ctx.fillStyle = accent;
+          ctx.fillText(kTxt, badgeX + 4, 15);
         }
       } else if (rel % beatCols === 0) {
         const beatNo = Math.floor((rel % mcols) / beatCols) + 1;
@@ -1975,22 +2126,38 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
       }
     }
 
-    // Direction markers (tempo / dynamic) along ruler top
+    // Direction markers (tempo / ramp / fermata) along ruler top
     for (const d of ast.directions ?? []) {
       if (d.work !== rulerWorkIdx) continue;
       if (d.col < visStartCol - 4 || d.col > visEndCol) continue;
-      if (d.kind === 'tempo' && d.tempo > 0) {
-        const dx = GUTTER_W + d.col * colWidth - scrollX;
-        const glyph = d.tempoUnit === 'dotted-quarter' ? '♩.' : '♩';
-        const disp = d.displayTempo && d.displayTempo > 0 ? d.displayTempo : d.tempo;
-        const label =
-          d.ratioFrom && d.ratioTo
-            ? `${d.text || `vs${d.ratioFrom}-${d.ratioTo}`}·${glyph}${formatTempoNumber(disp)}`
-            : `${glyph}=${formatTempoNumber(disp)}`;
+      const dx = GUTTER_W + d.col * colWidth - scrollX;
+      if (d.kind === 'fermata') {
         ctx.fillStyle = modeAux;
-        ctx.font = `700 9.5px ${fontMono}`;
+        ctx.font = `700 11px ${fontMono}`;
         ctx.textAlign = 'left';
-        ctx.fillText(label, dx + 28, 15);
+        ctx.fillText('𝄐', dx + 2, 15);
+      } else if (d.kind === 'tempo') {
+        const tk = (d.tempoKind || '').toLowerCase();
+        let label = '';
+        if (tk === 'rit' || tk === 'vi-') label = 'rit.';
+        else if (tk === 'rall') label = 'rall.';
+        else if (tk === 'accel' || tk === 'vi+') label = 'accel.';
+        else if (tk === 've') label = d.tempo > 0 ? `ve·♩${formatTempoNumber(d.tempo)}` : 've';
+        else if (tk === 'vr' || tk === 'atempo') label = d.tempo > 0 ? `A tempo·♩${formatTempoNumber(d.tempo)}` : 'A tempo';
+        else if (d.tempo > 0) {
+          const glyph = d.tempoUnit === 'dotted-quarter' ? '♩.' : '♩';
+          const disp = d.displayTempo && d.displayTempo > 0 ? d.displayTempo : d.tempo;
+          label =
+            d.ratioFrom && d.ratioTo
+              ? `${d.text || `vs${d.ratioFrom}-${d.ratioTo}`}·${glyph}${formatTempoNumber(disp)}`
+              : `${glyph}=${formatTempoNumber(disp)}`;
+        }
+        if (label) {
+          ctx.fillStyle = modeAux;
+          ctx.font = `${tk === 'rit' || tk === 'rall' || tk === 'accel' ? 'italic ' : ''}700 9.5px ${fontMono}`;
+          ctx.textAlign = 'left';
+          ctx.fillText(label, dx + 28, 15);
+        }
       }
     }
 
@@ -2040,6 +2207,21 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         ctx.textBaseline = 'middle';
         const arrow = s.collapsed ? '▸' : '▾';
         ctx.fillText(`${arrow} GROUP #${s.groupIdx + 1}  L${s.line}`, 8, sy + s.h * 0.5);
+        continue;
+      }
+
+      if (s.kind === 'comment') {
+        ctx.fillStyle = theme === 'dark' ? 'rgba(16, 185, 129, 0.12)' : 'rgba(5, 150, 105, 0.10)';
+        ctx.fillRect(0, sy, GUTTER_W, s.h);
+        ctx.fillStyle = theme === 'dark' ? '#6ee7b7' : '#047857';
+        ctx.font = `700 10px ${fontMono}`;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('// 注释', GUTTER_W < 105 ? 6 : 10, sy + s.h * 0.5);
+        ctx.fillStyle = txtMut;
+        ctx.font = `9.5px ${fontMono}`;
+        ctx.textAlign = 'right';
+        ctx.fillText(`L${s.line}`, GUTTER_W - 8, sy + s.h * 0.5);
         continue;
       }
 
@@ -2224,26 +2406,27 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
 
     const curCornerSeg = getActiveTimeSeg(ast, rulerWorkIdx, caret.col);
     const cornerTempo = getActiveTempoInfoAt(ast, rulerWorkIdx, caret.col);
+    const cornerKey = getActiveKeyAtCol(ast, rulerWorkIdx, caret.col);
     ctx.fillStyle = txtSec;
-    ctx.font = `700 10.5px ${fontMono}`;
+    ctx.font = `700 10px ${fontMono}`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
     const keyTxt = curCornerSeg
       ? GUTTER_W <= 90
-        ? `${curCornerSeg.beats}/${curCornerSeg.beatType}`
-        : `${curCornerSeg.beats}/${curCornerSeg.beatType} · ${cornerTempo.glyph}${formatTempoNumber(cornerTempo.displayBpm)}`
-      : '4/4';
-    ctx.fillText(keyTxt, GUTTER_W <= 90 ? 6 : 10, RULER_H * 0.5);
+        ? `${curCornerSeg.beats}/${curCornerSeg.beatType} ${cornerKey.shortName}`
+        : `${curCornerSeg.beats}/${curCornerSeg.beatType} ${cornerKey.display} ${cornerTempo.glyph}${formatTempoNumber(cornerTempo.displayBpm)}`
+      : `4/4 ${cornerKey.display}`;
+    ctx.fillText(keyTxt, GUTTER_W <= 90 ? 5 : 8, RULER_H * 0.5);
     ctx.fillStyle = editMode === 'aux-ins' ? modeAux : accent;
     ctx.textAlign = 'right';
     ctx.fillText(
-      GUTTER_W <= 90 ? (editMode === 'aux-ins' ? 'AUX' : 'EDT') : editMode === 'aux-ins' ? 'AUX-INS' : 'EDIT',
-      GUTTER_W - (GUTTER_W <= 90 ? 5 : 8),
+      GUTTER_W <= 90 ? (editMode === 'aux-ins' ? 'AUX' : 'EDT') : editMode === 'aux-ins' ? 'AUX' : 'EDT',
+      GUTTER_W - (GUTTER_W <= 90 ? 4 : 6),
       RULER_H * 0.5
     );
   }, [
     ast, docLines, layout, size, scrollX, scrollY, colWidth, caret, selections, editMode,
-    pitchMode, auxMode, showGhostNotes, theme, themePreset, playCol, loopEnabled, loopRange,
+    pitchMode, auxMode, showGhostNotes, showLyricRuby, lyricPronunciations, theme, themePreset, playCol, loopEnabled, loopRange,
     hoverInfo, lyricDrafts, diffPair, animTick, gridFocused, inlineLyric, GUTTER_W,
   ]);
 
@@ -2267,7 +2450,84 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
   useEffect(() => {
     setInlineLyric(null);
     setMeterPop(null);
+    setKeyPop(null);
+    setGraceCap(null);
   }, [filePath]);
+
+  // Sync active lyric editing session to store so MobileNotationKeypad switches to Lyric Symbol Accessory Strip
+  useEffect(() => {
+    if (inlineLyric) {
+      setLyricEditSession({ kind: 'inline', voiceLine: inlineLyric.voiceLine });
+    } else if (lyricPill) {
+      setLyricEditSession({ kind: 'pill', voiceLine: lyricPill.voiceLine });
+    } else {
+      setLyricEditSession(null);
+    }
+  }, [inlineLyric, lyricPill, setLyricEditSession]);
+
+  useEffect(() => () => setLyricEditSession(null), [setLyricEditSession]);
+
+  const measureInlineLyricText = useCallback((s: string): number => {
+    if (!s) return 0;
+    if (!lyricMeasureCtxRef.current && typeof document !== 'undefined') {
+      const c = document.createElement('canvas');
+      lyricMeasureCtxRef.current = c.getContext('2d');
+    }
+    const mctx = lyricMeasureCtxRef.current;
+    if (mctx) {
+      const ff =
+        typeof getComputedStyle === 'function'
+          ? getComputedStyle(document.documentElement).getPropertyValue('--font-sans').trim() || 'sans-serif'
+          : 'sans-serif';
+      mctx.font = `13px ${ff}`;
+      return mctx.measureText(s).width + s.length * 0.52;
+    }
+    return s.length * 10;
+  }, []);
+
+  const inlineLyricAnchors = useMemo(() => {
+    if (!inlineLyric || !ast) return [];
+    const v = ast.voices.find((x) => x.line === inlineLyric.voiceLine);
+    if (!v) return [];
+    return buildLyricScrollAnchors({
+      voice: v,
+      colWidth,
+      draft: inlineLyric.draft,
+      segmentStartSlot: inlineLyric.segmentStartSlot,
+      measureText: measureInlineLyricText,
+    });
+  }, [ast, colWidth, inlineLyric, measureInlineLyricText]);
+
+  // Smooth viewport-center lock: scrolling the canvas slides the inline lyric input so the syllable
+  // at viewport center aligns directly beneath the note at viewport center!
+  useEffect(() => {
+    if (!inlineLyric) return;
+    if (lyricSyncSourceRef.current === 'input') return;
+    const el = inlineLyricInputRef.current;
+    if (!el) return;
+    const raf = window.requestAnimationFrame(() => {
+      const inp = inlineLyricInputRef.current;
+      if (!inp || lyricSyncSourceRef.current === 'input') return;
+      const viewW = Math.max(120, size.w - GUTTER_W);
+      const clientW = Math.max(80, inp.clientWidth);
+      const padLeft = parseFloat(getComputedStyle(inp).paddingLeft) || Math.floor(clientW * 0.5);
+      const nextSL = computeAlignedInputScrollLeft({
+        anchors: inlineLyricAnchors,
+        canvasScrollX: scrollX,
+        canvasViewW: viewW,
+        inputClientW: clientW,
+        padLeft,
+        fallbackTextW: measureInlineLyricText(inlineLyric.draft),
+      });
+      lyricSyncSourceRef.current = 'canvas';
+      inp.scrollLeft = nextSL;
+      if (lyricSyncTimerRef.current !== null) window.clearTimeout(lyricSyncTimerRef.current);
+      lyricSyncTimerRef.current = window.setTimeout(() => {
+        if (lyricSyncSourceRef.current === 'canvas') lyricSyncSourceRef.current = 'none';
+      }, 60);
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [GUTTER_W, inlineLyric, inlineLyricAnchors, measureInlineLyricText, scrollX, size.w]);
 
   // Focus & place exact click cursor inside inline lyric <input> when opened
   useEffect(() => {
@@ -2279,11 +2539,6 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     try {
       el.setSelectionRange(off, off);
     } catch { /* ignore */ }
-    // Scroll input horizontally when starting deep inside a long lyric line
-    if (el.value.length > 0 && el.scrollWidth > el.clientWidth) {
-      const ratio = off / el.value.length;
-      el.scrollLeft = Math.max(0, ratio * el.scrollWidth - el.clientWidth * 0.45);
-    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [inlineLyric?.sessionId]);
 
@@ -2382,6 +2637,9 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
       const my = clientY - rect.top;
       const col = Math.max(0, Math.floor((mx - GUTTER_W + scrollX) / colWidth));
       if (my < RULER_H) {
+        if (mx < GUTTER_W) {
+          return { zone: 'corner' as const, col: caret.col, line: caret.line };
+        }
         return { zone: 'ruler' as const, col, line: caret.line };
       }
       const docY = my - RULER_H + scrollY;
@@ -2845,7 +3103,26 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     e.preventDefault();
     focusGrid();
     if (!hit) return;
+    if (hit.zone === 'corner') {
+      const rowInfo = ast?.rows.find((r) => r.line === caret.line);
+      const grp = ast?.groups.find((g) => g.index === (rowInfo?.groupIdx ?? ast?.groups[0]?.index ?? 0));
+      const headLine = grp?.headLine ?? ast?.groups[0]?.headLine ?? 1;
+      const rect = hostRef.current?.getBoundingClientRect();
+      setKeyPop((prev) =>
+        prev
+          ? null
+          : {
+              headLine,
+              col: caret.col,
+              x: (rect?.left ?? 16) + 8,
+              y: (rect?.top ?? 48) + RULER_H + 6,
+              custom: getActiveKeyAtCol(ast, grp?.work ?? 0, caret.col).tympDirective,
+            }
+      );
+      return;
+    }
     if (hit.zone === 'ruler') {
+      setKeyPop(null);
       seekPlay(hit.col);
       return;
     }
@@ -2859,6 +3136,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     setAcState(null);
     setSegPop(null);
     setMeterPop(null);
+    setKeyPop(null);
     lastTypedNoteRef.current = null;
 
     const st = useStudioStore.getState();
@@ -3031,10 +3309,24 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     [ast, commitTransaction, content, showToast, typingAudition]
   );
 
-  // Commit handler for LyricPill
+  // Commit handler for LyricPill (supports Pillar 2c inline + sidecar ruby annotations)
   const handleLyricCommit = useCallback(
-    async (input: string, mode: 'overwrite' | 'ripple-insert' | 'delete', advance: -1 | 0 | 1) => {
+    async (
+      input: string,
+      mode: 'overwrite' | 'ripple-insert' | 'delete',
+      advance: -1 | 0 | 1,
+      rubyInfo?: { ruby: string; storage: 'inline' | 'sidecar' }
+    ) => {
       if (!ast || !lyricPill) return;
+      if (rubyInfo?.storage === 'sidecar') {
+        setLyricPronunciation({
+          voiceLine: lyricPill.voiceLine,
+          slot: lyricPill.targetSlot,
+          col: lyricPill.targetCol,
+          lyricText: input,
+          ruby: mode === 'delete' ? '' : rubyInfo.ruby,
+        });
+      }
       const res = buildSetNoteLyricTx(
         content,
         ast,
@@ -3088,6 +3380,9 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
       }
       const pos = getCaretScreenPos(nextVoice.line, nextCol, true);
       const nextDraft = res.nextDrafts.find((d) => d.voiceLine === nextVoice.line && d.slot === nextNote.lyricSlot);
+      const nextSidecarRuby = (useStudioStore.getState().meta.lyricPronunciations ?? []).find(
+        (p) => p.voiceLine === nextVoice.line && p.slot === nextNote.lyricSlot
+      )?.ruby;
       const lyrLine = nextVoice.lyricLines[0] ?? -1;
       const freshLines = splitDocLines(useStudioStore.getState().content).lines;
       const toks = lyrLine > 0 ? tokenizeLyricLine(musicOfLine(freshLines, lyrLine)).tokens : [];
@@ -3096,6 +3391,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         targetSlot: nextNote.lyricSlot,
         targetCol: nextCol,
         initialText: nextDraft?.text ?? nextNote.lyric ?? '',
+        initialRuby: nextNote.lyricRuby || nextSidecarRuby || '',
         x: pos.x,
         y: pos.y,
         hasLeadingGap: toks.length === 0 && nextNote.lyricSlot > 0,
@@ -3104,7 +3400,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     },
     [
       ast, commitTransaction, content, ensureCaretVisible, getCaretScreenPos,
-      lyricDrafts, lyricGapStrategy, lyricPill, setCaret, showToast, typingAudition, updateLyricDrafts,
+      lyricDrafts, lyricGapStrategy, lyricPill, setCaret, setLyricPronunciation, showToast, typingAudition, updateLyricDrafts,
     ]
   );
 
@@ -3348,7 +3644,72 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     const workIdx = activeVoice?.workIdx ?? 0;
     const headWidth = curAst.headWidth > 0 ? curAst.headWidth : detectHeadWidth(curLines);
 
+    // 1.5) Inline `<...>` grace-note capture on numeric rows (Decision A4: hoists to |g... / |ga... / |gp... with zero column shift!)
+    if (graceCap) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === 'Escape') {
+        setGraceCap(null);
+        return;
+      }
+      if (e.key === 'Backspace') {
+        if (graceCap.body.length === 0) setGraceCap(null);
+        else setGraceCap({ ...graceCap, body: graceCap.body.slice(0, -1) });
+        return;
+      }
+      if (e.key === '>' || e.key === '》' || e.key === 'Enter') {
+        const dir = parseGraceCaptureInput(graceCap.body);
+        const cap = graceCap;
+        setGraceCap(null);
+        if (!dir) {
+          showToast('倚音格式无效（示例：<3>、<32>、<=3>、</21>）', 'warn');
+          return;
+        }
+        const tx = buildHoistOrnamentTx(curContent, cap.voiceLine, cap.targetCol, cap.caretCol, dir, curAst);
+        if (tx) {
+          await commitTransaction(tx);
+          showToast(`已上浮装饰音 ${dir} 至上方附加行（零列偏移）`, 'success');
+        }
+        return;
+      }
+      if (!ctrl && !e.altKey && e.key.length === 1) {
+        const norm = normalizeFullWidth(e.key);
+        if (/^[1-7+\-~'.*#b=/]$/.test(norm) && graceCap.body.length < 16) {
+          setGraceCap({ ...graceCap, body: graceCap.body + norm });
+        }
+      }
+      return;
+    }
+
     // 2) Global IDE shortcuts
+    if (ctrl && !e.altKey && e.key === '/') {
+      e.preventDefault();
+      const targetLn = curCaret.line;
+      const lineStr = curLines[targetLn - 1] ?? '';
+      if (/^\s*\/\//.test(lineStr)) {
+        const nextStr = lineStr.replace(/^(\s*)\/\/\s?/, '$1');
+        await commitTransaction({
+          label: '取消行注释',
+          ops: [{ kind: 'set_line', line: targetLn, text: nextStr }],
+          prevCaret: curCaret,
+          nextCaret: curCaret,
+        });
+      } else {
+        const insertAt = Math.max(1, targetLn);
+        const ops: DocOp[] = [
+          ...buildLineRefShiftOps(curLines, insertAt, +1),
+          { kind: 'insert_line', line: insertAt, text: '// 乐句注释' },
+        ];
+        await commitTransaction({
+          label: '插入注释行',
+          ops,
+          prevCaret: curCaret,
+          nextCaret: { line: insertAt + 1, col: curCaret.col },
+        });
+        showToast(`已在 L${insertAt} 插入注释行（同步更新 @lN，源码分屏 Ctrl+\\ 可自由编辑）`, 'info');
+      }
+      return;
+    }
     if (ctrl && e.key.toLowerCase() === 's') {
       e.preventDefault();
       void saveCurrentFile('manual');
@@ -3742,6 +4103,21 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     // 7) Printable ASCII or mapped full-width punctuation
     if (!ctrl && !e.altKey && e.key.length === 1) {
       const norm = normalizeFullWidth(e.key);
+      // Decision A4: `<` on numeric row in EDIT mode opens inline `<3>` -> `|g3` grace capture (never pollutes numeric columns!)
+      if (st.editMode === 'edit' && activeVoice && curCaret.line === activeVoice.line && (norm === '<' || e.key === '《')) {
+        e.preventDefault();
+        keydownDedupRef.current = { ch: e.key, ts: performance.now() };
+        if (imeInputRef.current) imeInputRef.current.value = '';
+        const vMusic = musicOfLine(curLines, activeVoice.line);
+        const resolvedCol = resolveEditSuffixTargetCol(
+          vMusic,
+          curCaret.col,
+          lastTypedNoteRef.current?.line === activeVoice.line ? lastTypedNoteRef.current.col : null
+        );
+        const targetCol = resolvedCol >= 0 ? resolvedCol : curCaret.col;
+        setGraceCap({ voiceLine: activeVoice.line, targetCol, caretCol: curCaret.col, body: '' });
+        return;
+      }
       const code = norm.charCodeAt(0);
       if (code >= 32 && code < 127) {
         e.preventDefault();
@@ -3919,7 +4295,64 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
       showToast(`已在组头 L${headLine}:C${curCaret.col} 写入 ${tok}`, 'success');
     };
 
-    return registerGridActionHandler(async (action: GridAction) => {
+    // Register Mobile Lyric Symbol Accessory Strip actions (inserts directly into active inline lyric input!)
+    const unregLyric = registerLyricActionHandler(async (action: LyricAction) => {
+      const cur = inlineLyricRef.current;
+      if (!cur) {
+        if (action.kind === 'cancel' && lyricPillRef.current) {
+          setLyricPill(null);
+          focusGrid();
+        }
+        return;
+      }
+      if (action.kind === 'commit') {
+        await commitInlineLyric(true);
+        return;
+      }
+      if (action.kind === 'cancel') {
+        inlineLyricRef.current = null;
+        setInlineLyric(null);
+        window.requestAnimationFrame(() => focusGrid());
+        return;
+      }
+      const inp = inlineLyricInputRef.current;
+      const val = inp ? inp.value : cur.draft;
+      const start = inp?.selectionStart ?? cur.caretOffset;
+      const end = inp?.selectionEnd ?? start;
+      let nextVal = val;
+      let nextPos = start;
+      if (action.kind === 'insert_text') {
+        nextVal = val.slice(0, start) + action.text + val.slice(end);
+        nextPos = start + action.text.length;
+      } else if (action.kind === 'insert_ruby') {
+        nextVal = val.slice(0, start) + '[]' + val.slice(end);
+        nextPos = start + 1;
+      } else if (action.kind === 'backspace') {
+        if (end > start) {
+          nextVal = val.slice(0, start) + val.slice(end);
+          nextPos = start;
+        } else if (start > 0) {
+          nextVal = val.slice(0, start - 1) + val.slice(end);
+          nextPos = start - 1;
+        }
+      } else if (action.kind === 'move_caret') {
+        nextPos = Math.max(0, Math.min(val.length, start + action.delta));
+      }
+      setInlineLyric((prev) => (prev ? { ...prev, draft: nextVal, caretOffset: nextPos } : null));
+      window.requestAnimationFrame(() => {
+        const el = inlineLyricInputRef.current;
+        if (el) {
+          el.focus({ preventScroll: true });
+          try { el.setSelectionRange(nextPos, nextPos); } catch { /* ignore */ }
+        }
+      });
+    });
+
+    const unregGrid = registerGridActionHandler(async (action: GridAction) => {
+      // Pillar 2b hard guard: while editing lyrics, NEVER dispatch note/aux mutations onto the grid!
+      if (inlineLyricRef.current || lyricPillRef.current) {
+        return;
+      }
       const st = useStudioStore.getState();
       const curAst = st.ast;
       if (!curAst) return;
@@ -4141,13 +4574,19 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         }
       }
     });
+    return () => {
+      unregLyric();
+      unregGrid();
+    };
   }, [
     applyAuxSymbol,
     applyPasteBundle,
     clearSelections,
+    commitInlineLyric,
     commitTransaction,
     commitTypedText,
     ensureCaretVisible,
+    focusGrid,
     getCaretScreenPos,
     onChangeTouchSelectMode,
     openInlineLyricAt,
@@ -4348,71 +4787,120 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
                 *l 保护
               </span>
             )}
-            <input
-              ref={inlineLyricInputRef}
-              data-tymp-inline-lyric="1"
-              type="text"
-              value={inlineLyric.draft}
-              placeholder="直接输入歌词（中文/英文/‘-’延音，像正常文本一样逐字编辑）…"
-              onCompositionStart={() => { inlineLyricComposingRef.current = true; }}
-              onCompositionEnd={(e) => {
-                inlineLyricComposingRef.current = false;
-                const el = e.currentTarget;
-                const off = el.selectionStart ?? el.value.length;
-                setInlineLyric((prev) => (prev ? { ...prev, draft: el.value, caretOffset: off } : null));
-              }}
-              onChange={(e) => {
-                const el = e.currentTarget;
-                const val = el.value;
-                const off = el.selectionStart ?? val.length;
-                setInlineLyric((prev) => (prev ? { ...prev, draft: val, caretOffset: off } : null));
-              }}
-              onSelect={(e) => {
-                const off = e.currentTarget.selectionStart ?? 0;
-                setInlineLyric((prev) => (prev && prev.caretOffset !== off ? { ...prev, caretOffset: off } : prev));
-              }}
-              onKeyUp={(e) => {
-                const off = e.currentTarget.selectionStart ?? 0;
-                setInlineLyric((prev) => (prev && prev.caretOffset !== off ? { ...prev, caretOffset: off } : prev));
-              }}
-              onClick={(e) => {
-                const off = e.currentTarget.selectionStart ?? 0;
-                setInlineLyric((prev) => (prev && prev.caretOffset !== off ? { ...prev, caretOffset: off } : prev));
-              }}
-              onKeyDown={(e) => {
-                e.stopPropagation();
-                if (inlineLyricComposingRef.current || e.nativeEvent.isComposing || e.key === 'Process') return;
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  void commitInlineLyric(true);
-                } else if (e.key === 'Escape') {
-                  e.preventDefault();
-                  inlineLyricRef.current = null;
-                  setInlineLyric(null);
-                  window.requestAnimationFrame(() => focusGrid());
-                } else if (e.key === '"' && inlineLyric.mode === 'control') {
-                  e.preventDefault();
-                  showToast('受控段 *l|"..." 内禁止裸双引号，请使用中文引号 ”', 'warn');
-                }
-              }}
-              onBlur={() => {
-                if (inlineLyricRef.current && !inlineLyricCommittingRef.current) {
-                  void commitInlineLyric(false);
-                }
-              }}
+            <div
               style={{
+                position: 'relative',
                 flex: 1,
                 minWidth: 80,
                 height: '100%',
-                border: 'none',
-                outline: 'none',
-                background: 'transparent',
-                color: 'var(--text-primary)',
-                fontSize: 13,
-                fontFamily: 'var(--font-sans)',
-                letterSpacing: '0.04em',
+                display: 'flex',
+                alignItems: 'center',
               }}
-            />
+            >
+              {/* Subtle center alignment tick showing where canvas viewport-center note aligns */}
+              <div
+                aria-hidden="true"
+                style={{
+                  position: 'absolute',
+                  left: '50%',
+                  top: 0,
+                  width: 1.5,
+                  height: 6,
+                  transform: 'translateX(-50%)',
+                  background: 'var(--playhead)',
+                  opacity: 0.75,
+                  pointerEvents: 'none',
+                  zIndex: 2,
+                }}
+              />
+              <input
+                ref={inlineLyricInputRef}
+                data-tymp-inline-lyric="1"
+                type="text"
+                value={inlineLyric.draft}
+                placeholder="直接输入歌词（中文/英文/‘-’延音/字[读音]，滑屏自动与中心音符对齐）…"
+                onScroll={(e) => {
+                  if (lyricSyncSourceRef.current === 'canvas') return;
+                  const inp = e.currentTarget;
+                  const clientW = Math.max(80, inp.clientWidth);
+                  const padLeft = parseFloat(getComputedStyle(inp).paddingLeft) || Math.floor(clientW * 0.5);
+                  const viewW = Math.max(120, size.w - GUTTER_W);
+                  const nextCanvasSX = computeAlignedCanvasScrollX({
+                    anchors: inlineLyricAnchors,
+                    inputScrollLeft: inp.scrollLeft,
+                    canvasViewW: viewW,
+                    inputClientW: clientW,
+                    padLeft,
+                  });
+                  lyricSyncSourceRef.current = 'input';
+                  setScrollX(Math.max(0, Math.min(maxSX, nextCanvasSX)));
+                  if (lyricSyncTimerRef.current !== null) window.clearTimeout(lyricSyncTimerRef.current);
+                  lyricSyncTimerRef.current = window.setTimeout(() => {
+                    if (lyricSyncSourceRef.current === 'input') lyricSyncSourceRef.current = 'none';
+                  }, 80);
+                }}
+                onCompositionStart={() => { inlineLyricComposingRef.current = true; }}
+                onCompositionEnd={(e) => {
+                  inlineLyricComposingRef.current = false;
+                  const el = e.currentTarget;
+                  const off = el.selectionStart ?? el.value.length;
+                  setInlineLyric((prev) => (prev ? { ...prev, draft: el.value, caretOffset: off } : null));
+                }}
+                onChange={(e) => {
+                  const el = e.currentTarget;
+                  const val = el.value;
+                  const off = el.selectionStart ?? val.length;
+                  setInlineLyric((prev) => (prev ? { ...prev, draft: val, caretOffset: off } : null));
+                }}
+                onSelect={(e) => {
+                  const off = e.currentTarget.selectionStart ?? 0;
+                  setInlineLyric((prev) => (prev && prev.caretOffset !== off ? { ...prev, caretOffset: off } : prev));
+                }}
+                onKeyUp={(e) => {
+                  const off = e.currentTarget.selectionStart ?? 0;
+                  setInlineLyric((prev) => (prev && prev.caretOffset !== off ? { ...prev, caretOffset: off } : prev));
+                }}
+                onClick={(e) => {
+                  const off = e.currentTarget.selectionStart ?? 0;
+                  setInlineLyric((prev) => (prev && prev.caretOffset !== off ? { ...prev, caretOffset: off } : prev));
+                }}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (inlineLyricComposingRef.current || e.nativeEvent.isComposing || e.key === 'Process') return;
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void commitInlineLyric(true);
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    inlineLyricRef.current = null;
+                    setInlineLyric(null);
+                    window.requestAnimationFrame(() => focusGrid());
+                  } else if (e.key === '"' && inlineLyric.mode === 'control') {
+                    e.preventDefault();
+                    showToast('受控段 *l|"..." 内禁止裸双引号，请使用中文引号 ”', 'warn');
+                  }
+                }}
+                onBlur={() => {
+                  if (inlineLyricRef.current && !inlineLyricCommittingRef.current) {
+                    void commitInlineLyric(false);
+                  }
+                }}
+                style={{
+                  width: '100%',
+                  height: '100%',
+                  border: 'none',
+                  outline: 'none',
+                  background: 'transparent',
+                  color: 'var(--text-primary)',
+                  fontSize: 13,
+                  fontFamily: 'var(--font-sans)',
+                  letterSpacing: '0.04em',
+                  paddingLeft: Math.floor(Math.max(120, barW - 140) * 0.5),
+                  paddingRight: Math.floor(Math.max(120, barW - 140) * 0.5),
+                  boxSizing: 'border-box',
+                }}
+              />
+            </div>
             {inlineLyric.missingLeadingSlots > 0 && (
               <button
                 type="button"
@@ -4481,10 +4969,40 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         );
       })()}
 
-      {/* Inline Single-Note Lyric Pill (Phase A zero-core-change) */}
+      {/* Inline `<3>` Grace-Note Capture Preview Chip (Decision A4: zero column distortion!) */}
+      {graceCap && (() => {
+        const pos = getCaretScreenPos(graceCap.voiceLine, graceCap.targetCol, false);
+        const preview = parseGraceCaptureInput(graceCap.body);
+        return (
+          <div
+            className="lyric-pill"
+            data-tymp-overlay="1"
+            data-testid="grace-capture-chip"
+            style={{
+              position: 'fixed',
+              left: Math.max(12, Math.min(window.innerWidth - 280, pos.x - 16)),
+              top: Math.max(54, pos.y - 42),
+              zIndex: 550,
+              gap: 6,
+            }}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <span className="lyric-pill-tag" style={{ background: 'var(--mode-aux)', color: '#111' }}>倚音</span>
+            <code style={{ fontFamily: 'var(--font-mono)', fontWeight: 700, fontSize: 12.5 }}>
+              &lt;{graceCap.body}<span style={{ opacity: 0.45 }}>|</span>&gt;
+            </code>
+            <span style={{ fontSize: 11, color: preview ? 'var(--success)' : 'var(--text-muted)' }}>
+              {preview ? `→ ${preview}` : '输入 3 / 32 / =3 / /21 后按 >'}
+            </span>
+          </div>
+        );
+      })()}
+
+      {/* Inline Single-Note Lyric Pill (Phase A zero-core-change + v1.5.0 reactive pos & ruby) */}
       {lyricPill && (
         <LyricPill
           pill={lyricPill}
+          livePos={getCaretScreenPos(lyricPill.voiceLine, lyricPill.targetCol, true)}
           gapStrategy={lyricGapStrategy}
           onChangeGapStrategy={setLyricGapStrategy}
           onCommit={handleLyricCommit}
@@ -4622,6 +5140,104 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
             ✕
           </button>
         </div>
+        );
+      })()}
+
+      {/* Clickable Key Signature Picker (all 12 major + 12 minor + custom |=Ab / |=-A) */}
+      {keyPop && ast && (() => {
+        const vv = getVisualViewportBounds();
+        const left = isPhone ? 8 : Math.max(12, Math.min(vv.width - 370, keyPop.x));
+        const top = isPhone ? Math.max(vv.offsetTop + 56, vv.offsetTop + 72) : Math.max(vv.offsetTop + 54, Math.min(vv.offsetTop + vv.height - 280, keyPop.y));
+        const applyKeyDirective = async (rawTok: string) => {
+          const clean = rawTok.trim();
+          if (!clean) return;
+          const tok = clean.startsWith('|=') ? clean : clean.startsWith('=') ? `|${clean}` : `|=${clean.replace(/^\|/, '')}`;
+          const hw = ast.headWidth > 0 ? ast.headWidth : detectHeadWidth(docLines);
+          setKeyPop(null);
+          await commitTransaction({
+            label: `在 C${keyPop.col} 插入调号 ${tok}`,
+            ops: [{ kind: 'splice_music', line: keyPop.headLine, start: keyPop.col, deleteCount: tok.length, insert: tok, headWidth: hw }],
+            prevCaret: caret,
+            nextCaret: caret,
+          });
+          showToast(`已在组头 L${keyPop.headLine}:C${keyPop.col} 写入调号 ${tok}`, 'success');
+          focusGrid();
+        };
+        return (
+          <div
+            className="floating-pop"
+            data-tymp-overlay="1"
+            style={{
+              position: 'fixed',
+              left,
+              top,
+              width: isPhone ? 'calc(100vw - 16px)' : 356,
+              padding: 10,
+              borderRadius: 10,
+              background: 'var(--bg-panel)',
+              border: '1px solid var(--border-strong)',
+              boxShadow: '0 10px 28px rgba(0,0,0,0.35)',
+              zIndex: 600,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+            }}
+            onMouseDown={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12, fontWeight: 700 }}>
+              <span>调号选择器（插入到 L{keyPop.headLine}:C{keyPop.col}）</span>
+              <button type="button" className="btn btn-icon btn-sm" onClick={() => { setKeyPop(null); focusGrid(); }}>✕</button>
+            </div>
+            <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+              大调 Major（降 A 调支持 <code>|=bA</code> / <code>|=Ab</code> / <code>|=-A</code> / <code>|=♭A</code>）
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+              {ALL_MAJOR_KEYS.map((k) => (
+                <button
+                  key={k.value}
+                  type="button"
+                  className="btn btn-sm btn-ghost-border"
+                  style={{ padding: '2px 6px', fontSize: 11, fontFamily: 'var(--font-mono)' }}
+                  title={`${k.label} · ${k.directive} (${k.hint})`}
+                  onClick={() => void applyKeyDirective(k.directive)}
+                >
+                  {k.value}
+                </button>
+              ))}
+            </div>
+            <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>小调 Minor</div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+              {ALL_MINOR_KEYS.map((k) => (
+                <button
+                  key={k.value}
+                  type="button"
+                  className="btn btn-sm btn-ghost-border"
+                  style={{ padding: '2px 6px', fontSize: 11, fontFamily: 'var(--font-mono)' }}
+                  title={`${k.label} · ${k.directive}`}
+                  onClick={() => void applyKeyDirective(k.directive)}
+                >
+                  {k.value}
+                </button>
+              ))}
+            </div>
+            <div style={{ display: 'flex', gap: 4 }}>
+              <input
+                value={keyPop.custom}
+                placeholder="如 |=bA 或 |=Ab 或 |=Fm~"
+                style={{ flex: 1, fontSize: 11.5, fontFamily: 'var(--font-mono)' }}
+                onChange={(e) => setKeyPop({ ...keyPop, custom: e.target.value })}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.key === 'Escape') { setKeyPop(null); focusGrid(); }
+                  else if (e.key === 'Enter') { e.preventDefault(); void applyKeyDirective(keyPop.custom); }
+                }}
+              />
+              <button type="button" className="btn btn-sm btn-primary" onClick={() => void applyKeyDirective(keyPop.custom)}>
+                应用
+              </button>
+            </div>
+          </div>
         );
       })()}
 
@@ -5010,6 +5626,23 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
           >
             <span>在此列插入中途改拍号</span>
             <span className="ac-detail">|7/8</span>
+          </div>
+          <div
+            className="ac-item"
+            onClick={() => {
+              const rowInfo = ast?.rows.find((r) => r.line === ctxMenu.line);
+              const gIdx = ctxMenu.voice?.groupIdx ?? rowInfo?.groupIdx ?? ast?.groups[0]?.index ?? 0;
+              const grp = ast?.groups.find((g) => g.index === gIdx);
+              const headLine = grp?.headLine ?? ctxMenu.line;
+              const x = ctxMenu.x;
+              const y = ctxMenu.y;
+              const col = ctxMenu.col;
+              setCtxMenu(null);
+              setKeyPop({ headLine, col, x, y, custom: '|=bA' });
+            }}
+          >
+            <span>在此列插入中途转调 (Key)</span>
+            <span className="ac-detail">|=bA</span>
           </div>
           <div
             className="ac-item"

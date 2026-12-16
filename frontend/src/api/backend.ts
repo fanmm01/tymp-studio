@@ -13,6 +13,7 @@ import type {
   ProjectMeta,
   SnapshotInfo,
   Sv2Instance,
+  Sv2InstancesResponse,
   Sv2PushPlan,
   SystemInfo,
   TurnRecord,
@@ -103,7 +104,8 @@ export interface StudioBackend {
   exportDownload(srcPath: string, content: string, request: Record<string, unknown>, fallbackName: string): Promise<string>;
   importUpload(file: File, targetPath?: string, parts?: string): Promise<{ file: FileReadResult; log: string }>;
 
-  sv2Instances(): Promise<{ instances: Sv2Instance[]; bridgeDir: string }>;
+  sv2Instances(): Promise<Sv2InstancesResponse>;
+  sv2SetBridgeDir?(dir: string): Promise<Sv2InstancesResponse>;
   sv2Prepare(body: {
     content: string;
     opts: Record<string, unknown>;

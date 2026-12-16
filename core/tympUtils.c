@@ -202,11 +202,102 @@ const char *find_lyric_ctl(const char *s) {
     return NULL;
 }
 
+/* 判定块注释内容是否为历史保留歌词行标识 lyrics 或 lirics */
+static int tymp_is_magic_lyrics_block(const char *body, const char *end) {
+    if (!body || !end || end <= body) return 0;
+    size_t len = (size_t)(end - body);
+    if (len >= 64) len = 63;
+    char buf[64];
+    for (size_t i = 0; i < len; i++) buf[i] = (char)tolower((unsigned char)body[i]);
+    buf[len] = '\0';
+    return strstr(buf, "lyric") != NULL || strstr(buf, "liric") != NULL;
+}
+
+/* 判定是否为纯注释行(整行仅由 // 或非 lyrics 块注释与空白组成) */
+int tymp_is_comment_only_line(const char *line) {
+    if (!line) return 0;
+    const char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p) return 0;
+    if (p[0] == '/' && p[1] == '/') return 1;
+    if (!(p[0] == '/' && p[1] == '*')) return 0;
+    int saw_comment = 0;
+    while (*p) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        if (p[0] == '/' && p[1] == '/') return 1;
+        if (p[0] == '/' && p[1] == '*') {
+            const char *ce = strstr(p + 2, "*/");
+            if (!ce) return 1; /* 未闭合块注释视为整行注释 */
+            if (tymp_is_magic_lyrics_block(p + 2, ce)) return 0;
+            saw_comment = 1;
+            p = ce + 2;
+            continue;
+        }
+        return 0;
+    }
+    return saw_comment;
+}
+
+/* 剥离引号外的 // 行尾注释与块注释(块注释按 UTF-8 字符数以等量 ASCII 空格占位以保列对齐) */
+char *tymp_strip_comments_preserve_cols(const char *s, int keep_magic_lyrics) {
+    if (!s) return dup_str("");
+    size_t slen = strlen(s);
+    char *out = (char *)malloc(slen + 1);
+    if (!out) return NULL;
+    size_t o = 0;
+    int in_quote = 0;
+    for (size_t i = 0; i < slen; ) {
+        if (s[i] == '"') {
+            in_quote = !in_quote;
+            out[o++] = s[i++];
+            continue;
+        }
+        if (!in_quote && s[i] == '/' && i + 1 < slen && s[i + 1] == '/') {
+            break; /* // 行尾注释截断至行末, 不影响前序列对齐 */
+        }
+        if (!in_quote && s[i] == '/' && i + 1 < slen && s[i + 1] == '*') {
+            const char *ce = strstr(s + i + 2, "*/");
+            if (!ce) break; /* 未闭合块注释截断至行末 */
+            size_t end_idx = (size_t)(ce + 2 - s);
+            if (keep_magic_lyrics && tymp_is_magic_lyrics_block(s + i + 2, ce)) {
+                memcpy(out + o, s + i, end_idx - i);
+                o += end_idx - i;
+            } else {
+                for (size_t k = i; k < end_idx; ) {
+                    int ul = utf8_len_of(s + k);
+                    if (ul < 1 || k + (size_t)ul > end_idx) ul = 1;
+                    out[o++] = ' ';
+                    k += (size_t)ul;
+                }
+            }
+            i = end_idx;
+            continue;
+        }
+        out[o++] = s[i++];
+    }
+    out[o] = '\0';
+    return out;
+}
+
 /* 找到第一个 "||",返回其**之后**的列号(0 基);无则返回 -1 */
 int find_metadata_end(const char *line) {
     if (!line) return -1;
-    for (int i = 0; line[i] && line[i + 1]; i++) {
-        if (line[i] == '|' && line[i + 1] == '|') return i + 2;
+    if (tymp_is_comment_only_line(line)) return -1;
+    {
+        int in_quote = 0;
+        for (int i = 0; line[i]; ) {
+            if (line[i] == '"') { in_quote = !in_quote; i++; continue; }
+            if (!in_quote && line[i] == '/' && line[i + 1] == '/') break;
+            if (!in_quote && line[i] == '/' && line[i + 1] == '*') {
+                const char *ce = strstr(line + i + 2, "*/");
+                if (!ce) break;
+                i = (int)(ce + 2 - line);
+                continue;
+            }
+            if (!in_quote && line[i] == '|' && line[i + 1] == '|') return i + 2;
+            i++;
+        }
     }
 
     /* 歌词行在实践文件中常省略 ||。分界应位于歌词控制前缀
@@ -214,10 +305,12 @@ int find_metadata_end(const char *line) {
     const char *ly = find_lyric_ctl(line);
     if (ly) return (int)(ly - line);
 
-    /* 兼容没有 || 的旧式注释歌词行:注释后的正文是 music */
+    /* 仅兼容没有 || 的旧式 lyrics/lirics 块注释歌词行:注释后的正文是 music */
     {
-        const char *ce = strstr(line, "*/");
-        if (ce) return (int)(ce + 2 - line);
+        const char *cs = strstr(line, "/*");
+        const char *ce = cs ? strstr(cs + 2, "*/") : NULL;
+        if (cs && ce && tymp_is_magic_lyrics_block(cs + 2, ce))
+            return (int)(ce + 2 - line);
     }
 
     /* 行头 token 语法级剥离(无 || 行):行头吃掉 token,正文从 token 后开始 */
@@ -538,13 +631,75 @@ void parse_timesig(const char *tok, GroupState *g) {
     }
 }
 
+/* 匹配前缀/后缀升降记号: ASCII #/+ / b/- 及 UTF-8 ♯ (E2 99 AF) / ♭ (E2 99 AD) */
+static int match_key_accidental(const char *p, int allow_plus, int *out_alter) {
+    if (!p || !*p) return 0;
+    if (*p == '#' || (allow_plus && *p == '+')) { *out_alter = 1; return 1; }
+    if (*p == 'b' || *p == '-') { *out_alter = -1; return 1; }
+    if ((unsigned char)p[0] == 0xE2 && (unsigned char)p[1] == 0x99) {
+        if ((unsigned char)p[2] == 0xAF) { *out_alter = 1; return 3; }  /* ♯ */
+        if ((unsigned char)p[2] == 0xAD) { *out_alter = -1; return 3; } /* ♭ */
+    }
+    return 0;
+}
+
+/* 等音归一化: 若五度圈越界(如 |=#G -> +8, |=bDm -> -8), 折算至 [-7, +7] 并对齐合法根音拼写 */
+static void normalize_key_enharmonic(char *root, int *alter, int *fifths, int is_minor) {
+    static const char maj_root[15]  = { 'C','G','D','A','E','B','F','C','G','D','A','E','B','F','C' };
+    static const int  maj_alter[15] = { -1, -1, -1, -1, -1, -1,  0,  0,  0,  0,  0,  0,  0, +1, +1 };
+    static const char min_root[15]  = { 'A','E','B','F','C','G','D','A','E','B','F','C','G','D','A' };
+    static const int  min_alter[15] = { -1, -1, -1,  0,  0,  0,  0,  0,  0,  0, +1, +1, +1, +1, +1 };
+    int f = *fifths;
+    if (f >= -7 && f <= 7) return;
+    while (f > 7) f -= 12;
+    while (f < -7) f += 12;
+    *fifths = f;
+    int idx = f + 7;
+    if (is_minor) {
+        *root = min_root[idx];
+        *alter = min_alter[idx];
+    } else {
+        *root = maj_root[idx];
+        *alter = maj_alter[idx];
+    }
+}
+
+/* 严格判定 token 是否为调号记号 (|=C / |=bA / |=Ab / |=-A / |=A- / |=♭A / |1=Ab / |=Dm~) */
+int tymp_is_keyspec_token(const char *tok) {
+    if (!tok) return 0;
+    const char *p = tok;
+    if (*p == '|' || *p == '\\') {
+        while (*p == '|' || *p == '\\') p++;
+    }
+    if (p[0] == '1' && p[1] == '=') p += 2;
+    else if (*p == '=') p++;
+    else return 0;
+    if (!*p) return 0;
+    int alter = 0;
+    int adv = match_key_accidental(p, 0, &alter);
+    if (adv > 0) p += adv;
+    if (!*p) return 0;
+    char rc = (char)toupper((unsigned char)*p);
+    if (rc < 'A' || rc > 'G') return 0;
+    p++;
+    if (alter == 0) {
+        adv = match_key_accidental(p, 1, &alter);
+        if (adv > 0) p += adv;
+    }
+    if (*p == 'm' || *p == 'M') p++;
+    if (*p == '~') p++;
+    return (*p == '\0' || *p == ' ' || *p == '\t' || *p == '|' || *p == '\\' || *p == '}');
+}
+
 void parse_keyspec(const char *tok, GroupState *g) {
-    /* |=C / |=#G / |=G# / |=Dm / |=Dm~ / |1=G ; |-7-3-6(旧) ; |@[7-3-6-] / |@[0] */
+    /* |=C / |=bA / |=Ab / |=-A / |=A- / |=♭A / |=#G / |=Dm / |=Dm~ / |1=G ; |-7-3-6(旧) ; |@[7-3-6-] / |@[0] */
     while (*tok == '|' || *tok == '\\') tok++;
     if (*tok == '@') { parse_fixed_acc(tok, g); return; }
-    if (tok[0] == '1' && tok[1] == '=') tok += 2;
-    else if (*tok == '=') tok++;
-    if (*tok == '-') { /* 旧式 |-7-3-6 */
+    int had_eq = 0;
+    if (tok[0] == '1' && tok[1] == '=') { tok += 2; had_eq = 1; }
+    else if (*tok == '=') { tok++; had_eq = 1; }
+    /* 仅当 '-' 后紧跟数字 1..7 时视为旧式固定变音 |-7-3-6；若跟字母 A..G(如 |=-A)则按降调号解析 */
+    if (*tok == '-' && (!had_eq || (tok[1] >= '1' && tok[1] <= '7'))) {
         for (int i = 0; i < 8; i++) g->fixed_alter[i] = 0;
         const char *p = tok;
         while (*p && *p != ' ' && *p != '\t' && *p != '|' && *p != '\\' && *p != '}') {
@@ -554,23 +709,26 @@ void parse_keyspec(const char *tok, GroupState *g) {
         return;
     }
     int alter = 0;
-    if (*tok == '#') { alter = 1; tok++; }
-    else if (*tok == 'b') { alter = -1; tok++; }
+    int adv = match_key_accidental(tok, 0, &alter);
+    if (adv > 0) tok += adv;
     if (*tok && toupper((unsigned char)*tok) >= 'A' && toupper((unsigned char)*tok) <= 'G') {
         g->key_root = (char)toupper((unsigned char)*tok);
         tok++;
     } else {
         g->key_root = 'C';
+        alter = 0;
     }
-    if (alter == 0 && (*tok == '#' || *tok == 'b')) {
-        alter = (*tok == '#') ? 1 : -1;
-        tok++;
+    if (alter == 0) {
+        adv = match_key_accidental(tok, 1, &alter);
+        if (adv > 0) tok += adv;
     }
     g->key_alter = alter;
-    if (*tok == 'm') { g->is_minor = 1; tok++; } else { g->is_minor = 0; }
+    if (*tok == 'm') { g->is_minor = 1; tok++; }
+    else { g->is_minor = 0; if (*tok == 'M') tok++; }
     if (*tok == '~') g->chord_follow = 0; else g->chord_follow = 1;
     g->fifths = key_to_fifths(g->key_root, g->key_alter);
     if (g->is_minor) g->fifths -= 3;   /* 关系小调 */
+    normalize_key_enharmonic(&g->key_root, &g->key_alter, &g->fifths, g->is_minor);
     for (int i = 0; i < 8; i++) g->fixed_alter[i] = 0;
 }
 

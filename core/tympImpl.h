@@ -16,7 +16,8 @@ typedef enum {
     ROW_LYRIC,
     ROW_NUMERIC,
     ROW_AUX,
-    ROW_BLANK
+    ROW_BLANK,
+    ROW_COMMENT
 } RowRole;
 
 /* ---------------- 行 ---------------- */
@@ -78,6 +79,36 @@ typedef struct {
     int  is_alt;          /* 7alt / alt */
 } Chord;
 
+/* ---------------- 装饰音 / 演奏记号 (v1.5) ---------------- */
+enum {
+    TYMP_GRACE_NONE         = 0,
+    TYMP_GRACE_ACCIACCATURA = 1, /* |g...  短倚音(带斜杠) */
+    TYMP_GRACE_APPOGGIATURA = 2, /* |ga... 长倚音 */
+    TYMP_GRACE_AFTER        = 3  /* |gp... 后倚音 */
+};
+enum {
+    TYMP_ORN_TRILL    = 1U << 0,
+    TYMP_ORN_MORDENT  = 1U << 1,
+    TYMP_ORN_IMORDENT = 1U << 2,
+    TYMP_ORN_TURN     = 1U << 3,
+    TYMP_ORN_ITURN    = 1U << 4,
+    TYMP_ORN_ARP_UP   = 1U << 5,
+    TYMP_ORN_ARP_DOWN = 1U << 6,
+    TYMP_ORN_GLISS    = 1U << 7,
+    TYMP_ORN_STACCATO = 1U << 8,
+    TYMP_ORN_TENUTO   = 1U << 9,
+    TYMP_ORN_ACCENT   = 1U << 10,
+    TYMP_ORN_MARCATO  = 1U << 11
+};
+typedef struct {
+    int  degree;    /* 1..8 或 300(绝对音) */
+    char step;      /* A~G */
+    int  alter;     /* -2..2 */
+    int  octave;    /* 0..9 */
+    int  oct_delta; /* 相对八度偏移 (' * .) */
+    int  acc_mode;  /* 0=无, +1=升, -1=降, 2=还原 */
+} GraceNote;
+
 /* ---------------- 音符 ---------------- */
 typedef struct {
     int  col;             /* 乐曲区起点列 */
@@ -108,7 +139,13 @@ typedef struct {
     int  dot;
     int  tm_actual, tm_normal;   /* 连音 */
     char *lyric;
+    char *lyric_ruby;     /* v1.5 读音注释(内联 字[ruby], 不占歌词格) */
     int  tie_lyric;
+    GraceNote graces[8];  /* v1.5 倚音簇(最多 8 音) */
+    int  n_graces;
+    int  grace_kind;      /* TYMP_GRACE_* */
+    unsigned int ornament_mask; /* TYMP_ORN_* 位掩码 */
+    int  trill_alter;     /* 颤音上方音变音: 0=调内, +1=升, -1=降, 2=还原 */
     int  src_line;        /* 溯源: 1-based 物理行号 */
     int  src_col_plus1;   /* 溯源: >0 表示 0-based 源码列+1; 0=同 col; -1=合成延音片 */
     int  origin_kind;     /* 0=直写 1=标记展开 2=@lN复制 3=@lN^±M平行和声 4=等号段 */
@@ -156,11 +193,15 @@ enum {
     TYMP_TEMPO_MODE_RELATIVE = 1  /* |vbr: 3/8倍数拍为附点四分，其余为四分 */
 };
 enum {
-    TYMP_DIR_TEMPO_NONE = 0,
-    TYMP_DIR_TEMPO_VB   = 1,      /* |vbX */
-    TYMP_DIR_TEMPO_VBR  = 2,      /* |vbrX */
-    TYMP_DIR_TEMPO_VS   = 3,      /* |vsA-B */
-    TYMP_DIR_TEMPO_VR   = 4       /* |vr / A tempo */
+    TYMP_DIR_TEMPO_NONE  = 0,
+    TYMP_DIR_TEMPO_VB    = 1,      /* |vbX */
+    TYMP_DIR_TEMPO_VBR   = 2,      /* |vbrX */
+    TYMP_DIR_TEMPO_VS    = 3,      /* |vsA-B */
+    TYMP_DIR_TEMPO_VR    = 4,      /* |vr / |vb / |a tempo */
+    TYMP_DIR_TEMPO_RIT   = 5,      /* |rit / |vi- */
+    TYMP_DIR_TEMPO_RALL  = 6,      /* |rall */
+    TYMP_DIR_TEMPO_ACCEL = 7,      /* |accel / |vi+ */
+    TYMP_DIR_TEMPO_VE    = 8       /* |ve (锁定当前渐变速为新稳态) */
 };
 
 static inline int tymp_is_compound_3_8(int beats, int beat_type) {
@@ -231,6 +272,9 @@ typedef struct {
 typedef struct {
     int start_col;          /* 段起始列(段内首音符列) */
     int mcols, beats, beat_type, fifths, is_minor;
+    char key_root;          /* v1.5 调根音字母(A~G) */
+    int  key_alter;         /* v1.5 调根音升降(-1/0/+1) */
+    int  chord_follow;      /* v1.5 和弦是否随调号移调 */
     double tempo; int tempo_valid;
     double raw_tempo;       /* 组头显式 |vbX / |vbrX 原始数值 */
     double display_tempo;   /* 展示节拍器数值 (3/8倍数拍 |vbr 为附点四分 BPM，其余为四分 BPM) */
@@ -314,6 +358,8 @@ const TympDiag *tymp_diag_data(int *out_n);
 extern int g_diag_line;    /* 当前正在解析的 1-based 文档行号 */
 extern int g_collect_diag; /* 1 = 收集诊断到数组 */
 int    find_metadata_end(const char *line);      /* 返回 || 之后的起始列(-1 = 无) */
+int    tymp_is_comment_only_line(const char *line); /* v1.5 整行 // 或非 lyrics 块注释 */
+char  *tymp_strip_comments_preserve_cols(const char *s, int keep_magic_lyrics); /* v1.5 剥离注释保列对齐 */
 const char *find_lyric_ctl(const char *s);       /* 歌词控制前缀 *l 定位(无则 NULL) */
 int    col_is_cjk(const char *s);                /* UTF-8 首字符是否 CJK */
 int    utf8_len_of(const char *s);
@@ -335,6 +381,7 @@ int    solm_from_step(const GroupState *g, char step);   /* 字母 → 调内唱
 int    parse_timesig_strict(const char *tok, int *out_n, int *out_d);
 int    parse_timesig_is_frac(const char *tok, int *out_n, int *out_d);
 void   parse_timesig(const char *tok, GroupState *g);
+int    tymp_is_keyspec_token(const char *tok);   /* v1.5 严格校验 |=K / |1=K 调号记号 */
 void   parse_keyspec(const char *tok, GroupState *g);
 int    parse_tempo_mark(const char *tok, GroupState *g);
 int    parse_tempo_ratio_mark(const char *tok, double *out_a, double *out_b);

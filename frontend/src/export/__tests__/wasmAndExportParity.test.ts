@@ -37,7 +37,7 @@ const wasmBinPath = path.join(repoRoot, 'frontend', 'public', 'wasm', 'tymp-core
 // A running desktop instance can lock core/*.exe. Accept a newer local release build.
 const nativeDirs = [path.join(repoRoot, 'core'), path.join(repoRoot, 'dist', 'v1.4.1', 'windows', 'core')];
 const buildTime = (dir: string) => fs.statSync(path.join(dir, 'tymp2musicxml.exe'), { throwIfNoEntry: false })?.mtimeMs ?? 0;
-const coreDir = process.env.TYMP_TEST_CORE || nativeDirs.sort((a,b) => buildTime(b) - buildTime(a))[0];
+const coreDir = process.env.TYMP_TEST_CORE || process.env.TYMP_CORE_DIR || nativeDirs.sort((a,b) => buildTime(b) - buildTime(a))[0];
 const nativeXmlExe = path.join(coreDir, 'tymp2musicxml.exe');
 const nativeSvpExe = path.join(coreDir, 'tymp2svp.exe');
 

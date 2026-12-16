@@ -5,6 +5,7 @@
  * chord onset sharing, tie merging, 0xFF 0x58 meter changes, 0xFF 0x51 tempo changes).
  */
 import type { AstResponse } from '../api/types';
+import { sampleSmfTempoEvents } from '../audio/tempoMap';
 
 function writeVLQ(out: number[], value: number): void {
   let v = Math.max(0, Math.floor(value)) >>> 0;
@@ -67,22 +68,22 @@ export function buildSmfFromAst(ast: AstResponse, workIdx = 0): Uint8Array {
   const tracks: number[][] = [];
   let evSeq = 0;
 
-  // Track 0: tempo & meter map
+  // Track 0: tempo, meter & key signature map
   const metaEvs: MidiEv[] = [];
-  const tempoChanges: { tick: number; prio: number; seq: number; bpm: number }[] = [];
   let hasMeter = false;
   let lastB = -1;
   let lastBT = -1;
+  let lastFifths = 99;
+  let lastMinor = -1;
 
   const segs = (ast.timeSegs ?? [])
     .filter((ts) => ts.work === workIdx)
     .map((ts, idx) => ({ ts, idx }))
     .sort((a, b) => a.ts.startCol - b.ts.startCol || a.idx - b.idx);
 
-  let prevSegTempo = -1;
   for (let sIdx = 0; sIdx < segs.length; sIdx++) {
     const { ts } = segs[sIdx];
-    const tk = ts.startCol * 120;
+    const tk = Math.max(0, ts.startCol * 120);
     if (ts.beats > 0 && ts.beatType > 0 && (ts.beats !== lastB || ts.beatType !== lastBT)) {
       metaEvs.push({
         tick: tk,
@@ -94,43 +95,27 @@ export function buildSmfFromAst(ast: AstResponse, workIdx = 0): Uint8Array {
       lastBT = ts.beatType;
       hasMeter = true;
     }
-    // Pure meter-change segments (tempoValid === false) must NEVER clobber an earlier |vbN tempo!
-    const explicitTempo =
-      sIdx === 0 ||
-      ts.tempoValid === true ||
-      (ts.tempoValid === undefined && ts.tempo !== prevSegTempo);
-    if (ts.tempo > 0 && explicitTempo) {
-      tempoChanges.push({ tick: tk, prio: 0, seq: evSeq++, bpm: ts.tempo });
-    }
-    if (ts.tempo > 0) prevSegTempo = ts.tempo;
-  }
-
-  for (const d of ast.directions ?? []) {
-    if (d.work === workIdx && d.kind === 'tempo' && d.tempo > 0) {
-      const tk = Math.max(0, d.col * 120);
-      tempoChanges.push({ tick: tk, prio: 1, seq: evSeq++, bpm: d.tempo });
+    const fifths = Math.max(-7, Math.min(7, Math.round(ts.fifths || 0)));
+    const mi = ts.isMinor ? 1 : 0;
+    if (sIdx === 0 || fifths !== lastFifths || mi !== lastMinor) {
+      metaEvs.push({
+        tick: tk,
+        order: 0,
+        seq: evSeq++,
+        data: [0xff, 0x59, 0x02, fifths & 0xff, mi],
+      });
+      lastFifths = fifths;
+      lastMinor = mi;
     }
   }
 
   if (!hasMeter) {
     metaEvs.push({ tick: 0, order: 0, seq: evSeq++, data: [0xff, 0x58, 0x04, 4, 2, 24, 8] });
   }
-  if (tempoChanges.length === 0) {
-    tempoChanges.push({ tick: 0, prio: 0, seq: evSeq++, bpm: 120 });
-  }
 
-  tempoChanges.sort((a, b) => a.tick - b.tick || a.prio - b.prio || a.seq - b.seq);
-  const collapsed: typeof tempoChanges = [];
-  for (const tc of tempoChanges) {
-    if (collapsed.length > 0 && collapsed[collapsed.length - 1].tick === tc.tick) {
-      collapsed[collapsed.length - 1] = tc;
-    } else {
-      collapsed.push(tc);
-    }
-  }
-
+  const sampledTempos = sampleSmfTempoEvents(ast, workIdx, 2);
   let lastUspq = 0;
-  for (const tc of collapsed) {
+  for (const tc of sampledTempos) {
     const bpm = !Number.isFinite(tc.bpm) || tc.bpm < 1 ? 120 : tc.bpm;
     const rawUspq = Math.floor(60000000.0 / bpm + 0.5);
     const uspq = Math.max(1, Math.min(0xffffff, rawUspq)) >>> 0;

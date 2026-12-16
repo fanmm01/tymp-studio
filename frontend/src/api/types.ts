@@ -17,6 +17,8 @@ export interface AstTimeSeg {
   accu: number;
   fifths: number;
   isMinor: boolean;
+  keyRoot?: string;
+  keyAlter?: number;
   tempo: number;
   displayTempo?: number;
   tempoUnit?: 'quarter' | 'dotted-quarter';
@@ -41,7 +43,8 @@ export type RowRole =
   | 'lyric'
   | 'numeric'
   | 'aux'
-  | 'blank';
+  | 'blank'
+  | 'comment';
 
 export interface AstRow {
   line: number; // 1-based
@@ -51,6 +54,14 @@ export interface AstRow {
   voiceIdx: number;
   ownerVoiceIdx: number;
   pipeSpans: [number, number][];
+}
+
+export interface AstGraceNote {
+  degree: number;
+  step: string;
+  alter: number;
+  octave: number;
+  midi: number;
 }
 
 export interface AstNote {
@@ -83,7 +94,12 @@ export interface AstNote {
   srcSym: number;
   extraOct: number;
   lyric: string | null;
+  lyricRuby?: string | null;
   auxMarks: string[];
+  graceKind?: 'acciaccatura' | 'appoggiatura' | 'after';
+  graces?: AstGraceNote[];
+  ornaments?: string[];
+  trillAlter?: number;
 }
 
 export interface AstVoice {
@@ -142,6 +158,7 @@ export interface AstDirection {
   work: number;
   col: number;
   kind: 'tempo' | 'words' | 'dynamic' | 'wedge' | 'fermata';
+  tempoKind?: 'vb' | 'vbr' | 'vs' | 'vr' | 'atempo' | 'rit' | 'rall' | 'accel' | 've' | 'fermata' | '';
   level: number;
   tempo: number;
   displayTempo?: number;
@@ -215,6 +232,15 @@ export interface SparseLyricDraft {
   text: string;
 }
 
+export interface LyricPronunciation {
+  voiceLine: number;
+  slot: number;
+  col: number;
+  lyricText: string;
+  ruby: string;
+  lang?: string;
+}
+
 export interface StoredChatToolError {
   toolName: string;
   error: string;
@@ -263,6 +289,9 @@ export interface ProjectMeta {
   sv2InstanceId?: string;
   sv2ProjectFilter?: string;
   lyricDrafts?: SparseLyricDraft[];
+  lyricPronunciations?: LyricPronunciation[];
+  vocalEngineByVoice?: Record<string, 'instrument' | 'diffsinger' | 'formant'>;
+  vocalSingerByVoice?: Record<string, string>;
   customKeymap?: Record<string, string>;
 }
 
@@ -339,11 +368,74 @@ export interface SystemInfo {
 
 export interface FileReadResult {
   path: string;
+  displayPath?: string;
+  isExternal?: boolean;
   content: string;
   sha256: string;
   meta: ProjectMeta;
   ast: AstResponse;
   parseError?: string;
+}
+
+export interface ExternalFileEntry {
+  handle: string;
+  absPath: string;
+  name: string;
+  openedAt: string;
+  exists: boolean;
+}
+
+export interface SvsVoicebankInfo {
+  id: string;
+  name: string;
+  languages: string[];
+  approxSizeMb?: number;
+  homepage?: string;
+  downloadUrl?: string;
+  license?: string;
+  attribution?: string;
+  description?: string;
+  preset: boolean;
+  installed: boolean;
+  ready: boolean;
+  installDir?: string;
+  installedAt?: string;
+  sizeBytes?: number;
+  missingReason?: string;
+}
+
+export interface SvsInstallProgress {
+  voicebankId: string;
+  state: 'idle' | 'downloading' | 'extracting' | 'done' | 'error';
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  message?: string;
+}
+
+export interface SvsStatus {
+  available: boolean;
+  workerScript?: string;
+  pythonPath?: string;
+  hasOnnxRuntime: boolean;
+  hasPyPinyin: boolean;
+  providers?: string[];
+  workerLoaded: boolean;
+  voicebanksDir?: string;
+  voicebanks: SvsVoicebankInfo[];
+  cacheCount: number;
+  cacheBytes: number;
+  maxCacheBytes: number;
+  installProgress?: SvsInstallProgress;
+  runtimeHint?: string;
+}
+
+export interface SvsPhraseNote {
+  midi: number;
+  startSec: number;
+  durSec: number;
+  lyric: string;
+  ruby?: string;
 }
 
 export interface PatchProposal {
@@ -423,8 +515,19 @@ export interface Sv2Instance {
   label: string;
   projectFile: string;
   online: boolean;
+  enabled?: boolean;
   allowEval: boolean;
+  hostVersion?: string;
+  bridgeVersion?: string;
   updatedAt: number;
+}
+
+export interface Sv2InstancesResponse {
+  instances: Sv2Instance[];
+  bridgeDir: string;
+  hiddenStale?: number;
+  processRunning?: boolean;
+  processCount?: number;
 }
 
 export interface Sv2PushPlan {

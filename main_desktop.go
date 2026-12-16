@@ -46,6 +46,8 @@ type DesktopApp struct {
 	dirtyFilePath  string
 	closeSyncReady bool
 	forceClose     bool
+	initFileMu     sync.Mutex
+	initialFile    string
 }
 
 func (d *DesktopApp) setDirtyState(dirty bool, filePath string) {
@@ -231,6 +233,63 @@ func (d *DesktopApp) PickWorkspaceDir() (string, error) {
 	return d.svc.SwitchWorkspace(dir)
 }
 
+// PickOpenExternalTymp opens any local `.tymp`/`.txt` file outside the workspace for direct in-place editing.
+func (d *DesktopApp) PickOpenExternalTymp() (*app.FileReadResult, error) {
+	picked, err := runtime.OpenFileDialog(d.ctx, runtime.OpenDialogOptions{
+		Title: "直接打开本地 .tymp 乐谱（原地编辑，不复制到工作区）",
+		Filters: []runtime.FileFilter{
+			{DisplayName: "Tymp 乐谱文件 (*.tymp;*.txt)", Pattern: "*.tymp;*.txt"},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if picked == "" {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return d.svc.OpenExternalFile(ctx, picked)
+}
+
+// PickSaveAsExternalTymp saves the current score to any local `.tymp` path and binds the editor to that file.
+func (d *DesktopApp) PickSaveAsExternalTymp(defaultName, content string) (*app.FileReadResult, error) {
+	if defaultName == "" {
+		defaultName = "untitled.tymp"
+	}
+	dst, err := runtime.SaveFileDialog(d.ctx, runtime.SaveDialogOptions{
+		Title:           "另存为本地 .tymp 乐谱",
+		DefaultFilename: defaultName,
+		Filters: []runtime.FileFilter{
+			{DisplayName: "Tymp 乐谱文件 (*.tymp)", Pattern: "*.tymp"},
+			{DisplayName: "文本乐谱 (*.txt)", Pattern: "*.txt"},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if dst == "" {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return d.svc.SaveAsExternalFile(ctx, dst, content, nil)
+}
+
+// GetInitialExternalFile returns and consumes the positional `.tymp` file passed via CLI / OS file association.
+func (d *DesktopApp) GetInitialExternalFile() (*app.FileReadResult, error) {
+	d.initFileMu.Lock()
+	target := d.initialFile
+	d.initialFile = ""
+	d.initFileMu.Unlock()
+	if target == "" {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return d.svc.OpenExternalFile(ctx, target)
+}
+
 func (d *DesktopApp) SaveExportDialog(defaultName string) (string, error) {
 	return runtime.SaveFileDialog(d.ctx, runtime.SaveDialogOptions{
 		Title:           "导出文件",
@@ -279,6 +338,8 @@ func main() {
 		SoundFontPath:     f.sfPath,
 		Sv2BridgeDir:      f.sv2BridgeDir,
 		AgyPath:           f.agyPath,
+		SVSDir:            f.svsDir,
+		SVSPython:         f.svsPython,
 		AllowAIFullAccess: true,
 		IsDesktop:         true,
 	})
@@ -315,11 +376,12 @@ func main() {
 	}
 
 	dapp := &DesktopApp{
-		svc:       svc,
-		ln:        ln,
-		srv:       localSrv,
-		token:     desktopTok,
-		statePath: statePath,
+		svc:         svc,
+		ln:          ln,
+		srv:         localSrv,
+		token:       desktopTok,
+		statePath:   statePath,
+		initialFile: f.initialFile,
 		winState: desktopwin.WindowState{
 			Width:     bounds.Width,
 			Height:    bounds.Height,

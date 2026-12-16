@@ -32,6 +32,8 @@ export const BottomDrawer: React.FC<BottomDrawerProps> = ({
   const meta = useStudioStore((s) => s.meta);
   const system = useStudioStore((s) => s.system);
   const updateMixerChannel = useStudioStore((s) => s.updateMixerChannel);
+  const updateVoiceVocalConfig = useStudioStore((s) => s.updateVoiceVocalConfig);
+  const setModal = useStudioStore((s) => s.setModal);
   const setCaret = useStudioStore((s) => s.setCaret);
   const showToast = useStudioStore((s) => s.showToast);
 
@@ -180,6 +182,33 @@ export const BottomDrawer: React.FC<BottomDrawerProps> = ({
                     S
                   </button>
                 </div>
+                {(v.isMelody || v.isHarmony || v.lyricLines.length > 0) && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 3, marginTop: 3, borderTop: '1px solid var(--border-subtle)', paddingTop: 4 }}>
+                    <select
+                      value={meta.vocalEngineByVoice?.[String(v.index)] ?? 'instrument'}
+                      style={{ height: 22, fontSize: 10, padding: '0 4px' }}
+                      title="切换该人声轨试听引擎（GM 乐器 / 零下载离线共振峰 / DiffSinger 开源神经声库）"
+                      onChange={(e) =>
+                        updateVoiceVocalConfig(
+                          v.index,
+                          e.target.value as 'instrument' | 'diffsinger' | 'formant'
+                        )
+                      }
+                    >
+                      <option value="instrument">🎹 乐器音色</option>
+                      <option value="formant">🎤 离线人声</option>
+                      <option value="diffsinger">✨ DiffSinger</option>
+                    </select>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost-border"
+                      style={{ height: 20, fontSize: 10 }}
+                      onClick={() => setModal('vocal-synth')}
+                    >
+                      声库管理…
+                    </button>
+                  </div>
+                )}
               </div>
             );
           })}

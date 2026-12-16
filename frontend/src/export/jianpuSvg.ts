@@ -185,7 +185,8 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
   const marginTop = 44.0;
   const marginBot = 46.0;
   const labelW = 58.0;
-  const staffH = 56.0;
+  const hasAnyRuby = showLyrics && voices.some((v) => (v.notes ?? []).some((n) => Boolean(n.lyricRuby)));
+  const staffH = hasAnyRuby ? 66.0 : 56.0;
   const chordRowH = 18.0;
   const sysGap = 26.0;
 
@@ -201,7 +202,7 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
     pageNo++;
     parts = [
       `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${pageW.toFixed(0)} ${pageH.toFixed(0)}" width="210mm" height="297mm" style="background:#ffffff;font-family:'Noto Sans SC','Microsoft YaHei','PingFang SC',sans-serif">`,
-      `<defs><style>.jp-num{font-family:'JetBrains Mono','Consolas','Noto Sans SC',monospace;font-weight:600;fill:#111827}.jp-lyr{font-size:11px;fill:#1f2937}.jp-chd{font-family:'Inter','Segoe UI',sans-serif;font-size:10.5px;font-weight:700;fill:#374151}.jp-meta{font-size:12px;fill:#374151}.jp-bar{stroke:#111827;stroke-width:1.1}.jp-ul{stroke:#111827;stroke-width:1.15;stroke-linecap:square}.jp-tie{fill:none;stroke:#111827;stroke-width:1}</style></defs>`,
+      `<defs><style>.jp-num{font-family:'JetBrains Mono','Consolas','Noto Sans SC',monospace;font-weight:600;fill:#111827}.jp-lyr{font-size:11px;fill:#1f2937}.jp-ruby{font-size:7.5px;fill:#4b5563;font-family:'Inter','Segoe UI',sans-serif}.jp-orn{font-size:9px;font-weight:700;font-style:italic;fill:#1f2937}.jp-chd{font-family:'Inter','Segoe UI',sans-serif;font-size:10.5px;font-weight:700;fill:#374151}.jp-meta{font-size:12px;fill:#374151}.jp-bar{stroke:#111827;stroke-width:1.1}.jp-ul{stroke:#111827;stroke-width:1.15;stroke-linecap:square}.jp-tie{fill:none;stroke:#111827;stroke-width:1}</style></defs>`,
     ];
     if (pageNo === 1) {
       parts.push(`<text x="${f1(pageW / 2)}" y="72" text-anchor="middle" font-size="24" font-weight="700" fill="#111827">${escXML(w.title || 'Untitled')}</text>`);
@@ -381,6 +382,16 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
           const accOff = isFracGrp ? 6.2 : 7.6;
           parts.push(`<text x="${f1(nx - accOff)}" y="${f1(noteY - 6.2)}" text-anchor="middle" font-size="8" fill="#111827">${accStr}</text>`);
         }
+        // v1.5.0 Grace notes (small superscript digits before/after main note)
+        if (nt.graces && nt.graces.length > 0 && sp.startColF >= cLo - 1e-6) {
+          const isPost = nt.graceKind === 'after';
+          const gStr = nt.graces.map((g) => String(g.degree || 1)).join('');
+          const gx = isPost ? nx + 10.5 : nx - 11.5;
+          parts.push(`<text x="${f1(gx)}" y="${f1(noteY - 7.5)}" text-anchor="middle" font-size="8.5" class="jp-num">${escXML(gStr)}</text>`);
+          if (nt.graceKind === 'acciaccatura') {
+            parts.push(`<line x1="${f1(gx - 4)}" y1="${f1(noteY - 6.5)}" x2="${f1(gx + 4)}" y2="${f1(noteY - 12.5)}" stroke="#111827" stroke-width="0.8"/>`);
+          }
+        }
         parts.push(`<text x="${f1(nx)}" y="${f1(noteY)}" text-anchor="middle" font-size="14.5" class="jp-num">${dig}</text>`);
 
         let qRatio = visDurF / 4.0;
@@ -454,10 +465,37 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
           if (tx2 <= nx + 4) tx2 = Math.min(sysX + sysW, nx + visDurF * colW);
           parts.push(`<path d="M ${f1(nx + 3)} ${f1(noteY - 12)} Q ${f1((nx + tx2) / 2)} ${f1(noteY - 19)} ${f1(tx2 - 2)} ${f1(noteY - 12)}" class="jp-tie"/>`);
         }
+        // v1.5.0 Ornaments & articulations above note
+        if (nt.ornaments && nt.ornaments.length > 0 && sp.startColF >= cLo - 1e-6) {
+          const ornMap: Record<string, string> = {
+            trill: nt.trillAlter && nt.trillAlter > 0 ? 'tr♯' : nt.trillAlter && nt.trillAlter < 0 ? 'tr♭' : 'tr',
+            mordent: '∿',
+            'inverted-mordent': '∿̵',
+            turn: '∽',
+            'inverted-turn': '∽̵',
+            arpeggio: '𝆃',
+            'arpeggio-down': '↓𝆃',
+            glissando: '〰',
+            staccato: '▼',
+            tenuto: '—',
+            accent: '>',
+            marcato: '^',
+          };
+          const ornText = nt.ornaments.map((o) => ornMap[o] || '').filter(Boolean).join(' ');
+          if (ornText) {
+            const oy = noteY - 16 - highDots * 4;
+            parts.push(`<text x="${f1(nx)}" y="${f1(oy)}" text-anchor="middle" class="jp-orn">${escXML(ornText)}</text>`);
+          }
+        }
         if (showLyrics && sp.startColF >= cLo - 1e-6) {
           const lyr = nt.lyric !== null && nt.lyric !== undefined ? nt.lyric : nt.tieLyric ? '—' : '';
           if (lyr !== '') {
-            parts.push(`<text x="${f1(nx)}" y="${f1(noteY + 25)}" text-anchor="middle" class="jp-lyr">${escXML(lyr)}</text>`);
+            const rubyY = noteY + 21;
+            const lyrY = hasAnyRuby ? noteY + 32 : noteY + 25;
+            if (nt.lyricRuby) {
+              parts.push(`<text x="${f1(nx)}" y="${f1(rubyY)}" text-anchor="middle" class="jp-ruby">${escXML(nt.lyricRuby)}</text>`);
+            }
+            parts.push(`<text x="${f1(nx)}" y="${f1(lyrY)}" text-anchor="middle" class="jp-lyr">${escXML(lyr)}</text>`);
           }
         }
       }

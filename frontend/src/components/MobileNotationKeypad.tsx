@@ -12,7 +12,7 @@ import {
   Volume2,
 } from 'lucide-react';
 import { audioEngine } from '../audio/AudioEngine';
-import { dispatchGridAction } from '../canvas/gridActionBus';
+import { dispatchGridAction, dispatchLyricAction } from '../canvas/gridActionBus';
 import type { TouchSelectMode } from '../canvas/touchGestureController';
 import type { AuxSym } from '../editor/auxTransaction';
 import { getActiveTimeSeg } from '../editor/beatNavigation';
@@ -29,7 +29,11 @@ export const METER_PRESETS = [
 ] as const;
 
 export const KEY_PRESETS = [
-  '|=C', '|=G', '|=D', '|=A', '|=F', '|=bB', '|=bE', '|=Am', '|=Em', '|=Dm',
+  '|=C', '|=G', '|=D', '|=A', '|=F', '|=bB', '|=bE', '|=bA', '|=bD', '|=Am', '|=Em', '|=Dm', '|=Fm',
+] as const;
+
+export const ORNAMENT_PRESETS = [
+  '|g3', '|ga3', '|tr', '|mord', '|turn', '|arp', '|stac', '|。',
 ] as const;
 
 export const DYN_PRESETS = [
@@ -232,6 +236,7 @@ interface Props {
   collapsed: boolean;
   onToggleCollapsed: () => void;
   compact?: boolean;
+  lyricMode?: boolean;
 }
 
 export const MobileNotationKeypad: React.FC<Props> = ({
@@ -240,6 +245,7 @@ export const MobileNotationKeypad: React.FC<Props> = ({
   collapsed,
   onToggleCollapsed,
   compact = false,
+  lyricMode = false,
 }) => {
   const ast = useStudioStore((s) => s.ast);
   const caret = useStudioStore((s) => s.caret);
@@ -281,6 +287,150 @@ export const MobileNotationKeypad: React.FC<Props> = ({
   const shiftBsHold = useHoldRepeat(() => {
     dispatchGridAction({ kind: 'backspace', shift: true });
   });
+
+  // Pillar 2b: While editing lyrics on mobile, NEVER keep note/aux keypad active (prevents stray `-` flattening off-screen notes!).
+  // Render a compact Lyric Symbol Accessory Strip whose buttons use onPointerDown(preventDefault) to preserve IME focus.
+  if (lyricMode) {
+    const lyricSymbols: Array<{ label: string; text: string; title: string; accent?: boolean }> = [
+      { label: '-', text: '-', title: '延音 / 拖腔 (-)', accent: true },
+      { label: '+', text: '+', title: '连唱/加号 (+)' },
+      { label: '，', text: '，', title: '中文逗号（不占音符格）' },
+      { label: '。', text: '。', title: '中文句号（不占音符格）' },
+      { label: '、', text: '、', title: '顿号（不占音符格）' },
+      { label: '？', text: '？', title: '问号（不占音符格）' },
+      { label: '！', text: '！', title: '感叹号（不占音符格）' },
+      { label: '……', text: '……', title: '省略号（不占音符格）' },
+    ];
+    return (
+      <section
+        className="mobile-keypad compact"
+        data-testid="mobile-lyric-strip"
+        aria-label="歌词符号辅助条"
+        onMouseDown={(e) => e.preventDefault()}
+        onPointerDown={(e) => e.preventDefault()}
+        style={{ padding: '5px 6px', gap: 4 }}
+      >
+        <div className="mk-util-row" style={{ gap: 4, flexWrap: 'nowrap', overflowX: 'auto' }}>
+          <span
+            className="badge badge-accent"
+            style={{ fontSize: 10, padding: '2px 6px', flexShrink: 0 }}
+          >
+            歌词模式
+          </span>
+          {lyricSymbols.map((sym) => (
+            <button
+              key={sym.label}
+              type="button"
+              className={`mk-util-btn ${sym.accent ? 'active' : ''}`}
+              data-testid={`ml-sym-${sym.label}`}
+              title={sym.title}
+              style={{ minWidth: 34, padding: '0 8px', fontWeight: 700 }}
+              onPointerDown={(e) => {
+                e.preventDefault();
+                hapticTap('light');
+                dispatchLyricAction({ kind: 'insert_text', text: sym.text });
+              }}
+            >
+              {sym.label}
+            </button>
+          ))}
+          <button
+            type="button"
+            className="mk-util-btn aux"
+            data-testid="ml-sym-ruby"
+            title="插入读音注音括号 []（如 长[cháng]）"
+            style={{ padding: '0 8px', flexShrink: 0 }}
+            onPointerDown={(e) => {
+              e.preventDefault();
+              hapticTap('light');
+              dispatchLyricAction({ kind: 'insert_ruby' });
+            }}
+          >
+            [注音]
+          </button>
+        </div>
+        <div className="mk-util-row" style={{ gap: 4, justifyContent: 'space-between' }}>
+          <div style={{ display: 'flex', gap: 4 }}>
+            <button
+              type="button"
+              className="mk-util-btn"
+              data-testid="ml-space"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                hapticTap('light');
+                dispatchLyricAction({ kind: 'insert_text', text: ' ' });
+              }}
+            >
+              空格
+            </button>
+            <button
+              type="button"
+              className="mk-util-btn mk-icon"
+              aria-label="光标左移"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                hapticTap('light');
+                dispatchLyricAction({ kind: 'move_caret', delta: -1 });
+              }}
+            >
+              <ArrowLeft size={15} />
+            </button>
+            <button
+              type="button"
+              className="mk-util-btn mk-icon"
+              aria-label="光标右移"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                hapticTap('light');
+                dispatchLyricAction({ kind: 'move_caret', delta: 1 });
+              }}
+            >
+              <ArrowRight size={15} />
+            </button>
+            <button
+              type="button"
+              className="mk-util-btn mk-icon"
+              aria-label="退格删除"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                hapticTap('light');
+                dispatchLyricAction({ kind: 'backspace' });
+              }}
+            >
+              <Delete size={15} />
+            </button>
+          </div>
+          <div style={{ display: 'flex', gap: 4 }}>
+            <button
+              type="button"
+              className="mk-util-btn"
+              data-testid="ml-cancel"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                hapticTap('light');
+                dispatchLyricAction({ kind: 'cancel' });
+              }}
+            >
+              ✕ 取消
+            </button>
+            <button
+              type="button"
+              className="mk-util-btn active"
+              data-testid="ml-commit"
+              style={{ padding: '0 12px', fontWeight: 700 }}
+              onPointerDown={(e) => {
+                e.preventDefault();
+                hapticTap('medium');
+                dispatchLyricAction({ kind: 'commit' });
+              }}
+            >
+              ✓ 确认
+            </button>
+          </div>
+        </div>
+      </section>
+    );
+  }
 
   if (collapsed) {
     return (

@@ -83,6 +83,9 @@ export const TopBar: React.FC<TopBarProps> = ({
   const isCompactMeta = topBarTier !== 'full';
 
   const filePath = useStudioStore((s) => s.filePath);
+  const fileDisplayPath = useStudioStore((s) => s.fileDisplayPath);
+  const fileIsExternal = useStudioStore((s) => s.fileIsExternal);
+  const meta = useStudioStore((s) => s.meta);
   const dirty = useStudioStore((s) => s.dirty);
   const saveState = useStudioStore(s => s.saveState);
   const saveBadge = filePath && <small className="save-state" role="status">
@@ -484,6 +487,14 @@ export const TopBar: React.FC<TopBarProps> = ({
                       : '下载 Full SF3 (51MB)'}
                   </button>
                 )}
+                <button
+                  type="button"
+                  className="btn btn-ghost-border"
+                  style={{ minHeight: 40 }}
+                  onClick={() => { setOverflowOpen(false); setModal('vocal-synth'); }}
+                >
+                  <Mic2 size={14} /> 开源歌声合成 (DiffSinger)
+                </button>
                 {auth?.authEnabled && auth.authenticated && (
                   <button
                     className="btn btn-danger"
@@ -517,8 +528,9 @@ export const TopBar: React.FC<TopBarProps> = ({
             <span>Tymp Studio</span>
           </div>
         )}
-        <div className="file-badge" title={filePath || '未打开文件'}>
+        <div className="file-badge" title={fileDisplayPath || filePath || '未打开文件'}>
           {saveBadge}{dirty && <span className="dirty-dot" title="有未保存改动" />}
+          {fileIsExternal && <span className="badge badge-info" style={{ fontSize: 9, padding: '0 4px' }}>外部</span>}
           <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
             {filePath ? filePath.split('/').pop() : '未打开'}
           </span>
@@ -707,6 +719,25 @@ export const TopBar: React.FC<TopBarProps> = ({
             <Mic2 size={13} /> SV2
           </button>
         )}
+        {!isTight && (
+          <button
+            className="btn"
+            onClick={() => setModal('vocal-synth')}
+            title="开源歌声合成试听 (DiffSinger ONNX / 离线共振峰) 与声库管理"
+          >
+            <Mic2 size={13} />{' '}
+            {(() => {
+              const vals = Object.entries(meta.vocalEngineByVoice ?? {});
+              const ds = vals.find(([, v]) => v === 'diffsinger');
+              if (ds) {
+                const sid = meta.vocalSingerByVoice?.[ds[0]] || 'CHiAKi';
+                return sid.includes('qixuan') ? '绮萱' : sid.includes('chiaki') ? 'CHiAKi' : 'DiffSinger';
+              }
+              if (vals.some(([, v]) => v === 'formant')) return '离线人声';
+              return '歌声';
+            })()}
+          </button>
+        )}
         <button
           className={`btn btn-icon ${bottomTab ? 'btn-active' : ''}`}
           onClick={() => setBottomTab(bottomTab ?? 'mixer')}
@@ -875,7 +906,14 @@ export const TopBar: React.FC<TopBarProps> = ({
                 >
                   <HelpCircle size={13} /> <span>快捷键指南</span>
                 </button>
-                {auth?.authEnabled && auth.authenticated && (
+                  <button
+                    type="button"
+                    className="desktop-overflow-item"
+                    onClick={() => { setDesktopOverflowOpen(false); setModal('vocal-synth'); }}
+                  >
+                    <Mic2 size={13} /> <span>开源歌声合成 (DiffSinger)</span>
+                  </button>
+                  {auth?.authEnabled && auth.authenticated && (
                   <>
                     <div className="desktop-overflow-sep" />
                     <button

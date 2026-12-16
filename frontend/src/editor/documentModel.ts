@@ -62,17 +62,52 @@ export function joinDocLines(p: ParsedLines): string {
   return p.trailingNewline ? body + p.eol : body;
 }
 
+/**
+ * Finds the first `||` bar separator on `line` outside `//` line/trailing comments and
+ * `/* ... *\/` block comments (preserving legacy `/*lyrics*\/` before `||`).
+ */
+export function findUncommentedDoubleBar(line: string): number {
+  let i = 0;
+  const n = line.length;
+  while (i < n) {
+    if (line[i] === '/' && line[i + 1] === '/') {
+      return -1; // rest of line is a line/trailing comment
+    }
+    if (line[i] === '/' && line[i + 1] === '*') {
+      const close = line.indexOf('*/', i + 2);
+      if (close < 0) return -1;
+      i = close + 2;
+      continue;
+    }
+    if (line[i] === '|' && line[i + 1] === '|') {
+      return i;
+    }
+    i++;
+  }
+  return -1;
+}
+
+export function isCommentLineText(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('//')) return true;
+  if (trimmed.startsWith('/*') && trimmed.endsWith('*/') && !trimmed.includes('||')) {
+    return true;
+  }
+  return false;
+}
+
 export function detectHeadWidth(lines: string[], fallback = 64): number {
   let maxW = -1;
   for (const ln of lines) {
-    const idx = ln.indexOf('||');
+    const idx = findUncommentedDoubleBar(ln);
     if (idx >= 0 && idx > maxW) maxW = idx;
   }
   return maxW >= 0 ? maxW : fallback;
 }
 
 export function splitHeadMusic(line: string): { head: string; hasBar: boolean; music: string } {
-  const idx = line.indexOf('||');
+  const idx = findUncommentedDoubleBar(line);
   if (idx >= 0) {
     return { head: line.slice(0, idx), hasBar: true, music: line.slice(idx + 2) };
   }

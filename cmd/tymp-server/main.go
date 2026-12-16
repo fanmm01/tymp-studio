@@ -44,6 +44,8 @@ type fileConfig struct {
 	MuseScore4Path         string `json:"musescore"`
 	SoundFontPath          string `json:"soundfont"`
 	Sv2BridgeDir           string `json:"sv2Bridge"`
+	SVSDir                 string `json:"svsDir"`
+	SVSPython              string `json:"svsPython"`
 	AgyPath                string `json:"agy"`
 	AgyPathAlias           string `json:"agyPath"` // backward-compatible alias for configs using agyPath
 	DisableAI              *bool  `json:"disableAi"`
@@ -74,6 +76,8 @@ type cliOptions struct {
 	ms4Path                string
 	sfPath                 string
 	sv2BridgeDir           string
+	svsDir                 string
+	svsPython              string
 	agyPath                string
 	disableAI              bool
 	disableRegister        bool
@@ -140,6 +144,8 @@ func applyFileConfig(opts *cliOptions, fc fileConfig, setFlags map[string]bool) 
 	setStr("musescore", &opts.ms4Path, fc.MuseScore4Path)
 	setStr("soundfont", &opts.sfPath, fc.SoundFontPath)
 	setStr("sv2-bridge", &opts.sv2BridgeDir, fc.Sv2BridgeDir)
+	setStr("svs-dir", &opts.svsDir, fc.SVSDir)
+	setStr("svs-python", &opts.svsPython, fc.SVSPython)
 	agyCfg := strings.TrimSpace(fc.AgyPath)
 	if agyCfg == "" {
 		agyCfg = strings.TrimSpace(fc.AgyPathAlias)
@@ -177,6 +183,8 @@ func parseOptions(args []string) (cliOptions, error) {
 	fs.StringVar(&o.ms4Path, "musescore", "", "Optional MuseScore 4 executable path")
 	fs.StringVar(&o.sfPath, "soundfont", "", "Optional SoundFont .sf2/.sf3 file path")
 	fs.StringVar(&o.sv2BridgeDir, "sv2-bridge", "", "Optional sv2-realtime-bridge v2.0 directory")
+	fs.StringVar(&o.svsDir, "svs-dir", os.Getenv("TYMP_SVS_DIR"), "Optional directory for DiffSinger SVS voicebanks and phrase cache")
+	fs.StringVar(&o.svsPython, "svs-python", os.Getenv("TYMP_SVS_PYTHON"), "Optional Python interpreter path for svs_worker/tymp_svs_worker.py")
 	fs.StringVar(&o.agyPath, "agy", os.Getenv("TYMP_AGY_PATH"), "Optional Antigravity agy CLI path (or TYMP_AGY_PATH)")
 	fs.BoolVar(&o.disableAI, "disable-ai", false, "Explicitly disable AI proxy even if agy CLI is installed on this host")
 	fs.BoolVar(&o.disableRegister, "disable-register", false, "Disable public multi-user account registration (existing accounts can still log in)")
@@ -454,6 +462,8 @@ func main() {
 		MuseScore4Path:    opts.ms4Path,
 		SoundFontPath:     opts.sfPath,
 		Sv2BridgeDir:      opts.sv2BridgeDir,
+		SVSDir:            opts.svsDir,
+		SVSPython:         opts.svsPython,
 		AgyPath:           opts.agyPath,
 		DisableAI:         opts.disableAI,
 		DisableRegister:   opts.disableRegister,

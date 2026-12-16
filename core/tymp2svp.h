@@ -31,6 +31,8 @@ typedef struct {
     int     seq;            /* 稳定排序键 */
     int     src_col;        /* 原始列号 */
     char    lyrics[128];    /* 清洗后的 UTF-8 歌词 */
+    char    phonemes[64];   /* v1.5 显式音素覆盖(如 [p:sh i]) */
+    char    ruby[64];       /* v1.5 原始读音注释(如 cháng / yue:sam1) */
     char    uuid[37];
 } SvpNote;
 

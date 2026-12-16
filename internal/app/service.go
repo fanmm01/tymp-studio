@@ -18,27 +18,31 @@ import (
 	"tymp-studio/internal/engine"
 	"tymp-studio/internal/jianpu"
 	"tymp-studio/internal/sv2"
+	"tymp-studio/internal/svs"
 	"tymp-studio/internal/syncclient"
 	"tymp-studio/internal/workspace"
 )
 
 // Version identifies the Tymp Studio / tymp-server application release version.
-const Version = "1.4.4.1"
+const Version = "1.5.0"
 
 type Options struct {
 	WorkspaceDir      string
 	CoreDir           string
 	MuseScore4Path    string
-	SoundFontPath     string
-	Sv2BridgeDir      string
-	AgyPath           string
+	SoundFontPath      string
+	Sv2BridgeDir       string
+	SVSDir             string
+	SVSPython          string
+	AgyPath            string
 	DisableAI         bool
 	DisableRegister   bool
 	AllowAIFullAccess bool
-	IsDesktop         bool
-	CloudConfigPath   string // optional override for desktop cloud_sync.json (used in tests)
-	BrainBaseDir      string // optional override for ~/.gemini/antigravity-cli/brain (used in tests)
-	AuthConfig        auth.Config
+	IsDesktop          bool
+	CloudConfigPath    string // optional override for desktop cloud_sync.json (used in tests)
+	ExternalConfigPath string // optional override for desktop external_recent.json (used in tests)
+	BrainBaseDir       string // optional override for ~/.gemini/antigravity-cli/brain (used in tests)
+	AuthConfig         auth.Config
 }
 
 type Event struct {
@@ -71,8 +75,10 @@ type Service struct {
 	Sv2Bridge *sv2.BridgeClient
 	Converter *converter.Pipeline
 	Audio     *audio.Server
+	SVS       *svs.Manager
 	AI        *ai.Orchestrator
-	Cloud     *syncclient.Manager // non-nil strictly in desktop GUI mode (IsDesktop=true)
+	Cloud     *syncclient.Manager   // non-nil strictly in desktop GUI mode (IsDesktop=true)
+	ExtFiles  *ExternalFileRegistry // non-nil strictly in desktop GUI mode (IsDesktop=true)
 
 	subMu sync.RWMutex
 	subs  map[int]func(Event)
@@ -104,12 +110,14 @@ type SystemInfo struct {
 }
 
 type FileReadResult struct {
-	Path       string                 `json:"path"`
-	Content    string                 `json:"content"`
-	SHA256     string                 `json:"sha256"`
-	Meta       *workspace.ProjectMeta `json:"meta"`
-	AST        json.RawMessage        `json:"ast"`
-	ParseError string                 `json:"parseError,omitempty"`
+	Path        string                 `json:"path"`
+	DisplayPath string                 `json:"displayPath,omitempty"`
+	IsExternal  bool                   `json:"isExternal,omitempty"`
+	Content     string                 `json:"content"`
+	SHA256      string                 `json:"sha256"`
+	Meta        *workspace.ProjectMeta `json:"meta"`
+	AST         json.RawMessage        `json:"ast"`
+	ParseError  string                 `json:"parseError,omitempty"`
 }
 
 type ImportResult struct {
@@ -158,9 +166,17 @@ func NewService(opts Options) (*Service, error) {
 	}
 	eng := engine.New(opts.CoreDir)
 	svpExp := sv2.NewExporter(eng)
-	bridge := sv2.NewBridgeClient(opts.Sv2BridgeDir, svpExp)
+	sv2Dir := strings.TrimSpace(opts.Sv2BridgeDir)
+	if sv2Dir == "" && opts.IsDesktop {
+		sv2Dir = sv2.ResolveDesktopBridgeDir("")
+	}
+	bridge := sv2.NewBridgeClient(sv2Dir, svpExp)
 	conv := converter.New(eng, svpExp, opts.MuseScore4Path)
 	aud := audio.NewServer(opts.SoundFontPath)
+	svsMgr := svs.NewManager(svs.Options{
+		DataDir:    opts.SVSDir,
+		PythonPath: opts.SVSPython,
+	})
 
 	s := &Service{
 		Opts:      opts,
@@ -171,6 +187,7 @@ func NewService(opts Options) (*Service, error) {
 		Sv2Bridge: bridge,
 		Converter: conv,
 		Audio:     aud,
+		SVS:       svsMgr,
 		subs:      make(map[int]func(Event)),
 		userSvcs:  make(map[string]*Service),
 	}
@@ -186,6 +203,7 @@ func NewService(opts Options) (*Service, error) {
 		}
 	})
 	if opts.IsDesktop {
+		s.ExtFiles = NewExternalFileRegistry(opts.ExternalConfigPath)
 		s.Cloud = syncclient.NewManager(opts.CloudConfigPath, func(path, source, sha string) {
 			s.Broadcast(Event{Topic: "file_changed", Data: map[string]string{
 				"path":          path,
@@ -263,6 +281,9 @@ func (s *Service) Close() {
 	s.userMu.Unlock()
 	if s.Cloud != nil {
 		s.Cloud.Close()
+	}
+	if s.SVS != nil {
+		s.SVS.Close()
 	}
 	if s.Engine != nil {
 		s.Engine.Close()
@@ -356,6 +377,7 @@ func (s *Service) ForSession(sess *auth.Session) (*Service, error) {
 		Sv2Bridge: rootSvc.Sv2Bridge,
 		Converter: rootSvc.Converter,
 		Audio:     rootSvc.Audio,
+		SVS:       rootSvc.SVS,
 		owner:     uname,
 		parent:    rootSvc,
 	}
@@ -471,6 +493,25 @@ func (s *Service) ListFiles(dir string) ([]workspace.Entry, error) {
 // OpenScoreRaw reads a score and its sidecar metadata without invoking the C99 AST daemon.
 // Used by lightweight mobile sync (?raw=1) and zero-core cloud relay deployments.
 func (s *Service) OpenScoreRaw(rel string) (*FileReadResult, error) {
+	if IsExternalHandle(rel) {
+		if !s.Opts.IsDesktop || s.ExtFiles == nil {
+			return nil, workspace.ErrPathEscape
+		}
+		content, sha, absPath, err := s.ExtFiles.ReadFile(rel)
+		if err != nil {
+			return nil, err
+		}
+		meta, _ := s.ExtFiles.LoadMeta(rel)
+		return &FileReadResult{
+			Path:        rel,
+			DisplayPath: absPath,
+			IsExternal:  true,
+			Content:     content,
+			SHA256:      sha,
+			Meta:        meta,
+			AST:         json.RawMessage(`{"version":1,"parseMs":0,"headWidth":64,"works":[],"voices":[],"rows":[],"groups":[],"timeSegs":[],"chords":[],"marks":[],"directions":[],"diagnostics":[]}`),
+		}, nil
+	}
 	st := s.currentStore()
 	content, sha, err := st.ReadFile(rel)
 	if err != nil {
@@ -487,12 +528,32 @@ func (s *Service) OpenScoreRaw(rel string) (*FileReadResult, error) {
 }
 
 func (s *Service) OpenScore(ctx context.Context, rel string) (*FileReadResult, error) {
-	st := s.currentStore()
-	content, sha, err := st.ReadFile(rel)
-	if err != nil {
-		return nil, err
+	var (
+		content     string
+		sha         string
+		displayPath string
+		isExternal  bool
+		meta        *workspace.ProjectMeta
+		err         error
+	)
+	if IsExternalHandle(rel) {
+		if !s.Opts.IsDesktop || s.ExtFiles == nil {
+			return nil, workspace.ErrPathEscape
+		}
+		content, sha, displayPath, err = s.ExtFiles.ReadFile(rel)
+		if err != nil {
+			return nil, err
+		}
+		isExternal = true
+		meta, _ = s.ExtFiles.LoadMeta(rel)
+	} else {
+		st := s.currentStore()
+		content, sha, err = st.ReadFile(rel)
+		if err != nil {
+			return nil, err
+		}
+		meta, _ = st.LoadMeta(rel)
 	}
-	meta, _ := st.LoadMeta(rel)
 	ast, err := s.Engine.ParseAST(ctx, content, false)
 	parseErr := ""
 	if err != nil {
@@ -500,13 +561,53 @@ func (s *Service) OpenScore(ctx context.Context, rel string) (*FileReadResult, e
 		ast = json.RawMessage(`{"version":1,"parseMs":0,"headWidth":64,"works":[],"voices":[],"rows":[],"groups":[],"timeSegs":[],"chords":[],"marks":[],"directions":[],"diagnostics":[]}`)
 	}
 	return &FileReadResult{
-		Path:       rel,
-		Content:    content,
-		SHA256:     sha,
-		Meta:       meta,
-		AST:        ast,
-		ParseError: parseErr,
+		Path:        rel,
+		DisplayPath: displayPath,
+		IsExternal:  isExternal,
+		Content:     content,
+		SHA256:      sha,
+		Meta:        meta,
+		AST:         ast,
+		ParseError:  parseErr,
 	}, nil
+}
+
+// OpenExternalFile registers and opens any `.tymp`/`.txt` file outside the workspace for in-place editing (desktop only).
+func (s *Service) OpenExternalFile(ctx context.Context, absPath string) (*FileReadResult, error) {
+	if !s.Opts.IsDesktop || s.ExtFiles == nil {
+		return nil, workspace.ErrPathEscape
+	}
+	entry, err := s.ExtFiles.Register(absPath, false)
+	if err != nil {
+		return nil, err
+	}
+	return s.OpenScore(ctx, entry.Handle)
+}
+
+// SaveAsExternalFile writes score content to any user-chosen `.tymp`/`.txt` path outside the workspace (desktop only).
+func (s *Service) SaveAsExternalFile(ctx context.Context, absPath, content string, meta *workspace.ProjectMeta) (*FileReadResult, error) {
+	if !s.Opts.IsDesktop || s.ExtFiles == nil {
+		return nil, workspace.ErrPathEscape
+	}
+	entry, err := s.ExtFiles.Register(absPath, true)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.ExtFiles.AtomicWriteIfMatch(entry.Handle, content, "", true, "save-as"); err != nil {
+		return nil, err
+	}
+	if meta != nil {
+		_ = s.ExtFiles.SaveMeta(entry.Handle, meta)
+	}
+	return s.OpenScore(ctx, entry.Handle)
+}
+
+// ListRecentExternalFiles returns recently opened desktop external `.tymp` files.
+func (s *Service) ListRecentExternalFiles() ([]ExternalFileEntry, error) {
+	if !s.Opts.IsDesktop || s.ExtFiles == nil {
+		return nil, workspace.ErrPathEscape
+	}
+	return s.ExtFiles.ListRecent(), nil
 }
 
 // ImportLocalFile imports a score directly from a local file path into the workspace (zero HTTP multipart overhead).
@@ -568,6 +669,21 @@ func (s *Service) SaveScore(rel, content string, reason string) (string, error) 
 
 // SaveScoreChecked verifies optional workspaceRoot & expectedSHA atomically before writing.
 func (s *Service) SaveScoreChecked(rel, content, expectedSHA, workspaceRoot, reason string) (string, error) {
+	if IsExternalHandle(rel) {
+		if !s.Opts.IsDesktop || s.ExtFiles == nil {
+			return "", workspace.ErrPathEscape
+		}
+		sha, err := s.ExtFiles.AtomicWriteIfMatch(rel, content, expectedSHA, true, reason)
+		if err != nil {
+			return "", err
+		}
+		s.Broadcast(Event{Topic: "file_changed", Data: map[string]string{
+			"path":   rel,
+			"source": "save",
+			"sha256": sha,
+		}})
+		return sha, nil
+	}
 	st := s.currentStore()
 	if strings.TrimSpace(workspaceRoot) != "" && !sameWorkspaceRoot(workspaceRoot, st.Root()) {
 		return "", fmt.Errorf("%w: 请求工作区 %q 与当前活动工作区 %q 不一致，已拒绝写入", ErrWorkspaceMismatch, workspaceRoot, st.Root())
@@ -785,6 +901,12 @@ func (s *Service) ExportTempBytes(ctx context.Context, content string, req conve
 }
 
 func (s *Service) SaveMetaChecked(rel string, meta *workspace.ProjectMeta, workspaceRoot string) error {
+	if IsExternalHandle(rel) {
+		if !s.Opts.IsDesktop || s.ExtFiles == nil {
+			return workspace.ErrPathEscape
+		}
+		return s.ExtFiles.SaveMeta(rel, meta)
+	}
 	st := s.currentStore()
 	if strings.TrimSpace(workspaceRoot) != "" && !sameWorkspaceRoot(workspaceRoot, st.Root()) {
 		return fmt.Errorf("%w: 元数据保存工作区不匹配", ErrWorkspaceMismatch)
@@ -793,18 +915,45 @@ func (s *Service) SaveMetaChecked(rel string, meta *workspace.ProjectMeta, works
 }
 
 func (s *Service) LoadMeta(rel string) (*workspace.ProjectMeta, error) {
+	if IsExternalHandle(rel) {
+		if !s.Opts.IsDesktop || s.ExtFiles == nil {
+			return nil, workspace.ErrPathEscape
+		}
+		return s.ExtFiles.LoadMeta(rel)
+	}
 	return s.currentStore().LoadMeta(rel)
 }
 
 func (s *Service) SaveMeta(rel string, meta *workspace.ProjectMeta) error {
+	if IsExternalHandle(rel) {
+		if !s.Opts.IsDesktop || s.ExtFiles == nil {
+			return workspace.ErrPathEscape
+		}
+		return s.ExtFiles.SaveMeta(rel, meta)
+	}
 	return s.currentStore().SaveMeta(rel, meta)
 }
 
 func (s *Service) ListSnapshots(rel string) ([]workspace.SnapshotInfo, error) {
+	if IsExternalHandle(rel) {
+		if !s.Opts.IsDesktop || s.ExtFiles == nil {
+			return nil, workspace.ErrPathEscape
+		}
+		return s.ExtFiles.ListSnapshots(rel)
+	}
 	return s.currentStore().ListSnapshots(rel)
 }
 
 func (s *Service) RestoreSnapshot(ctx context.Context, rel, snapID string) (*FileReadResult, error) {
+	if IsExternalHandle(rel) {
+		if !s.Opts.IsDesktop || s.ExtFiles == nil {
+			return nil, workspace.ErrPathEscape
+		}
+		if _, err := s.ExtFiles.RestoreSnapshot(rel, snapID); err != nil {
+			return nil, err
+		}
+		return s.OpenScore(ctx, rel)
+	}
 	if _, err := s.currentStore().RestoreSnapshot(rel, snapID); err != nil {
 		return nil, err
 	}

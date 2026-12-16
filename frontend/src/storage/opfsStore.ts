@@ -10,7 +10,17 @@
  * SHA-256 sync state (`baseSha256`), and `syncOutbox` offline replay queue.
  */
 import type { ProjectMeta, SnapshotInfo, WorkspaceEntry } from '../api/types';
-import { base64ToBytes, bytesToBase64, isCapacitorNative } from '../platform/mobileBridge';
+import {
+  base64ToBytes,
+  bytesToBase64,
+  canUseAndroidSafWorkspace,
+  deleteAndroidSafFile,
+  getAndroidSafWorkspace,
+  isCapacitorNative,
+  listAndroidSafFiles,
+  readAndroidSafFile,
+  writeAndroidSafFile,
+} from '../platform/mobileBridge';
 
 const MAX_SNAPSHOTS_PER_FILE = 30;
 const IDB_NAME = 'tymp-studio-workspace-v1';
@@ -327,6 +337,51 @@ export class LocalWorkspaceStore {
   private seededScopes = new Set<string>();
   private activeScope = DEFAULT_SYNC_SCOPE;
   private kvLock: Promise<void> = Promise.resolve();
+  private safWorkspace: { treeUri: string; displayName: string } | null = null;
+  private safInitialized = false;
+
+  public async initSafWorkspace(): Promise<{ treeUri: string; displayName: string } | null> {
+    if (!canUseAndroidSafWorkspace()) {
+      this.safWorkspace = null;
+      this.safInitialized = true;
+      return null;
+    }
+    const info = await getAndroidSafWorkspace();
+    this.safInitialized = true;
+    if (info.configured && info.treeUri) {
+      this.safWorkspace = {
+        treeUri: info.treeUri,
+        displayName: info.displayName || 'Custom Folder',
+      };
+    } else {
+      this.safWorkspace = null;
+    }
+    return this.safWorkspace;
+  }
+
+  public getSafWorkspace(): { treeUri: string; displayName: string } | null {
+    return this.safWorkspace;
+  }
+
+  public setSafWorkspace(ws: { treeUri: string; displayName: string } | null): void {
+    this.safWorkspace = ws;
+    this.safInitialized = true;
+  }
+
+  private async ensureSafReady(scope: string): Promise<{ treeUri: string; displayName: string } | null> {
+    if (scope !== DEFAULT_SYNC_SCOPE) return null;
+    if (!this.safInitialized && canUseAndroidSafWorkspace()) {
+      await this.initSafWorkspace();
+    }
+    return this.safWorkspace;
+  }
+
+  private snapScopeFor(scope: string, saf: { treeUri: string; displayName: string } | null): string {
+    if (saf && scope === DEFAULT_SYNC_SCOPE) {
+      return `saf:${saf.treeUri}`;
+    }
+    return scope;
+  }
 
   private runWithKvLock<T>(fn: () => Promise<T>): Promise<T> {
     const prev = this.kvLock;
@@ -352,13 +407,16 @@ export class LocalWorkspaceStore {
     memKv.clear();
     this.seededScopes.clear();
     this.activeScope = DEFAULT_SYNC_SCOPE;
+    this.safWorkspace = null;
+    this.safInitialized = false;
   }
 
   public async ensureSeeded(scopeKey?: string): Promise<void> {
     const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
     // Only seed the starter offline demo inside the standalone 'local' workspace so remote node
-    // caches never fabricate unrequested local scores.
+    // caches or user-picked SAF folders never fabricate unrequested files.
     if (scope !== DEFAULT_SYNC_SCOPE) return;
+    if (await this.ensureSafReady(scope)) return;
     if (this.seededScopes.has(scope)) return;
     this.seededScopes.add(scope);
     const all = await this.listAllRaw(scope);
@@ -397,6 +455,29 @@ export class LocalWorkspaceStore {
 
   public async listFiles(dir = '', scopeKey?: string): Promise<WorkspaceEntry[]> {
     const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
+    const saf = await this.ensureSafReady(scope);
+    if (saf) {
+      const normDir = dir ? normalizeRelPath(dir) : '';
+      const prefix = normDir ? `${normDir}/` : '';
+      const raw = await listAndroidSafFiles();
+      const entries: WorkspaceEntry[] = [];
+      for (const f of raw) {
+        const fp = normalizeRelPath(f.path);
+        if (prefix && !fp.startsWith(prefix)) continue;
+        const rest = prefix ? fp.slice(prefix.length) : fp;
+        if (!rest || rest.includes('/')) continue;
+        entries.push({
+          name: f.name,
+          path: fp,
+          isDir: Boolean(f.isDir),
+          size: Number(f.size) || 0,
+          modTime: f.modTime || new Date().toISOString(),
+          isScore: Boolean(f.isScore),
+        });
+      }
+      entries.sort((a, b) => (a.isDir !== b.isDir ? (a.isDir ? -1 : 1) : a.name.localeCompare(b.name)));
+      return entries;
+    }
     await this.ensureSeeded(scope);
     const normDir = dir ? normalizeRelPath(dir) : '';
     const prefix = normDir ? `${normDir}/` : '';
@@ -441,6 +522,20 @@ export class LocalWorkspaceStore {
   public async readFile(path: string, scopeKey?: string): Promise<StoredFile | null> {
     const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
     const norm = normalizeRelPath(path);
+    const saf = await this.ensureSafReady(scope);
+    if (saf) {
+      const r = await readAndroidSafFile(norm);
+      if (!r.found) return null;
+      const text = r.content ?? '';
+      const sha256 = await sha256Hex(text);
+      return {
+        path: norm,
+        content: text,
+        sha256,
+        size: r.size ?? new TextEncoder().encode(text).byteLength,
+        modTime: r.modTime || new Date().toISOString(),
+      };
+    }
     const skey = storageKeyFor(scope, norm);
     const db = await openIDB();
     if (!db) {
@@ -481,6 +576,21 @@ export class LocalWorkspaceStore {
     const conflict = (currentSha256: string) => Object.assign(new Error('本地文件已被其他标签页修改'), {
       status: 409, code: 'conflict', expectedSha256, currentSha256,
     });
+    const saf = await this.ensureSafReady(scope);
+    if (saf) {
+      const prev = await this.readFile(norm, scope);
+      if (expectedSha256 && prev && prev.sha256 !== expectedSha256) throw conflict(prev.sha256);
+      if (createSnapshot && !norm.endsWith('.tympproj.json') && prev && prev.content !== content) {
+        await this.pushSnapshot(norm, prev.content, reason, this.snapScopeFor(scope, saf));
+      }
+      const wr = await writeAndroidSafFile(norm, content);
+      const sha256 = await sha256Hex(content);
+      return {
+        sha256,
+        size: wr.size ?? new TextEncoder().encode(content).byteLength,
+        modTime: wr.modTime || new Date().toISOString(),
+      };
+    }
     if (createSnapshot && !norm.endsWith('.tympproj.json')) {
       const prev = await this.readFile(norm, scope);
       if (expectedSha256 && prev && prev.sha256 !== expectedSha256) throw conflict(prev.sha256);
@@ -530,6 +640,12 @@ export class LocalWorkspaceStore {
   public async deleteFile(path: string, scopeKey?: string): Promise<void> {
     const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
     const norm = normalizeRelPath(path);
+    const saf = await this.ensureSafReady(scope);
+    if (saf) {
+      await deleteAndroidSafFile(norm);
+      await deleteAndroidSafFile(`${norm}.tympproj.json`).catch(() => {});
+      return;
+    }
     const skey = storageKeyFor(scope, norm);
     const mkey = storageKeyFor(scope, `${norm}.tympproj.json`);
     const db = await openIDB();
@@ -626,15 +742,19 @@ export class LocalWorkspaceStore {
   }
 
   public async listSnapshots(filePath: string, scopeKey?: string): Promise<SnapshotInfo[]> {
-    const raw = await this.getRawSnapshots(filePath, scopeKey);
+    const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
+    const saf = await this.ensureSafReady(scope);
+    const raw = await this.getRawSnapshots(filePath, this.snapScopeFor(scope, saf));
     return raw.map(({ id, path, created, size, reason }) => ({ id, path, created, size, reason }));
   }
 
   public async restoreSnapshot(filePath: string, snapId: string, scopeKey?: string): Promise<{ content: string; sha256: string }> {
-    const raw = await this.getRawSnapshots(filePath, scopeKey);
+    const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
+    const saf = await this.ensureSafReady(scope);
+    const raw = await this.getRawSnapshots(filePath, this.snapScopeFor(scope, saf));
     const hit = raw.find((s) => s.id === snapId);
     if (!hit) throw new Error(`未找到历史快照 ${snapId}`);
-    const saved = await this.writeFile(filePath, hit.content, 'restore', true, scopeKey);
+    const saved = await this.writeFile(filePath, hit.content, 'restore', true, scope);
     return { content: hit.content, sha256: saved.sha256 };
   }
 

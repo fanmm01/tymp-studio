@@ -1,6 +1,10 @@
 import { create } from 'zustand';
-import { api, desktopCloud, engineController, isWailsDesktop, type ApiError } from '../api/client';
-import { getNetworkStatus } from '../platform/mobileBridge';
+import { api, desktopCloud, desktopExternal, engineController, isWailsDesktop, svsApi, type ApiError } from '../api/client';
+import {
+  clearAndroidSafWorkspace,
+  getNetworkStatus,
+  pickAndroidSafWorkspace,
+} from '../platform/mobileBridge';
 import {
   checkForAppUpdate,
   loadUpdatePrefs,
@@ -21,7 +25,9 @@ import type {
   DesktopCloudAiStatus,
   DesktopCloudStatus,
   EditMode,
+  ExternalFileEntry,
   InstrumentCatalog,
+  LyricPronunciation,
   MixerChannel,
   PatchProposal,
   PermissionMode,
@@ -127,7 +133,8 @@ export type ModalKind =
   | 'desktop-cloud'
   | 'theme'
   | 'settings'
-  | 'app-update';
+  | 'app-update'
+  | 'vocal-synth';
 
 export interface UnsavedPromptState {
   actionLabel: string;
@@ -155,6 +162,9 @@ interface StudioState {
   // Workspace
   files: WorkspaceEntry[];
   filePath: string;
+  fileDisplayPath: string;
+  fileIsExternal: boolean;
+  recentExternalFiles: ExternalFileEntry[];
   content: string;
   savedContent: string;
   savedSha: string;
@@ -185,6 +195,8 @@ interface StudioState {
   auxMode: AuxMode;
   shiftTabPreset: ShiftTabPreset;
   lyricGapStrategy: 'draft-sidecar' | 'extend-dash';
+  lyricEditSession: { kind: 'inline' | 'pill'; voiceLine: number } | null;
+  showLyricRuby: boolean;
   globalOctaveLock: boolean;
   showGhostNotes: boolean;
   showRawSplit: boolean;
@@ -279,8 +291,13 @@ interface StudioState {
   flushPendingMeta: (opts?: { keepalive?: boolean }) => Promise<void>;
   handleWorkspaceChangedExternal: (newRoot: string) => Promise<void>;
   openFile: (path: string, opts?: { force?: boolean }) => Promise<boolean>;
-  loadOpenedResult: (res: { path: string; content: string; sha256: string; meta: ProjectMeta; ast: AstResponse; parseError?: string }) => void;
+  loadOpenedResult: (res: { path: string; displayPath?: string; isExternal?: boolean; content: string; sha256: string; meta: ProjectMeta; ast: AstResponse; parseError?: string }) => void;
   switchWorkspaceDesktop: () => Promise<void>;
+  openExternalTympDesktop: () => Promise<boolean>;
+  saveAsExternalTympDesktop: () => Promise<boolean>;
+  refreshRecentExternalFiles: () => Promise<void>;
+  pickMobileWorkspace: () => Promise<void>;
+  clearMobileWorkspace: () => Promise<void>;
   saveCurrentFile: (reason?: string, opts?: { force?: boolean }) => Promise<boolean>;
   setContentRaw: (next: string, label?: string, nextCaret?: Caret) => void;
   applyToolResult: (next: string, ast: AstResponse, label: string, nextCaret?: Caret, expandGroupIdx?: number) => void;
@@ -303,6 +320,9 @@ interface StudioState {
   cycleAuxMode: () => void;
   setShiftTabPreset: (p: ShiftTabPreset) => void;
   setLyricGapStrategy: (s: 'draft-sidecar' | 'extend-dash') => void;
+  setLyricEditSession: (s: { kind: 'inline' | 'pill'; voiceLine: number } | null) => void;
+  toggleShowLyricRuby: () => void;
+  setLyricPronunciation: (entry: LyricPronunciation | { voiceLine: number; slot: number; col: number; lyricText: string; ruby: string }) => void;
   toggleGlobalOctaveLock: () => void;
   toggleGhostNotes: () => void;
   toggleRawSplit: () => void;
@@ -325,6 +345,7 @@ interface StudioState {
   setClipboardBundle: (b: VoiceClipboardBundle | null) => void;
   updateLyricDrafts: (drafts: SparseLyricDraft[]) => void;
   updateMixerChannel: (voiceIdx: number, patch: Partial<MixerChannel>) => void;
+  updateVoiceVocalConfig: (voiceIdx: number, engine: 'instrument' | 'diffsinger' | 'formant', singerId?: string) => void;
   setLeftTab: (t: LeftTab) => void;
   toggleLeft: () => void;
   setBottomTab: (t: BottomTab) => void;
@@ -589,6 +610,7 @@ const initialMoveCursorOnStop = loadBoolPref(MOVE_CURSOR_ON_STOP_STORAGE_KEY, tr
 const initialAutoSyncTimestamp = loadBoolPref(AUTO_SYNC_TIMESTAMP_STORAGE_KEY, true);
 
 audioEngine.setOptions?.({ keepAliveDither: initialAudioKeepAliveDither });
+audioEngine.setSvsFetcher?.((req) => svsApi.renderPhrase(req));
 const AI_SOURCE_STORAGE_KEY = 'tymp-desktop-ai-source';
 
 function loadSavedDesktopAiSource(): { source: AiSource; explicit: boolean } {
@@ -760,6 +782,9 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
     files: [],
     filePath: '',
+    fileDisplayPath: '',
+    fileIsExternal: false,
+    recentExternalFiles: [],
     content: '',
     savedContent: '',
     savedSha: '',
@@ -797,6 +822,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
     auxMode: 'auto',
     shiftTabPreset: 'beat-group',
     lyricGapStrategy: 'draft-sidecar',
+    lyricEditSession: null,
+    showLyricRuby: true,
     globalOctaveLock: false,
     showGhostNotes: true,
     showRawSplit: false,
@@ -939,7 +966,16 @@ export const useStudioStore = create<StudioState>((set, get) => {
           }
         }
 
-        // Auto-open first score file in workspace
+        // Auto-open CLI-passed external .tymp file on desktop, or fall back to first workspace score
+        if (isWailsDesktop()) {
+          void get().refreshRecentExternalFiles();
+          const initExt = await desktopExternal.getInitialExternalFile();
+          if (initExt && initExt.path) {
+            get().loadOpenedResult(initExt);
+            void get().refreshRecentExternalFiles();
+            return;
+          }
+        }
         const first =
           files.find((f) => !f.isDir && f.name.endsWith('.tymp') && !f.name.startsWith('_')) ??
           files.find((f) => !f.isDir && f.isScore);
@@ -1187,8 +1223,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
       cancelPendingParse();
       audioEngine.stop(false);
       audioEngine.setMixer({});
+      audioEngine.setVocalConfig?.({}, {});
       set({
         filePath: '',
+        fileDisplayPath: '',
+        fileIsExternal: false,
         content: '',
         savedContent: '',
         savedSha: '',
@@ -1273,6 +1312,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
       const pitchMode = meta.pitchMode ?? get().pitchMode;
       const auxMode = meta.auxMode ?? get().auxMode;
       audioEngine.setMixer(meta.mixer ?? {});
+      audioEngine.setVocalConfig?.(meta.vocalEngineByVoice ?? {}, meta.vocalSingerByVoice ?? {});
       // Restore any remote-mode unsaved draft stashed during an automatic expired-session logout
       let restoredContent = res.content;
       let restoredDirty = false;
@@ -1300,6 +1340,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
       );
       set((s) => ({
         filePath: res.path,
+        fileDisplayPath: res.displayPath || res.path,
+        fileIsExternal: Boolean(res.isExternal || res.path.startsWith('@ext/')),
         content: restoredContent,
         savedContent: res.content,
         savedSha: res.sha256,
@@ -1396,6 +1438,92 @@ export const useStudioStore = create<StudioState>((set, get) => {
         }
       } catch (e) {
         get().showToast(`切换工作区失败: ${e instanceof Error ? e.message : String(e)}`, 'danger');
+      }
+    },
+
+    refreshRecentExternalFiles: async () => {
+      if (!isWailsDesktop()) return;
+      const list = await desktopExternal.listRecent();
+      set({ recentExternalFiles: list });
+    },
+
+    openExternalTympDesktop: async () => {
+      if (!isWailsDesktop()) return false;
+      const ok = await get().guardUnsavedChanges('打开外部 .tymp 乐谱');
+      if (!ok) return false;
+      await flushAllPendingMeta();
+      try {
+        const res = await desktopExternal.pickOpenTymp();
+        if (!res || !res.path) return false;
+        get().loadOpenedResult(res);
+        void get().refreshRecentExternalFiles();
+        get().showToast(`已原地打开外部乐谱: ${res.displayPath || res.path}`, 'success');
+        return true;
+      } catch (e) {
+        get().showToast(`打开外部乐谱失败: ${e instanceof Error ? e.message : String(e)}`, 'danger');
+        return false;
+      }
+    },
+
+    saveAsExternalTympDesktop: async () => {
+      if (!isWailsDesktop()) return false;
+      const st = get();
+      if (!st.content && !st.filePath) return false;
+      const base = (st.filePath.split('/').pop() || 'untitled.tymp').replace(/^@ext\/[^/]+\//, '');
+      try {
+        const res = await desktopExternal.pickSaveAsTymp(base, st.content);
+        if (!res || !res.path) return false;
+        get().loadOpenedResult(res);
+        void get().refreshRecentExternalFiles();
+        get().showToast(`已另存为: ${res.displayPath || res.path}`, 'success');
+        return true;
+      } catch (e) {
+        get().showToast(`另存为失败: ${e instanceof Error ? e.message : String(e)}`, 'danger');
+        return false;
+      }
+    },
+
+    pickMobileWorkspace: async () => {
+      const ok = await get().guardUnsavedChanges('切换自定义本地工作区目录');
+      if (!ok) return;
+      await flushAllPendingMeta();
+      try {
+        const res = await pickAndroidSafWorkspace();
+        if (!res.picked || !res.treeUri) return;
+        localWorkspace.setSafWorkspace({
+          treeUri: res.treeUri,
+          displayName: res.displayName || 'Custom Folder',
+        });
+        get().clearActiveDocument();
+        const [system, files] = await Promise.all([api.systemInfo(), api.listFiles('')]);
+        set({ system, files });
+        const first = files.find((f) => !f.isDir && f.isScore);
+        if (first) {
+          get().showToast(`已切换本地工作区: ${res.displayName || 'SAF 目录'}`, 'success');
+          await get().openFile(first.path, { force: true });
+        } else {
+          get().showToast(`已切换至本地目录: ${res.displayName || 'SAF 目录'}（可直接新建 .tymp）`, 'info');
+        }
+      } catch (e) {
+        get().showToast(`选择目录失败: ${e instanceof Error ? e.message : String(e)}`, 'danger');
+      }
+    },
+
+    clearMobileWorkspace: async () => {
+      const ok = await get().guardUnsavedChanges('恢复默认本地工作区');
+      if (!ok) return;
+      await flushAllPendingMeta();
+      try {
+        await clearAndroidSafWorkspace();
+        localWorkspace.setSafWorkspace(null);
+        get().clearActiveDocument();
+        const [system, files] = await Promise.all([api.systemInfo(), api.listFiles('')]);
+        set({ system, files });
+        const first = files.find((f) => !f.isDir && f.isScore);
+        if (first) await get().openFile(first.path, { force: true });
+        get().showToast('已恢复默认内置工作区', 'info');
+      } catch (e) {
+        get().showToast(`恢复默认工作区失败: ${e instanceof Error ? e.message : String(e)}`, 'danger');
       }
     },
 
@@ -1949,6 +2077,20 @@ export const useStudioStore = create<StudioState>((set, get) => {
       persistMetaDebounced(get().filePath, meta);
     },
 
+    setLyricEditSession: (lyricEditSession) => set({ lyricEditSession }),
+    toggleShowLyricRuby: () => set((s) => ({ showLyricRuby: !s.showLyricRuby })),
+    setLyricPronunciation: (entry) => {
+      const curList = get().meta.lyricPronunciations ?? [];
+      const filtered = curList.filter(
+        (x) => !(x.voiceLine === entry.voiceLine && x.slot === entry.slot)
+      );
+      const cleanRuby = (entry.ruby || '').trim();
+      const next = cleanRuby ? [...filtered, { ...entry, ruby: cleanRuby }] : filtered;
+      const meta = { ...get().meta, lyricPronunciations: next };
+      set({ meta });
+      persistMetaDebounced(get().filePath, meta);
+    },
+
     updateMixerChannel: (voiceIdx, patch) => {
       const prev = get().meta.mixer ?? {};
       const key = String(voiceIdx);
@@ -1956,6 +2098,18 @@ export const useStudioStore = create<StudioState>((set, get) => {
       const mixer = { ...prev, [key]: { ...cur, ...patch } };
       const meta = { ...get().meta, mixer };
       audioEngine.setMixer(mixer);
+      set({ meta });
+      persistMetaDebounced(get().filePath, meta);
+    },
+
+    updateVoiceVocalConfig: (voiceIdx, engine, singerId) => {
+      const key = String(voiceIdx);
+      const prevEng = get().meta.vocalEngineByVoice ?? {};
+      const prevSng = get().meta.vocalSingerByVoice ?? {};
+      const nextEng = { ...prevEng, [key]: engine };
+      const nextSng = singerId ? { ...prevSng, [key]: singerId } : prevSng;
+      const meta = { ...get().meta, vocalEngineByVoice: nextEng, vocalSingerByVoice: nextSng };
+      audioEngine.setVocalConfig?.(nextEng, nextSng);
       set({ meta });
       persistMetaDebounced(get().filePath, meta);
     },

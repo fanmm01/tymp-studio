@@ -865,14 +865,18 @@ func BuildSMFFromASTForWork(astRaw json.RawMessage, workIdx int) ([]byte, error)
 			StartCol   int     `json:"startCol"`
 			Beats      int     `json:"beats"`
 			BeatType   int     `json:"beatType"`
+			Fifths     int     `json:"fifths"`
+			IsMinor    bool    `json:"isMinor"`
 			Tempo      float64 `json:"tempo"`
 			TempoValid *bool   `json:"tempoValid"`
 		} `json:"timeSegs"`
 		Directions []struct {
-			Work  int     `json:"work"`
-			Col   int     `json:"col"`
-			Kind  string  `json:"kind"`
-			Tempo float64 `json:"tempo"`
+			Work      int     `json:"work"`
+			Col       int     `json:"col"`
+			Kind      string  `json:"kind"`
+			TempoKind string  `json:"tempoKind"`
+			Text      string  `json:"text"`
+			Tempo     float64 `json:"tempo"`
 		} `json:"directions"`
 		Voices []struct {
 			NameEn  string    `json:"nameEn"`
@@ -935,19 +939,25 @@ func BuildSMFFromASTForWork(astRaw json.RawMessage, workIdx int) ([]byte, error)
 	var tracks [][]byte
 	// Track 0: tempo & meter map (480 PPQN => 1 col16 = 120 ticks, 1 tick60 = 8 ticks)
 	var metaEvs []ev
-	type tempoChange struct {
-		tick int64
-		prio int // 0=timeSeg, 1=direction (overrides segment base on identical tick)
+	type rawTempoEv struct {
+		col  int
+		prio int
+		seq  int
+		kind string // exact | rit | rall | accel | ve | vr | fermata
 		bpm  float64
 	}
-	var tempoChanges []tempoChange
+	var rawTempos []rawTempoEv
+	evSeq := 0
 	hasMeter := false
 	lastB, lastBT := -1, -1
+	lastFifths, lastMinor := 99, -1
 
 	segs := make([]struct {
 		StartCol   int
 		Beats      int
 		BeatType   int
+		Fifths     int
+		IsMinor    bool
 		Tempo      float64
 		TempoValid *bool
 	}, 0, len(ast.TimeSegs))
@@ -959,14 +969,19 @@ func BuildSMFFromASTForWork(astRaw json.RawMessage, workIdx int) ([]byte, error)
 			StartCol   int
 			Beats      int
 			BeatType   int
+			Fifths     int
+			IsMinor    bool
 			Tempo      float64
 			TempoValid *bool
-		}{ts.StartCol, ts.Beats, ts.BeatType, ts.Tempo, ts.TempoValid})
+		}{ts.StartCol, ts.Beats, ts.BeatType, ts.Fifths, ts.IsMinor, ts.Tempo, ts.TempoValid})
 	}
 	sort.SliceStable(segs, func(i, j int) bool { return segs[i].StartCol < segs[j].StartCol })
 	prevSegTempo := -1.0
 	for sIdx, ts := range segs {
 		tk := int64(ts.StartCol) * 120
+		if tk < 0 {
+			tk = 0
+		}
 		if ts.Beats > 0 && ts.BeatType > 0 && (ts.Beats != lastB || ts.BeatType != lastBT) {
 			dd := byte(2)
 			switch ts.BeatType {
@@ -987,49 +1002,231 @@ func BuildSMFFromASTForWork(astRaw json.RawMessage, workIdx int) ([]byte, error)
 			lastB, lastBT = ts.Beats, ts.BeatType
 			hasMeter = true
 		}
-		// Pure meter-change segments (tempoValid == false) must NEVER clobber an earlier |vbN tempo!
+		sf := ts.Fifths
+		if sf < -7 {
+			sf = -7
+		}
+		if sf > 7 {
+			sf = 7
+		}
+		mi := 0
+		if ts.IsMinor {
+			mi = 1
+		}
+		if sIdx == 0 || sf != lastFifths || mi != lastMinor {
+			metaEvs = append(metaEvs, ev{tick: tk, order: 0, data: []byte{0xFF, 0x59, 0x02, byte(int8(sf)), byte(mi)}})
+			lastFifths, lastMinor = sf, mi
+		}
 		explicitTempo := sIdx == 0 ||
 			(ts.TempoValid != nil && *ts.TempoValid) ||
 			(ts.TempoValid == nil && ts.Tempo != prevSegTempo)
 		if ts.Tempo > 0 && explicitTempo {
-			tempoChanges = append(tempoChanges, tempoChange{tick: tk, prio: 0, bpm: ts.Tempo})
+			rawTempos = append(rawTempos, rawTempoEv{col: ts.StartCol, prio: 0, seq: evSeq, kind: "exact", bpm: ts.Tempo})
+			evSeq++
 		}
 		if ts.Tempo > 0 {
 			prevSegTempo = ts.Tempo
 		}
 	}
 	for _, d := range ast.Directions {
-		if d.Work == workIdx && d.Kind == "tempo" && d.Tempo > 0 {
-			tk := int64(d.Col) * 120
-			if tk < 0 {
-				tk = 0
-			}
-			tempoChanges = append(tempoChanges, tempoChange{tick: tk, prio: 1, bpm: d.Tempo})
+		if d.Work != workIdx {
+			continue
+		}
+		c := d.Col
+		if c < 0 {
+			c = 0
+		}
+		if d.Kind == "fermata" {
+			rawTempos = append(rawTempos, rawTempoEv{col: c, prio: 1, seq: evSeq, kind: "fermata"})
+			evSeq++
+			continue
+		}
+		if d.Kind != "tempo" {
+			continue
+		}
+		tk := strings.ToLower(strings.TrimSpace(d.TempoKind))
+		tx := strings.ToLower(strings.TrimSpace(d.Text))
+		kind := ""
+		switch {
+		case tk == "rit" || tk == "vi-" || strings.HasPrefix(tx, "rit") || strings.HasPrefix(tx, "vi-"):
+			kind = "rit"
+		case tk == "rall" || strings.HasPrefix(tx, "rall"):
+			kind = "rall"
+		case tk == "accel" || tk == "vi+" || strings.HasPrefix(tx, "accel") || strings.HasPrefix(tx, "vi+"):
+			kind = "accel"
+		case tk == "ve" || tx == "ve":
+			kind = "ve"
+		case tk == "vr" || tk == "atempo" || tx == "vr" || strings.Contains(tx, "tempo"):
+			kind = "vr"
+		case d.Tempo > 0:
+			kind = "exact"
+		}
+		if kind != "" {
+			rawTempos = append(rawTempos, rawTempoEv{col: c, prio: 1, seq: evSeq, kind: kind, bpm: d.Tempo})
+			evSeq++
 		}
 	}
 	if !hasMeter {
 		metaEvs = append(metaEvs, ev{tick: 0, order: 0, data: []byte{0xFF, 0x58, 0x04, 4, 2, 24, 8}})
 	}
-	if len(tempoChanges) == 0 {
-		tempoChanges = append(tempoChanges, tempoChange{tick: 0, prio: 0, bpm: 120.0})
-	}
-	sort.SliceStable(tempoChanges, func(i, j int) bool {
-		if tempoChanges[i].tick != tempoChanges[j].tick {
-			return tempoChanges[i].tick < tempoChanges[j].tick
+	sort.SliceStable(rawTempos, func(i, j int) bool {
+		if rawTempos[i].col != rawTempos[j].col {
+			return rawTempos[i].col < rawTempos[j].col
 		}
-		return tempoChanges[i].prio < tempoChanges[j].prio
+		if rawTempos[i].prio != rawTempos[j].prio {
+			return rawTempos[i].prio < rawTempos[j].prio
+		}
+		return rawTempos[i].seq < rawTempos[j].seq
 	})
-	// Collapse identical-tick tempo changes (last/highest-prio wins), then dedupe unchanged BPM
-	collapsed := make([]tempoChange, 0, len(tempoChanges))
-	for _, tc := range tempoChanges {
-		if len(collapsed) > 0 && collapsed[len(collapsed)-1].tick == tc.tick {
-			collapsed[len(collapsed)-1] = tc
-		} else {
-			collapsed = append(collapsed, tc)
+	clampBpm := func(v float64) float64 {
+		if v < 1 {
+			return 1
 		}
+		if v > 960 {
+			return 960
+		}
+		return v
+	}
+	measureAndBeatCols := func(col int) (int, int) {
+		beats, bt := 4, 4
+		for _, s := range segs {
+			if s.StartCol <= col {
+				if s.Beats > 0 {
+					beats = s.Beats
+				}
+				if s.BeatType > 0 {
+					bt = s.BeatType
+				}
+			} else {
+				break
+			}
+		}
+		bc := 16 / bt
+		if bc < 1 {
+			bc = 1
+		}
+		mc := (beats * 16) / bt
+		if mc < 4 {
+			mc = 4
+		}
+		return mc, bc
+	}
+	type tempoChange struct {
+		tick int64
+		bpm  float64
+	}
+	var tempoChanges []tempoChange
+	pushTempo := func(col int, bpm float64) {
+		tk := int64(col) * 120
+		if tk < 0 {
+			tk = 0
+		}
+		b := clampBpm(bpm)
+		if len(tempoChanges) > 0 && tempoChanges[len(tempoChanges)-1].tick == tk {
+			tempoChanges[len(tempoChanges)-1].bpm = b
+		} else {
+			tempoChanges = append(tempoChanges, tempoChange{tick: tk, bpm: b})
+		}
+	}
+	emitRamp := func(c0, c1 int, b0, b1 float64) {
+		if c1 <= c0 {
+			pushTempo(c0, b1)
+			return
+		}
+		steps := (c1 - c0) / 2
+		if steps < 2 {
+			steps = 2
+		}
+		for i := 0; i < steps; i++ {
+			col := c0 + ((c1-c0)*i)/steps
+			frac := float64(i) / float64(steps)
+			pushTempo(col, b0+(b1-b0)*frac)
+		}
+		pushTempo(c1, b1)
+	}
+	curBpm := 120.0
+	if len(segs) > 0 && segs[0].Tempo > 0 {
+		curBpm = clampBpm(segs[0].Tempo)
+	}
+	preRampBpm := curBpm
+	curCol := 0
+	hasRamp := false
+	rampEndCol := 0
+	rampTarget := curBpm
+	pushTempo(0, curBpm)
+	for i, evItem := range rawTempos {
+		if evItem.col > curCol && hasRamp {
+			if evItem.kind != "fermata" {
+				emitRamp(curCol, evItem.col, curBpm, rampTarget)
+				curBpm = rampTarget
+				hasRamp = false
+			} else if evItem.col >= rampEndCol {
+				emitRamp(curCol, rampEndCol, curBpm, rampTarget)
+				curBpm = rampTarget
+				hasRamp = false
+			}
+		}
+		curCol = evItem.col
+		switch evItem.kind {
+		case "exact":
+			hasRamp = false
+			if evItem.bpm > 0 {
+				curBpm = clampBpm(evItem.bpm)
+			}
+			preRampBpm = curBpm
+			pushTempo(evItem.col, curBpm)
+		case "rit", "rall", "accel":
+			if !hasRamp {
+				preRampBpm = curBpm
+			}
+			factor := 0.78
+			if evItem.kind == "rall" {
+				factor = 0.76
+			} else if evItem.kind == "accel" {
+				factor = 1.18
+			}
+			target := clampBpm(curBpm * factor)
+			if evItem.bpm > 0 && ((evItem.kind == "accel" && evItem.bpm > curBpm) || (evItem.kind != "accel" && evItem.bpm < curBpm)) {
+				target = clampBpm(evItem.bpm)
+			}
+			mc, _ := measureAndBeatCols(evItem.col)
+			endC := evItem.col + mc
+			for j := i + 1; j < len(rawTempos); j++ {
+				if rawTempos[j].col > evItem.col && rawTempos[j].kind != "fermata" {
+					endC = rawTempos[j].col
+					break
+				}
+			}
+			hasRamp = true
+			rampEndCol = endC
+			rampTarget = target
+		case "ve":
+			hasRamp = false
+			if evItem.bpm > 0 {
+				curBpm = clampBpm(evItem.bpm)
+			}
+			pushTempo(evItem.col, curBpm)
+		case "vr":
+			hasRamp = false
+			if evItem.bpm > 0 {
+				curBpm = clampBpm(evItem.bpm)
+			} else {
+				curBpm = preRampBpm
+			}
+			preRampBpm = curBpm
+			pushTempo(evItem.col, curBpm)
+		case "fermata":
+			_, bc := measureAndBeatCols(evItem.col)
+			pushTempo(evItem.col, clampBpm(curBpm/1.65))
+			pushTempo(evItem.col+bc, curBpm)
+			curCol = evItem.col + bc
+		}
+	}
+	if hasRamp && rampEndCol > curCol {
+		emitRamp(curCol, rampEndCol, curBpm, rampTarget)
 	}
 	lastUspq := uint32(0)
-	for _, tc := range collapsed {
+	for _, tc := range tempoChanges {
 		bpm := tc.bpm
 		if bpm < 1 {
 			bpm = 120

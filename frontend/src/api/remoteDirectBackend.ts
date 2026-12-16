@@ -22,6 +22,7 @@ import type {
   ProjectMeta,
   SnapshotInfo,
   Sv2Instance,
+  Sv2InstancesResponse,
   Sv2PushPlan,
   SystemInfo,
   TurnRecord,
@@ -546,7 +547,13 @@ export class RemoteDirectBackend implements StudioBackend {
   }
 
   public sv2Instances() {
-    return this.reqJSON<{ instances: Sv2Instance[]; bridgeDir: string }>('/api/v1/sv2/instances');
+    return this.reqJSON<Sv2InstancesResponse>('/api/v1/sv2/instances');
+  }
+  public sv2SetBridgeDir(dir: string) {
+    return this.reqJSON<Sv2InstancesResponse>('/api/v1/sv2/bridge-dir', {
+      method: 'POST',
+      body: JSON.stringify({ dir }),
+    });
   }
   public sv2Prepare(body: {
     content: string;

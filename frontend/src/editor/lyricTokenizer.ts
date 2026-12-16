@@ -15,7 +15,9 @@ export interface LyricSegment {
 
 export interface LyricTokenSpan {
   slot: number;         // 0-based effective lyric slot
-  text: string;
+  text: string;         // clean display lyric (without inline [ruby] suffix)
+  rawText?: string;     // raw source token slice including optional [ruby]
+  ruby?: string;        // optional inline pronunciation annotation from 字[读音]
   isHold: boolean;      // standalone '-' -> <extend/>
   startOffset: number;  // inclusive JS string index in raw `music`
   endOffset: number;    // exclusive JS string index in raw `music`
@@ -28,44 +30,80 @@ export interface TokenizedLyricLine {
   tokens: LyricTokenSpan[];
 }
 
-export function isCjkPunct(cp: number): boolean {
+export function isLyricWs(cp: number): boolean {
+  return cp === 0x20 || cp === 0x09 || cp === 0x0d || cp === 0x0a || cp === 0x3000 || cp === 0x00a0;
+}
+
+export function isLyricOpenPunct(cp: number): boolean {
   return (
+    cp === 0x28 || // (
+    cp === 0x5b || // [
+    cp === 0x7b || // {
+    cp === 0x3008 || // 〈
+    cp === 0x300a || // 《
+    cp === 0x300c || // 「
+    cp === 0x300e || // 『
+    cp === 0x3010 || // 【
+    cp === 0x3014 || // 〔
+    cp === 0x3016 || // 〖
+    cp === 0x2018 || // ‘
+    cp === 0x201c || // “
+    cp === 0xff08 || // （
+    cp === 0xff3b || // ［
+    cp === 0xff5b    // ｛
+  );
+}
+
+export function isLyricClosePunct(cp: number): boolean {
+  return (
+    cp === 0x2c || // ,
+    cp === 0x2e || // .
+    cp === 0x21 || // !
+    cp === 0x3f || // ?
+    cp === 0x3b || // ;
+    cp === 0x3a || // :
+    cp === 0x29 || // )
+    cp === 0x5d || // ]
+    cp === 0x7d || // }
+    cp === 0x2f || // /
+    cp === 0x7e || // ~
+    cp === 0x27 || // '
+    cp === 0x22 || // "
     cp === 0x3001 || // 、
     cp === 0x3002 || // 。
-    cp === 0x300a || // 《
-    cp === 0x300b || // 》
-    cp === 0x3008 || // 〈
     cp === 0x3009 || // 〉
-    cp === 0x300c || // 「
+    cp === 0x300b || // 》
     cp === 0x300d || // 」
-    cp === 0x300e || // 『
     cp === 0x300f || // 』
-    cp === 0x3010 || // 【
     cp === 0x3011 || // 】
+    cp === 0x3015 || // 〕
+    cp === 0x3017 || // 〗
     cp === 0x2014 || // —
-    cp === 0x2018 || // ‘
+    cp === 0x2015 || // ―
     cp === 0x2019 || // ’
-    cp === 0x201c || // “
     cp === 0x201d || // ”
     cp === 0x2026 || // …
     cp === 0x00b7 || // ·
+    cp === 0x2022 || // •
     cp === 0xff01 || // ！
-    cp === 0xff08 || // （
     cp === 0xff09 || // ）
     cp === 0xff0c || // ，
     cp === 0xff0e || // ．
     cp === 0xff1a || // ：
     cp === 0xff1b || // ；
     cp === 0xff1f || // ？
+    cp === 0xff3d || // ］
+    cp === 0xff5d || // ｝
     cp === 0xff5e    // ～
   );
 }
 
+export function isCjkPunct(cp: number): boolean {
+  return cp >= 0x80 && (isLyricOpenPunct(cp) || isLyricClosePunct(cp));
+}
+
 export function isOpeningCjkPunct(cp: number): boolean {
-  return (
-    cp === 0x300a || cp === 0x3008 || cp === 0x300c || cp === 0x300e ||
-    cp === 0x3010 || cp === 0x2018 || cp === 0x201c || cp === 0xff08
-  );
+  return cp >= 0x80 && isLyricOpenPunct(cp);
 }
 
 export function isCjkChar(cp: number): boolean {
@@ -149,6 +187,10 @@ export function scanLyricSegments(music: string): LyricSegment[] {
   return segs;
 }
 
+function isAsciiAlnum(cp: number): boolean {
+  return (cp >= 0x30 && cp <= 0x39) || (cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a);
+}
+
 function tokenizeRange(
   music: string,
   start: number,
@@ -161,93 +203,131 @@ function tokenizeRange(
   let slot = startSlot;
 
   while (i < end) {
-    while (i < end && (music[i] === ' ' || music[i] === '\t')) i++;
+    // 1. Skip whitespace AND any isolated closing/standalone punctuation (never steals a note slot!)
+    while (i < end) {
+      const cp = music.codePointAt(i)!;
+      const cl = cp > 0xffff ? 2 : 1;
+      if (isLyricWs(cp) || isLyricClosePunct(cp)) {
+        i += cl;
+        continue;
+      }
+      break;
+    }
     if (i >= end) break;
 
     const tokStart = i;
-    const cp0 = music.codePointAt(i)!;
-    const chLen0 = cp0 > 0xffff ? 2 : 1;
 
-    // Leading '-' = hold/extend syllable (matches C99 next_lyric_token: consumes one '-' at a time,
-    // so '星-多' / '星--多' / ' - ' split identically while 'hello-world' stays a single English word)
+    // 2. Leading '-' = hold/extend syllable (1 '-' per slot)
     if (music[i] === '-') {
-      out.push({ slot: slot++, text: '-', isHold: true, startOffset: i, endOffset: i + 1, segmentIdx: segIdx });
+      out.push({
+        slot: slot++,
+        text: '-',
+        rawText: '-',
+        isHold: true,
+        startOffset: i,
+        endOffset: i + 1,
+        segmentIdx: segIdx,
+      });
       i++;
       continue;
     }
 
-    // Consume leading opening CJK punctuation attached to the following character
-    if (isOpeningCjkPunct(cp0)) {
-      i += chLen0;
-      if (i < end && music[i] !== ' ' && music[i] !== '\t') {
-        const nextCp = music.codePointAt(i)!;
-        const nextLen = nextCp > 0xffff ? 2 : 1;
-        if (nextCp >= 0x80 && !isCjkPunct(nextCp)) {
-          i += nextLen;
-        } else if (nextCp < 0x80) {
-          while (i < end && music[i] !== ' ' && music[i] !== '\t') {
-            const c = music.codePointAt(i)!;
-            if (c >= 0x80) break;
-            i++;
-          }
-        }
-      }
-      // Attach any trailing closing CJK punctuation
-      while (i < end) {
-        const c = music.codePointAt(i)!;
-        if (isCjkPunct(c) && !isOpeningCjkPunct(c)) i += c > 0xffff ? 2 : 1;
-        else break;
-      }
-      out.push({
-        slot: slot++,
-        text: music.slice(tokStart, i),
-        isHold: false,
-        startOffset: tokStart,
-        endOffset: i,
-        segmentIdx: segIdx,
-      });
+    // 3. Consume any leading opening punctuation; if NOT followed by a real syllable, skip it without stealing a slot!
+    let openPrefix = '';
+    while (i < end) {
+      const cp = music.codePointAt(i)!;
+      if (!isLyricOpenPunct(cp)) break;
+      const cl = cp > 0xffff ? 2 : 1;
+      openPrefix += music.slice(i, i + cl);
+      i += cl;
+    }
+    if (i >= end) break;
+    const afterOpenCp = music.codePointAt(i)!;
+    if (isLyricWs(afterOpenCp) || isLyricClosePunct(afterOpenCp)) {
+      // Isolated opening punctuation (e.g. `「 」` or `(` before space) — do NOT allocate a slot!
+      continue;
+    }
+    if (music[i] === '-') {
+      // Opening punct immediately before '-' hold: ignore punct, let '-' be parsed next
       continue;
     }
 
-    // Non-ASCII character (CJK single syllable + trailing CJK punctuation)
-    if (cp0 >= 0x80) {
-      i += chLen0;
+    // 4. Consume core syllable (1 non-ASCII char OR 1 ASCII word stopping before non-ASCII / '[' / trailing punct)
+    let coreText = '';
+    if (afterOpenCp >= 0x80) {
+      const cl = afterOpenCp > 0xffff ? 2 : 1;
+      coreText = music.slice(i, i + cl);
+      i += cl;
+    } else {
+      const wordStart = i;
       while (i < end) {
         const c = music.codePointAt(i)!;
-        if (isCjkPunct(c) && !isOpeningCjkPunct(c)) {
-          i += c > 0xffff ? 2 : 1;
-        } else {
+        if (isLyricWs(c) || c >= 0x80 || c === 0x5b /* '[' */ || isLyricOpenPunct(c)) break;
+        if (c === 0x27 /* '\'' */ || c === 0x2d /* '-' */) {
+          // Keep internal apostrophe/hyphen in contractions/compounds (`don't`, `self-made`) only if followed by alnum
+          const nxt = i + 1 < end ? music.codePointAt(i + 1)! : 0;
+          if (i > wordStart && isAsciiAlnum(nxt)) {
+            i++;
+            continue;
+          }
+          if (c === 0x2d) break; // trailing '-' belongs to next hold token
           break;
         }
+        if (isLyricClosePunct(c)) break;
+        i++;
       }
-      // Also attach ASCII punctuation directly trailing a Hanzi only if core does (core stops at space)
-      out.push({
-        slot: slot++,
-        text: music.slice(tokStart, i),
-        isHold: false,
-        startOffset: tokStart,
-        endOffset: i,
-        segmentIdx: segIdx,
-      });
+      coreText = music.slice(wordStart, i);
+    }
+
+    if (!coreText) {
+      // Defensive forward progress
+      const cp = music.codePointAt(i)!;
+      i += cp > 0xffff ? 2 : 1;
       continue;
     }
 
-    // ASCII word token: read until whitespace or non-ASCII CJK character
-    while (i < end && music[i] !== ' ' && music[i] !== '\t') {
-      const c = music.codePointAt(i)!;
-      if (c >= 0x80) {
-        if (isCjkPunct(c) && !isOpeningCjkPunct(c)) {
-          i += c > 0xffff ? 2 : 1;
+    // 5. Optional inline ruby pronunciation annotation `[...]` right after core syllable (e.g. `长[cháng]`, `行[hang2]`, `海[yue:hoi2]`)
+    let ruby: string | undefined;
+    if (i < end && music[i] === '[') {
+      const closeIdx = music.indexOf(']', i + 1);
+      if (closeIdx > i + 1 && closeIdx < end) {
+        const inner = music.slice(i + 1, closeIdx);
+        if (!/[\r\n]/.test(inner)) {
+          ruby = inner.trim();
+          i = closeIdx + 1;
         }
-        break;
       }
-      i++;
     }
-    const text = music.slice(tokStart, i);
+
+    // 6. Attach trailing closing punctuation (both CJK and ASCII) directly to this syllable
+    let closeSuffix = '';
+    while (i < end) {
+      const c = music.codePointAt(i)!;
+      if (!isLyricClosePunct(c)) break;
+      const cl = c > 0xffff ? 2 : 1;
+      closeSuffix += music.slice(i, i + cl);
+      i += cl;
+    }
+
+    // Also allow `[ruby]` placed after trailing punctuation just in case (unlikely, keeps parity)
+    if (!ruby && i < end && music[i] === '[') {
+      const closeIdx = music.indexOf(']', i + 1);
+      if (closeIdx > i + 1 && closeIdx < end) {
+        const inner = music.slice(i + 1, closeIdx);
+        if (!/[\r\n]/.test(inner)) {
+          ruby = inner.trim();
+          i = closeIdx + 1;
+        }
+      }
+    }
+
+    const displayText = openPrefix + coreText + closeSuffix;
     out.push({
       slot: slot++,
-      text,
-      isHold: text === '-',
+      text: displayText,
+      rawText: music.slice(tokStart, i),
+      ...(ruby ? { ruby } : {}),
+      isHold: false,
       startOffset: tokStart,
       endOffset: i,
       segmentIdx: segIdx,
@@ -282,12 +362,12 @@ export function tokenizeLyricLine(music: string): TokenizedLyricLine {
   };
 }
 
-/** Splits user input typed in LyricPill into individual slot tokens (punct stays attached). */
+/** Splits user input typed in LyricPill into individual slot tokens (preserving inline `[ruby]` annotations). */
 export function splitIncomingLyric(input: string): string[] {
   const trimmed = input.trim();
   if (!trimmed) return [];
   const res = tokenizeRange(trimmed, 0, trimmed.length, 0, 0);
-  return res.map((t) => t.text);
+  return res.map((t) => t.rawText ?? t.text);
 }
 
 export interface RenderedLyricSlot {

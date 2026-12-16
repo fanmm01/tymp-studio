@@ -24,6 +24,32 @@ export const RawSplitPane: React.FC<RawSplitPaneProps> = ({
   const areaRef = useRef<HTMLTextAreaElement>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
   const lineCount = content ? content.split('\n').length : 1;
+  const rawLines = content ? content.split('\n') : [''];
+
+  const toggleLineComment = () => {
+    const el = areaRef.current;
+    if (!el) return;
+    const val = el.value;
+    const selStart = el.selectionStart;
+    const selEnd = el.selectionEnd;
+    const lineStart = val.lastIndexOf('\n', Math.max(0, selStart - 1)) + 1;
+    const endNl = val.indexOf('\n', selEnd);
+    const lineEnd = endNl < 0 ? val.length : endNl;
+    const block = val.slice(lineStart, lineEnd).split('\n');
+    const allCommented = block.every((l) => /^\s*\/\//.test(l));
+    const toggled = block.map((l) =>
+      allCommented ? l.replace(/^(\s*)\/\/\s?/, '$1') : `// ${l}`
+    );
+    const nextBlock = toggled.join('\n');
+    const nextVal = val.slice(0, lineStart) + nextBlock + val.slice(lineEnd);
+    setContentRaw(nextVal, allCommented ? '取消注释' : '添加注释');
+    window.requestAnimationFrame(() => {
+      if (areaRef.current) {
+        areaRef.current.selectionStart = lineStart;
+        areaRef.current.selectionEnd = lineStart + nextBlock.length;
+      }
+    });
+  };
 
   // Scroll gutter in sync with textarea
   const handleScroll = () => {
@@ -118,17 +144,23 @@ export const RawSplitPane: React.FC<RawSplitPaneProps> = ({
               flexShrink: 0,
             }}
           >
-            {Array.from({ length: lineCount }, (_, i) => (
-              <div
-                key={i}
-                style={{
-                  color: i + 1 === caret.line ? 'var(--accent)' : undefined,
-                  fontWeight: i + 1 === caret.line ? 700 : undefined,
-                }}
-              >
-                {i + 1}
-              </div>
-            ))}
+            {Array.from({ length: lineCount }, (_, i) => {
+              const trimmed = (rawLines[i] ?? '').trim();
+              const isCmt = trimmed.startsWith('//') || (trimmed.startsWith('/*') && trimmed.endsWith('*/') && !trimmed.includes('||'));
+              return (
+                <div
+                  key={i}
+                  style={{
+                    color: i + 1 === caret.line ? 'var(--accent)' : isCmt ? 'var(--success)' : undefined,
+                    fontWeight: i + 1 === caret.line ? 700 : undefined,
+                    opacity: isCmt && i + 1 !== caret.line ? 0.72 : undefined,
+                  }}
+                  title={isCmt ? '注释行（C99 引擎自动跳过，保持列宽）' : undefined}
+                >
+                  {isCmt ? '//' : i + 1}
+                </div>
+              );
+            })}
           </div>
           <textarea
             ref={areaRef}
@@ -138,6 +170,12 @@ export const RawSplitPane: React.FC<RawSplitPaneProps> = ({
             onScroll={handleScroll}
             onClick={syncCaretFromTextarea}
             onKeyUp={syncCaretFromTextarea}
+            onKeyDown={(e) => {
+              if ((e.ctrlKey || e.metaKey) && e.key === '/') {
+                e.preventDefault();
+                toggleLineComment();
+              }
+            }}
             onChange={(e) => setContentRaw(e.target.value, '源码编辑')}
           />
         </div>

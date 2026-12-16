@@ -62,6 +62,8 @@ type PayloadNote struct {
 	Duration int64  `json:"duration"`
 	Pitch    int    `json:"pitch"`
 	Lyrics   string `json:"lyrics"`
+	Phonemes string `json:"phonemes,omitempty"`
+	Ruby     string `json:"ruby,omitempty"`
 }
 
 type Exporter struct {

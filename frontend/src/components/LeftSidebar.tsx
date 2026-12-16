@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  FileCode2,
   FileMusic,
   Folder,
   FolderOpen,
@@ -11,12 +12,14 @@ import {
   Palette,
   Plus,
   RefreshCw,
+  RotateCcw,
   Sun,
   Trash2,
   Upload,
   Volume2,
 } from 'lucide-react';
-import { api, isWailsDesktop } from '../api/client';
+import { api, engineController, isWailsDesktop } from '../api/client';
+import { canUseAndroidSafWorkspace } from '../platform/mobileBridge';
 import type { SnapshotInfo } from '../api/types';
 import { audioEngine } from '../audio/AudioEngine';
 import {
@@ -52,6 +55,10 @@ export const LeftSidebar: React.FC<{ onPickImport: () => void; width?: number }>
   const guardUnsavedChanges = useStudioStore((s) => s.guardUnsavedChanges);
   const clearActiveDocument = useStudioStore((s) => s.clearActiveDocument);
   const switchWorkspaceDesktop = useStudioStore((s) => s.switchWorkspaceDesktop);
+  const openExternalTympDesktop = useStudioStore((s) => s.openExternalTympDesktop);
+  const recentExternalFiles = useStudioStore((s) => s.recentExternalFiles);
+  const pickMobileWorkspace = useStudioStore((s) => s.pickMobileWorkspace);
+  const clearMobileWorkspace = useStudioStore((s) => s.clearMobileWorkspace);
   const setCaret = useStudioStore((s) => s.setCaret);
   const expandGroup = useStudioStore((s) => s.expandGroup);
   const requestGridFocus = useStudioStore((s) => s.requestGridFocus);
@@ -119,13 +126,42 @@ export const LeftSidebar: React.FC<{ onPickImport: () => void; width?: number }>
               </span>
               <div style={{ display: 'flex', gap: 2 }}>
                 {isWailsDesktop() && (
-                  <button
-                    className="btn btn-icon btn-sm"
-                    onClick={() => void switchWorkspaceDesktop()}
-                    title="打开本地文件夹（切换工作区根目录，原地编辑无需复制）"
-                  >
-                    <FolderOpen size={12} />
-                  </button>
+                  <>
+                    <button
+                      className="btn btn-icon btn-sm"
+                      onClick={() => void openExternalTympDesktop()}
+                      title="打开任意本地 .tymp 文件（原地编辑，不复制到工作区 · Ctrl+O）"
+                    >
+                      <FileCode2 size={12} />
+                    </button>
+                    <button
+                      className="btn btn-icon btn-sm"
+                      onClick={() => void switchWorkspaceDesktop()}
+                      title="打开本地文件夹（切换工作区根目录，原地编辑无需复制）"
+                    >
+                      <FolderOpen size={12} />
+                    </button>
+                  </>
+                )}
+                {!isWailsDesktop() && canUseAndroidSafWorkspace() && engineController.getMode() === 'offline' && (
+                  <>
+                    <button
+                      className="btn btn-icon btn-sm"
+                      onClick={() => void pickMobileWorkspace()}
+                      title="选择自定义本地工作区文件夹（Android SAF 持久化读写）"
+                    >
+                      <FolderOpen size={12} />
+                    </button>
+                    {system?.workspaceRoot?.startsWith('saf://') && (
+                      <button
+                        className="btn btn-icon btn-sm"
+                        onClick={() => void clearMobileWorkspace()}
+                        title="恢复默认内置工作区目录"
+                      >
+                        <RotateCcw size={11} />
+                      </button>
+                    )}
+                  </>
                 )}
                 <button className="btn btn-icon btn-sm" onClick={() => setModal('new-score')} title="新建乐谱">
                   <Plus size={12} />
@@ -172,6 +208,29 @@ export const LeftSidebar: React.FC<{ onPickImport: () => void; width?: number }>
                 )}
               </div>
             ))}
+
+            {isWailsDesktop() && recentExternalFiles.length > 0 && (
+              <div style={{ marginTop: 10, borderTop: '1px solid var(--border-subtle)', paddingTop: 8 }}>
+                <div style={{ fontSize: 10.5, fontWeight: 700, color: 'var(--text-muted)', marginBottom: 4, textTransform: 'uppercase' }}>
+                  外部 .tymp（原地编辑）
+                </div>
+                {recentExternalFiles.slice(0, 8).map((ext) => (
+                  <div
+                    key={ext.handle}
+                    className={`tree-item ${ext.handle === filePath ? 'active' : ''}`}
+                    onClick={() => void openFile(ext.handle)}
+                    title={ext.absPath}
+                    style={{ justifyContent: 'space-between', opacity: ext.exists ? 1 : 0.5 }}
+                  >
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                      <FileCode2 size={12} color="var(--accent-2)" />
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{ext.name}</span>
+                    </span>
+                    <span className="badge badge-info" style={{ fontSize: 9, padding: '0 4px' }}>外部</span>
+                  </div>
+                ))}
+              </div>
+            )}
 
             {filePath && (
               <div style={{ marginTop: 14, borderTop: '1px solid var(--border-subtle)', paddingTop: 8 }}>

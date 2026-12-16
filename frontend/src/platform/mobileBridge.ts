@@ -61,6 +61,13 @@ interface CapWindow extends Window {
       TympFileBridge?: {
         readContentUri: (opts: { uri: string }) => Promise<{ name: string; base64: string; size: number }>;
         saveWithSaf?: (opts: { filename: string; mime: string; base64: string }) => Promise<{ saved: boolean; name?: string }>;
+        pickWorkspaceDirectory?: () => Promise<{ picked: boolean; treeUri?: string; displayName?: string }>;
+        getWorkspaceDirectory?: () => Promise<{ configured: boolean; treeUri?: string; displayName?: string; revoked?: boolean }>;
+        clearWorkspaceDirectory?: () => Promise<{ cleared: boolean }>;
+        listTreeFiles?: () => Promise<{ files: Array<{ name: string; path: string; isDir: boolean; size: number; modTime: string; isScore: boolean }> }>;
+        readTreeFile?: (opts: { path: string }) => Promise<{ found: boolean; content?: string; size?: number; modTime?: string }>;
+        writeTreeFile?: (opts: { path: string; content: string }) => Promise<{ ok: boolean; size: number; modTime: string }>;
+        deleteTreeFile?: (opts: { path: string }) => Promise<{ deleted: boolean }>;
       };
       TympSystemBars?: {
         setSystemBars: (opts: {
@@ -733,4 +740,77 @@ export function registerOpenWithHandler(onFile: (name: string, bytes: Uint8Array
     disposed = true;
     unsubCap?.();
   };
+}
+
+// ==================== v1.5.0 Android SAF Custom Workspace Bridge ====================
+
+export interface AndroidSafWorkspaceInfo {
+  configured: boolean;
+  treeUri?: string;
+  displayName?: string;
+  revoked?: boolean;
+}
+
+export function canUseAndroidSafWorkspace(): boolean {
+  if (!isCapacitorNative() || getPlatformKind() !== 'android') return false;
+  return Boolean(getCap()?.Plugins?.TympFileBridge?.pickWorkspaceDirectory);
+}
+
+export async function getAndroidSafWorkspace(): Promise<AndroidSafWorkspaceInfo> {
+  const bridge = getCap()?.Plugins?.TympFileBridge;
+  if (!bridge?.getWorkspaceDirectory) return { configured: false };
+  try {
+    return await bridge.getWorkspaceDirectory();
+  } catch {
+    return { configured: false };
+  }
+}
+
+export async function pickAndroidSafWorkspace(): Promise<{ picked: boolean; treeUri?: string; displayName?: string }> {
+  const bridge = getCap()?.Plugins?.TympFileBridge;
+  if (!bridge?.pickWorkspaceDirectory) {
+    throw new Error('当前环境不支持 Android 自定义工作区目录选择');
+  }
+  return bridge.pickWorkspaceDirectory();
+}
+
+export async function clearAndroidSafWorkspace(): Promise<void> {
+  const bridge = getCap()?.Plugins?.TympFileBridge;
+  if (!bridge?.clearWorkspaceDirectory) return;
+  await bridge.clearWorkspaceDirectory();
+}
+
+export async function listAndroidSafFiles(): Promise<
+  Array<{ name: string; path: string; isDir: boolean; size: number; modTime: string; isScore: boolean }>
+> {
+  const bridge = getCap()?.Plugins?.TympFileBridge;
+  if (!bridge?.listTreeFiles) return [];
+  const res = await bridge.listTreeFiles();
+  return Array.isArray(res?.files) ? res.files : [];
+}
+
+export async function readAndroidSafFile(
+  relPath: string
+): Promise<{ found: boolean; content?: string; size?: number; modTime?: string }> {
+  const bridge = getCap()?.Plugins?.TympFileBridge;
+  if (!bridge?.readTreeFile) return { found: false };
+  return bridge.readTreeFile({ path: relPath });
+}
+
+export async function writeAndroidSafFile(
+  relPath: string,
+  content: string
+): Promise<{ ok: boolean; size: number; modTime: string }> {
+  const bridge = getCap()?.Plugins?.TympFileBridge;
+  if (!bridge?.writeTreeFile) {
+    throw new Error('当前环境不支持 SAF 写入');
+  }
+  return bridge.writeTreeFile({ path: relPath, content });
+}
+
+export async function deleteAndroidSafFile(relPath: string): Promise<boolean> {
+  const bridge = getCap()?.Plugins?.TympFileBridge;
+  if (!bridge?.deleteTreeFile) return false;
+  const res = await bridge.deleteTreeFile({ path: relPath });
+  return Boolean(res?.deleted);
 }

@@ -1,0 +1,38 @@
+# Third-Party Software & Voicebank Notices
+
+Tymp Studio itself is licensed under the **Apache License 2.0** (see `LICENSE`).
+The project integrates or optionally interoperates with the following open-source libraries and on-demand singing voicebanks:
+
+## 1. Open-Source Libraries & Runtimes
+
+| Component | License | Purpose |
+|---|---|---|
+| OpenVPI DiffSinger / NSF-HiFiGAN ONNX spec | Apache-2.0 / MIT | Neural singing voice synthesis inference specification (`svs_worker/tymp_svs_worker.py`) |
+| ONNX Runtime (`onnxruntime`) | MIT | CPU / DirectML neural inference engine (optional local/server Python runtime) |
+| `pypinyin` | MIT | Mandarin Hanzi-to-Pinyin grapheme-to-phoneme conversion |
+| `NumPy` | BSD-3-Clause | Audio waveform & tensor math in SVS worker |
+| `PyYAML` | MIT | OpenUtau / OpenVPI `dsconfig.yaml` voicebank metadata parsing |
+| `Wails v2` | MIT | Desktop WebView2 application shell |
+| `Capacitor 7` | MIT | Android / iOS native mobile bridge |
+| `spessasynth_lib` | Apache-2.0 | WebAudio AudioWorklet SoundFont (.sf2/.sf3) playback |
+| `fflate` | MIT | Client-side `.mxl` / ZIP compression & extraction |
+| `Zustand` | MIT | Frontend state store |
+| `Lucide React` | ISC | UI icons |
+| `gorilla/websocket` | BSD-2-Clause | Real-time WebSocket event streaming |
+| `golang.org/x/crypto` | BSD-3-Clause | Argon2id password hashing |
+
+## 2. Optional On-Demand Singing Voicebanks (NOT Bundled in Git or APK)
+
+Tymp Studio does **not** bundle any neural voicebank weights in source control, desktop installers, or Android APKs. Users download voicebanks on demand from their upstream maintainers and agree to each voicebank's terms of use:
+
+1. **CHiAKi 千亞紀 (OpenVPI DiffSinger)**
+   - Upstream: https://github.com/chiakic/chiaki-diffsinger
+   - Vocoder (`chiaki_vocoder`): Apache-2.0
+   - Usage terms: Free for personal / non-commercial and derivative creative use with explicit attribution (`Vocals: CHiAKi (DiffSinger)`). Please consult the upstream repository `README` / `character.txt` for full character & commercial terms.
+
+2. **绮萱 Qixuan (OpenVPI DiffSinger)**
+   - Upstream: https://github.com/yqzhishen/qixuan-diffsinger
+   - Usage terms: Free Mandarin DiffSinger voicebank; requires explicit singer attribution (`Vocals: 绮萱 Qixuan (DiffSinger)`). Please consult the upstream repository `README` / `character.txt` for full voicebank terms.
+
+3. **User-Imported OpenUtau DiffSinger Voicebanks**
+   - Users may import any local OpenUtau-compatible DiffSinger voicebank (`.zip` or directory) at their own discretion and remain responsible for honoring the respective voicebank's license and attribution notices.

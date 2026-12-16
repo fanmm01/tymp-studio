@@ -2,7 +2,7 @@
 
 > **面向 `.tymp` 纯文本记谱法的现代化跨平台 IDE、移动端离线/联网双模应用与轻量级稳定服务端**
 
-Tymp Studio 将类 TXT 文本记谱规范（详见 [`docs_rule.md`](docs_rule.md)）全面工作站化，在提供 **绝对八度垂直可视化网格、实时多轨试听、智能自动补全、11 种格式一站式转换、纯 C99 SV2 工程导出与 Antigravity AI 辅助编曲** 的同时，严格恪守 **100% 无损文本优先原则**——输入习惯与落盘文件完全符合原有 `.tymp` 文字规范，未修改的文件保存后逐字节一致。
+Tymp Studio 将类 TXT 文本记谱规范（详见 [`docs_rule.md`](docs_rule.md)）全面工作站化，采用 **Apache License 2.0** 开源发布（详见 [`LICENSE`](LICENSE) 与 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)），在提供 **绝对八度垂直可视化网格、开源歌声合成（OpenVPI DiffSinger ONNX + 离线三共振峰合成器）、实时多轨试听、智能自动补全、11 种格式一站式转换、纯 C99 SV2 工程导出与 Antigravity AI 辅助编曲** 的同时，严格恪守 **100% 无损文本优先原则**——输入习惯与落盘文件完全符合原有 `.tymp` 文字规范，未修改的文件保存后逐字节一致。
 
 ---
 
@@ -43,10 +43,14 @@ Tymp Studio 将类 TXT 文本记谱规范（详见 [`docs_rule.md`](docs_rule.md
 - **内联吉他指板图**：输入 `{D/xx0232}` 把位时实时渲染 **SVG 六弦指板图**。
 - **作用域与指令补全**：支持乐器局部标记遮蔽、`|` 拍号/调号/速度/力度指令、`instruments.h` 中英文模糊检索、以及符合 `7n+{3,4,5,6,8}` 规则的 `@lN^±M` 平行和声补全。
 
-### 5. 双引擎实时试听与混音台
+### 5. 三引擎实时试听、开源歌声合成（DiffSinger）与混音台
+- **开源歌声合成（Apache-2.0 · OpenVPI DiffSinger ONNX + 离线三共振峰）**：
+  - **后端神经网络歌声（`DiffSinger ONNX`）**：通过轻量 Python Worker（[`svs_worker/tymp_svs_worker.py`](svs_worker/tymp_svs_worker.py)）与 Go 生命周期管理（[`internal/svs`](internal/svs/manager.go)，懒加载 + 并发串行锁 + 空闲 120s 自动卸载 + 512 MiB LRU 乐句磁盘缓存），可在桌面端与 `tymp-server` 上按需拉取免费/开源 OpenUtau DiffSinger 声库（内置精选目录 **CHiAKi 千亞紀**、**绮萱 Qixuan**，并支持导入任意本地 OpenUtau DiffSinger `.zip` 声库；**源码仓库与安装包绝不内嵌声库权重**）。
+  - **纯前端零下载离线三共振峰歌声（`Formant`）**：基于 WebAudio 三共振峰滤波器（[`FormantVocalSynth.ts`](frontend/src/audio/FormantVocalSynth.ts)），依据歌词与内联 `[读音]` 注释实时映射元音（`a/e/i/o/u/ü`）与揉弦包络，桌面、PWA 与 Android APK 断网开箱即可人声试听。
+  - 混音台支持按声部独立选择 `乐器 / 离线人声 / DiffSinger` 引擎与声库，顶栏提供「歌声合成」声库管理器。
 - 支持点击顶栏 **`加载SF3`**，流式加载并由浏览器 `CacheStorage` 自动缓存本机 `MS Basic.sf3`（`spessasynth_lib` v4 `WorkletSynthesizer`）。
 - 同时内置**零等待 WebAudio 多复音 GM 音色合成器**（钢琴/弦乐/铜管/木管/吉他包络 + 通道 10 打击乐），开箱即响。
-- 走带控制支持播放/暂停/停止、区间循环（右键网格设置）、`0.5×–1.5×` 倍速、节拍器、键入即时发声、分轨 `Volume / Pan / Mute / Solo` 混音台、**纯静默 `-87 dB` 微弱 TPDF 保活防丢音**（防 WASAPI / USB DAC / 蓝牙耳机休眠吞首音）、**停止播放同步移动播放光标与编辑光标（默认开启，二次停止归零）**，以及 **AI 补丁 A/B 对比试听**。
+- 走带控制支持播放/暂停/停止、区间循环（右键网格设置）、`0.5×–1.5×` 倍速、**`|rit`/`|rall`/`|accel`/`|vi-`/`|vi+`/`|ve`/`|vr`/`|a tempo`/`|。` 连续变速实时演奏与底栏光标实时速度/调号显示**、装饰音（倚音/颤音/波音/回音/琶音/跳音/重音）实时演奏、节拍器、键入即时发声、分轨 `Volume / Pan / Mute / Solo` 混音台、**纯静默 `-87 dB` 微弱 TPDF 保活防丢音**、**停止播放同步移动播放光标与编辑光标**，以及 **AI 补丁 A/B 对比试听**。
 
 ### 6. 11 种格式转换 + 纯 C99 SV2 `.svp` 导出核心
 - **纯 ISO C99 `.svp` 核心（[`core/tymp2svp.c`](core/tymp2svp.c)）**：零外部依赖，直接生成 **Synthesizer V Studio 2 Pro（`version: 196`）** 工程文件（纯 UTF-8 JSON，无尾部 NUL 字节）：
@@ -424,6 +428,25 @@ Linux / macOS 用户可直接使用根目录 [`Makefile`](Makefile)：`make all`
 
 ## 版本更新日志（Changelog）
 
+### v1.5.0（2026-12-16）
+
+- **开源歌声合成（OpenVPI DiffSinger ONNX + 离线三共振峰）与 Apache-2.0 许可证**：
+  - 全仓库统一切换为 **Apache License 2.0**（新增 [`LICENSE`](LICENSE) 与 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)），完整兼容 OpenVPI / DiffSinger / ONNX Runtime 与开放声库生态。
+  - 新增轻量无依赖 Python 推理 Worker（[`svs_worker/tymp_svs_worker.py`](svs_worker/tymp_svs_worker.py)）与 Go 生命周期管理（[`internal/svs`](internal/svs/manager.go)），支持桌面端与 `tymp-server`（新增 `--svs-dir` / `--svs-python`）按需下载管理精选开源声库（**CHiAKi 千亞紀**、**绮萱 Qixuan**）或导入本地 OpenUtau DiffSinger `.zip` 声库；具备懒启动、并发-1 锁、120s 空闲自动卸载与 512 MiB LRU 乐句磁盘缓存（针对低内存 VPS 友好）。
+  - 新增纯 WebAudio **离线三共振峰人声合成器**（[`FormantVocalSynth.ts`](frontend/src/audio/FormantVocalSynth.ts)），零下载全离线映射拼音/粤拼/内联 `[读音]` 与汉字元音（含 `j/q/x/y+u → ü`）；混音台支持按声部选择 `乐器 / 离线人声 / DiffSinger` 与声库，顶栏新增声库管理弹窗。
+- **歌词系统三大革新（2a 视口中心对齐锁 · 2b 手机歌词专用键条与标点对齐 · 2c 读音注释）**：
+  - **平滑中心锁定滚动（2a）**：新增 [`lyricScrollSync.ts`](frontend/src/editor/lyricScrollSync.ts)，基于 `(noteColCenterX, textCharCenterX)` 分段线性插值与动态首尾留白 + 双向同步互斥锁，解决歌词密度与音符密度不一致导致的横滑错位，让屏幕中心区域的编辑歌词与上方音符歌词平滑对齐。
+  - **手机歌词模式防误触与标点零占格（2b）**：移动端聚焦歌词输入时，上方 `MobileNotationKeypad` 自动切换为紧凑**歌词专用符号条**（`-`、`+`、`，`、`。`、`、`、`？`、`！`、`……`、`[注音]`、`空格`、`‹`、`›`、`⌫`、`✓`、`✕`），同时锁死画布网格数字/变音入口，彻底避免加延音 `-` 误降远端音符；统一 C99 核心、SVP、WASM 与前端分词器，确保独立中英文标点（`，。！？；：、……（）「」《》“”` 等）绝不窃取音符格位。
+  - **读音注释 / Ruby 系统（2c）**：支持内联优先语法 `字[读音]`（如 `长[cháng]`、`行[hang2]`、`海[yue:hoi2]`、`褪[p:t u i]`）与 `.tympproj.json` 侧车 `lyricPronunciations`，贯通画布 Ruby 小字显示、`LyricPill`（内置 50 个常见中文多音字一键气泡）、Go/TS 矢量简谱 SVG、DiffSinger SVS 与 SV2 `.svp`/桥接推送。
+- **核心语义升级：精准装饰音与代码风格注释**：
+  - C99 核心、WASM、MusicXML 4.0、AudioEngine 与画布同步新增零列偏移装饰音指令（`|g3` / `|g32` / `|ga3` / `|gp21` 倚音与后倚音、`|tr` / `|tr+` / `|tr-` 颤音、`|mord` / `|imord` 波音、`|turn` / `|iturn` 回音、`|arp` / `|arpv` 琶音、`|gliss` 滑音、`|stac` / `|ten` / `|acc` / `|marc` 演奏法）；在数字行键入 `<3>` / `<32>` / `<=3>` / `</21>` 自动弹出即时预览胶囊并在闭合 `>` 时**零列偏移原子提升**至上方附加行（自动堆叠附加行并同步递增 `@lN`）。
+  - 新增 `//` 单行/行尾注释与 `/* ... */` 块注释（严格保留 `/*lyrics*/` 歌词标识），支持画布注释横幅渲染与 `Ctrl+/` 一键切换注释。
+- **四项核心缺陷修复与跨端工作区升级（4a / 4b / 4c / 4d）**：
+  - **4a 连续变速实装与底栏实时速度显示**：新增解析微积分分段速度引擎（[`tempoMap.ts`](frontend/src/audio/tempoMap.ts)），让 `|rit`/`|rall`/`|accel`/`|vi-`/`|vi+`/`|ve`/`|vr`/`|a tempo`/`|。`/`|vt` 在 AudioEngine 试听、TS/Go SMF 导出与画布时间轴标尺全面生效，并在底栏实时显示光标处精准速度与变速状态。
+  - **4b 中途转调实装与降号调直观写法**：修复中途换调未改变试听音高的问题，新增 C99/WASM/Audio/SMF（`0xFF 0x59`）全程动态调号切换；支持直观降号调写法（`|=bA`、`|=Ab`、`|=bB`、`|=bE`、`|=bD`、`|=bG`、`|=bC` 及 `-A`/`A-`/`♭A` 等），并自动将 `#G` 等同音异名统一规范化；画布左上角新增可点击调号选择器，智能补全与新建乐谱补齐全部 12 大调 / 12 小调。
+  - **4c 桌面端原地编辑任意外部 `.tymp` + Android SAF 自定义工作区**：桌面端支持通过 `Ctrl+O`、`Ctrl+Shift+S`、顶栏入口或命令行参数直接**原地打开、编辑并保存电脑任意目录的 `.tymp` 文件**（无需先导入工作区，内置最近外部文件列表与外部文件保护）；Android 端新增基于 SAF（`ACTION_OPEN_DOCUMENT_TREE` + 持久化 URI 权限）的自定义工作区目录功能，支持自由指向手机任意文件夹（`versionCode 13`）。
+  - **4d 桌面端 SV2 进程自动探测与桥接协议修复**：新增 Windows/跨平台 SV2 进程及 `~/.sv2-bridge` 目录自动探测、陈旧心跳过滤，并修复 `sv2-realtime-bridge` RPC 致命参数错误（`action: "eval"` → `"eval_lua"` + `params: { code }` + 锁与原子写入），多开实例实时识别与推轨恢复稳定。
+
 ### v1.4.4.1（2026-12-16）
 
 - **官方自动检查更新源临时切至服务器直连 IP（`http://154.8.155.71:27865`）**：
@@ -536,6 +559,12 @@ Linux / macOS 用户可直接使用根目录 [`Makefile`](Makefile)：`make all`
 - **核心工作站发布**：推出基于 Wails v2 + React 18 + Canvas 2D + C99 解析核的跨平台 `.tymp` 文本记谱 IDE，涵盖绝对八度三视图、`Insert` 机动行插入、`LyricPill` 歌词气泡、智能补全（含吉他指板图）、双引擎试听与混音台、11 种格式导出、纯 C99 `tymp2svp.c` v196 与 SV2 实时推轨桥接、以及 4 级权限 Antigravity AI 编曲。
 - **移动端混合架构与轻量无头服务端**：编译纯 C99 `tymp-core.wasm`（262 KB）并打包 Capacitor 7 正式签名 Android APK / iOS 模板 / PWA，提供在线同步（Hybrid）、远端直连（Remote）与离线单机（Offline）三模式；推出轻量高稳定无头 `tymp-server`（API v1，默认监听 `0.0.0.0:27865`，预置默认服务器 `154.8.155.71:27865`）。
 - **多账号、桌面云同步、主题与审查加固**：完成 16 项同步与安全审查加固（节点/工作区隔离、原子仅创建、单调补传确认、离线侧车/删改队列、PWA 完整预缓存）；新增多账号注册/登录、30 天记住账号、独立用户工作区与永久 AI 邀请码解锁；新增桌面端可选原生 Go 云同步、6 套日夜间主题与小分辨率 DPI 自适应窗口（最小 `480×360`）。
+
+---
+
+## 开源许可证（License）
+
+本项目采用 **[Apache License 2.0](LICENSE)** 开源协议发布。第三方组件与可选按需拉取的开源声库归属声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
 ---
 

@@ -1163,3 +1163,107 @@ export function naturalize(
   }
   return { label: '还原变音', ops, prevCaret: caret, nextCaret };
 }
+
+/**
+ * Parses the body typed inside numeric-row `<...>` inline grace capture (Decision A4)
+ * into a canonical zero-column-distortion pipe directive for the above-aux row:
+ *   `<3>`    -> `|g3`   (acciaccatura)
+ *   `<32>`   -> `|g32`  (multi-note acciaccatura)
+ *   `<3+'>`  -> `|g3+'` (accidental + octave grace)
+ *   `<=3>`   -> `|ga3`  (appoggiatura)
+ *   `</21>`  -> `|gp21` (after-grace)
+ */
+export function parseGraceCaptureInput(body: string): string | null {
+  const clean = body.trim();
+  if (!clean) return null;
+  let prefix = '|g';
+  let rest = clean;
+  if (rest.startsWith('=')) {
+    prefix = '|ga';
+    rest = rest.slice(1).trim();
+  } else if (rest.startsWith('/')) {
+    prefix = '|gp';
+    rest = rest.slice(1).trim();
+  }
+  if (!rest || !/[1-7]/.test(rest)) return null;
+  if (!/^[1-7+\-~'.*#b]+$/.test(rest)) return null;
+  return prefix + rest;
+}
+
+/**
+ * Hoists a multi-char ornament / grace directive (e.g. `|g3`, `|ga3`, `|gp21`, `|tr`, `|mord`)
+ * onto a free span `[targetCol, targetCol + directive.length)` on `auxAboveLines` of `voiceLine`.
+ * If every existing above-aux row has non-space characters or `pipeSpans` colliding with that span,
+ * atomically stacks a new blank `||`-aligned above-aux row and shifts all `@lN` references (+1)
+ * with ZERO column disruption to the numeric row!
+ */
+export function buildHoistOrnamentTx(
+  text: string,
+  voiceLine: number,
+  targetCol: number,
+  caretCol: number,
+  directive: string,
+  ast: AstResponse
+): Transaction | null {
+  const dir = directive.trim();
+  if (!dir || targetCol < 0) return null;
+  const voice = ast.voices.find((v) => v.line === voiceLine);
+  if (!voice) return null;
+
+  const { lines } = splitDocLines(text);
+  const headWidth = ast.headWidth > 0 ? ast.headWidth : detectHeadWidth(lines);
+  const aboveLines = [...(voice.auxAboveLines ?? [])].sort((a, b) => b - a); // nearest voice first
+
+  const spanFreeOnLine = (ln: number): boolean => {
+    for (let c = targetCol; c < targetCol + dir.length; c++) {
+      if (isInsidePipeSpan(ast, ln, c)) return false;
+      const ch = musicCharAt(lines, ln, c);
+      if (ch !== '' && ch !== ' ') return false;
+    }
+    return true;
+  };
+
+  for (const ln of aboveLines) {
+    if (spanFreeOnLine(ln)) {
+      return {
+        label: `上浮装饰音 ${dir} -> L${ln}:C${targetCol}`,
+        ops: [
+          {
+            kind: 'splice_music',
+            line: ln,
+            start: targetCol,
+            deleteCount: dir.length,
+            insert: dir,
+            headWidth,
+          },
+        ],
+        prevCaret: { line: voiceLine, col: caretCol },
+        nextCaret: { line: voiceLine, col: caretCol },
+      };
+    }
+  }
+
+  // Stack a new blank above-aux row above the voice (shifting all @lN refs atomically)
+  const insertedAt = aboveLines.length > 0 ? Math.min(...aboveLines) : voiceLine;
+  const hasBars = lines.some((l) => l.includes('||'));
+  const blankRow = hasBars ? ' '.repeat(headWidth) + '||' : '';
+  const ops: DocOp[] = [
+    ...buildLineRefShiftOps(lines, insertedAt, +1),
+    { kind: 'insert_line', line: insertedAt, text: blankRow },
+    {
+      kind: 'splice_music',
+      line: insertedAt,
+      start: targetCol,
+      deleteCount: dir.length,
+      insert: dir,
+      headWidth,
+    },
+  ];
+  return {
+    label: `新增上方附加行并写入装饰音 ${dir}`,
+    ops,
+    prevCaret: { line: voiceLine, col: caretCol },
+    nextCaret: { line: voiceLine + 1, col: caretCol },
+    autoCreatedAuxLine: insertedAt,
+  };
+}

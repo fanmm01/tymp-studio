@@ -25,6 +25,8 @@ type cliFlags struct {
 	sfPath            string
 	sv2BridgeDir      string
 	agyPath           string
+	svsDir            string
+	svsPython         string
 	password          string
 	passwordHash      string
 	apiToken          string
@@ -41,6 +43,8 @@ type cliFlags struct {
 	mcpTurnID   string
 	stagingURL  string
 	sv2AutoPush bool
+	// Positional file argument (e.g. double-clicking or `tymp-studio.exe D:\songs\foo.tymp`)
+	initialFile string
 }
 
 const defaultWebServeAddr = "127.0.0.1:27880"
@@ -52,8 +56,10 @@ func parseFlags() cliFlags {
 	flag.StringVar(&f.coreDir, "core", "", "Directory containing compiled C core binaries")
 	flag.StringVar(&f.ms4Path, "musescore", "", "Path to MuseScore4 executable (auto-detected if empty)")
 	flag.StringVar(&f.sfPath, "soundfont", "", "Path to SoundFont .sf2/.sf3 file (auto-detects MS Basic.sf3)")
-	flag.StringVar(&f.sv2BridgeDir, "sv2-bridge", "", "Path to sv2-realtime-bridge v2.0 directory")
+	flag.StringVar(&f.sv2BridgeDir, "sv2-bridge", os.Getenv("SV2_BRIDGE_DIR"), "Path to sv2-realtime-bridge v2.0 runtime dir (e.g. ~/.sv2-bridge; auto-detected on desktop)")
 	flag.StringVar(&f.agyPath, "agy", "", "Path to Antigravity agy CLI executable")
+	flag.StringVar(&f.svsDir, "svs-dir", os.Getenv("TYMP_SVS_DIR"), "Data directory for OpenVPI DiffSinger voicebanks & cache")
+	flag.StringVar(&f.svsPython, "svs-python", os.Getenv("TYMP_SVS_PYTHON"), "Python executable for DiffSinger ONNX SVS worker")
 	flag.StringVar(&f.password, "password", os.Getenv("TYMP_PASSWORD"), "Web login password (or set TYMP_PASSWORD)")
 	flag.StringVar(&f.passwordHash, "password-hash", os.Getenv("TYMP_PASSWORD_HASH"), "Pre-computed Argon2id password hash")
 	flag.StringVar(&f.apiToken, "token", os.Getenv("TYMP_API_TOKEN"), "Static admin Bearer API token (or set TYMP_API_TOKEN)")
@@ -70,6 +76,21 @@ func parseFlags() cliFlags {
 	flag.StringVar(&f.stagingURL, "staging-url", "", "Internal staging URL for --mcp proposals")
 	flag.BoolVar(&f.sv2AutoPush, "sv2-auto-push", false, "Allow autonomous SV2 bridge push inside --mcp")
 	flag.Parse()
+	if flag.NArg() > 0 {
+		cand := strings.TrimSpace(flag.Arg(0))
+		if cand != "" {
+			ext := strings.ToLower(filepath.Ext(cand))
+			if ext == ".tymp" || ext == ".txt" {
+				if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+					if abs, err := filepath.Abs(cand); err == nil {
+						f.initialFile = abs
+					} else {
+						f.initialFile = cand
+					}
+				}
+			}
+		}
+	}
 	if strings.TrimSpace(f.workspaceDir) == "" {
 		f.workspaceDir = resolveDefaultWorkspace()
 	}
@@ -171,6 +192,8 @@ func runHTTPServer(f cliFlags) int {
 		SoundFontPath:     f.sfPath,
 		Sv2BridgeDir:      f.sv2BridgeDir,
 		AgyPath:           f.agyPath,
+		SVSDir:            f.svsDir,
+		SVSPython:         f.svsPython,
 		AllowAIFullAccess: f.allowAIFullAccess,
 		DisableRegister:   f.disableRegister,
 		IsDesktop:         false,

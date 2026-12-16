@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +19,21 @@ import (
 // DefaultBridgeDir is empty by default so headless/server deployments never touch host paths
 // unless explicitly configured via --sv2-bridge.
 const DefaultBridgeDir = ""
+
+// ResolveDesktopBridgeDir locates the sv2-realtime-bridge v2.0 runtime heartbeat directory
+// for local desktop sessions: explicit arg > SV2_BRIDGE_DIR env > %USERPROFILE%\.sv2-bridge.
+func ResolveDesktopBridgeDir(explicit string) string {
+	if s := strings.TrimSpace(explicit); s != "" {
+		return s
+	}
+	if env := strings.TrimSpace(os.Getenv("SV2_BRIDGE_DIR")); env != "" {
+		return env
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return filepath.Join(home, ".sv2-bridge")
+	}
+	return ""
+}
 
 var (
 	ErrBridgeUnavailable    = errors.New("sv2-realtime-bridge directory not found or offline")
@@ -73,12 +89,15 @@ func validateUniqueTargets(mappings []TrackMapping) error {
 }
 
 type Instance struct {
-	InstanceID  string  `json:"instanceId"`
-	Label       string  `json:"label"`
-	ProjectFile string  `json:"projectFile"`
-	Online      bool    `json:"online"`
-	AllowEval   bool    `json:"allowEval"`
-	UpdatedAt   float64 `json:"updatedAt"`
+	InstanceID    string  `json:"instanceId"`
+	Label         string  `json:"label"`
+	ProjectFile   string  `json:"projectFile"`
+	Online        bool    `json:"online"`
+	Enabled       bool    `json:"enabled"`
+	AllowEval     bool    `json:"allowEval"`
+	HostVersion   string  `json:"hostVersion,omitempty"`
+	BridgeVersion string  `json:"bridgeVersion,omitempty"`
+	UpdatedAt     float64 `json:"updatedAt"`
 }
 
 type PushPlan struct {
@@ -135,17 +154,28 @@ func NewBridgeClient(dir string, exp *Exporter) *BridgeClient {
 	}
 }
 
-func (b *BridgeClient) Dir() string { return b.dir }
+func (b *BridgeClient) Dir() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.dir
+}
+
+func (b *BridgeClient) SetDir(dir string) {
+	b.mu.Lock()
+	b.dir = strings.TrimSpace(dir)
+	b.mu.Unlock()
+}
 
 // safeBridgeFile resolves prefix_<instanceID>.json strictly inside b.dir.
 func (b *BridgeClient) safeBridgeFile(prefix, instanceID string) (string, error) {
-	if strings.TrimSpace(b.dir) == "" {
+	dir := b.Dir()
+	if strings.TrimSpace(dir) == "" {
 		return "", ErrBridgeUnavailable
 	}
 	if !IsValidInstanceID(instanceID) {
 		return "", ErrInvalidInstanceID
 	}
-	absDir, err := filepath.Abs(b.dir)
+	absDir, err := filepath.Abs(dir)
 	if err != nil {
 		return "", err
 	}
@@ -160,19 +190,28 @@ func (b *BridgeClient) safeBridgeFile(prefix, instanceID string) (string, error)
 
 // ListInstances inspects v2.0 hb_<id>.json heartbeat files (read-only, always safe).
 func (b *BridgeClient) ListInstances() ([]Instance, error) {
-	if strings.TrimSpace(b.dir) == "" {
-		return []Instance{}, nil
+	insts, _, err := b.ListInstancesDetailed()
+	return insts, err
+}
+
+// ListInstancesDetailed parses v2.0 hb_<id>.json heartbeats, checks alive+enabled+freshness,
+// sorts online instances first (most recent first), and hides stale offline files older than 10 minutes.
+func (b *BridgeClient) ListInstancesDetailed() ([]Instance, int, error) {
+	dir := b.Dir()
+	if strings.TrimSpace(dir) == "" {
+		return []Instance{}, 0, nil
 	}
-	matches, err := filepath.Glob(filepath.Join(b.dir, "hb_*.json"))
+	matches, err := filepath.Glob(filepath.Join(dir, "hb_*.json"))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	// Also check runtime/ subdirectory used by some v2.0 setups
-	if rt, err := filepath.Glob(filepath.Join(b.dir, "runtime", "hb_*.json")); err == nil {
+	if rt, err := filepath.Glob(filepath.Join(dir, "runtime", "hb_*.json")); err == nil {
 		matches = append(matches, rt...)
 	}
 	now := float64(time.Now().Unix())
-	var out []Instance
+	out := make([]Instance, 0, len(matches))
+	seen := make(map[string]int, len(matches))
+	hiddenStale := 0
 	for _, m := range matches {
 		raw, err := os.ReadFile(m)
 		if err != nil {
@@ -187,27 +226,75 @@ func (b *BridgeClient) ListInstances() ([]Instance, error) {
 			base := strings.TrimSuffix(filepath.Base(m), ".json")
 			id = strings.TrimPrefix(base, "hb_")
 		}
+		if !IsValidInstanceID(id) {
+			continue
+		}
 		label, _ := obj["label"].(string)
 		proj, _ := obj["project_file"].(string)
 		if proj == "" {
 			proj, _ = obj["project"].(string)
 		}
 		allowEval, _ := obj["allow_eval"].(bool)
+		hostVer, _ := obj["host_version"].(string)
+		bridgeVer, _ := obj["bridge_version"].(string)
 		ts, _ := obj["timestamp"].(float64)
-		online := (ts > 0 && (now-ts) < 15.0)
-		if onFlag, ok := obj["online"].(bool); ok {
-			online = onFlag && (ts == 0 || (now-ts) < 30.0)
+
+		enabled := true
+		if enFlag, ok := obj["enabled"].(bool); ok {
+			enabled = enFlag
 		}
-		out = append(out, Instance{
-			InstanceID:  id,
-			Label:       label,
-			ProjectFile: proj,
-			Online:      online,
-			AllowEval:   allowEval,
-			UpdatedAt:   ts,
-		})
+		alive := true
+		hasAlive := false
+		if alFlag, ok := obj["alive"].(bool); ok {
+			alive = alFlag
+			hasAlive = true
+		}
+
+		age := now - ts
+		var online bool
+		if onFlag, ok := obj["online"].(bool); ok {
+			online = onFlag && enabled && (ts == 0 || age < 30.0)
+		} else if hasAlive {
+			online = alive && enabled && ts > 0 && age <= 10.0
+		} else {
+			online = enabled && ts > 0 && age < 15.0
+		}
+
+		if !online && ts > 0 && age > 600.0 {
+			hiddenStale++
+			continue
+		}
+
+		inst := Instance{
+			InstanceID:    id,
+			Label:         label,
+			ProjectFile:   proj,
+			Online:        online,
+			Enabled:       enabled,
+			AllowEval:     allowEval,
+			HostVersion:   hostVer,
+			BridgeVersion: bridgeVer,
+			UpdatedAt:     ts,
+		}
+		if prevIdx, dup := seen[id]; dup {
+			if inst.UpdatedAt >= out[prevIdx].UpdatedAt {
+				out[prevIdx] = inst
+			}
+		} else {
+			seen[id] = len(out)
+			out = append(out, inst)
+		}
 	}
-	return out, nil
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Online != out[j].Online {
+			return out[i].Online
+		}
+		if out[i].UpdatedAt != out[j].UpdatedAt {
+			return out[i].UpdatedAt > out[j].UpdatedAt
+		}
+		return out[i].InstanceID < out[j].InstanceID
+	})
+	return out, hiddenStale, nil
 }
 
 var commonPolyphones = map[string]string{
@@ -236,6 +323,9 @@ func ScanPolyphones(p *Payload) []PolyphoneHit {
 	var hits []PolyphoneHit
 	for _, tr := range p.Tracks {
 		for i, n := range tr.Notes {
+			if strings.TrimSpace(n.Phonemes) != "" || strings.TrimSpace(n.Ruby) != "" {
+				continue
+			}
 			for _, r := range n.Lyrics {
 				if hint, ok := commonPolyphones[string(r)]; ok {
 					hits = append(hits, PolyphoneHit{
@@ -254,7 +344,7 @@ func (b *BridgeClient) PreparePush(ctx context.Context, tympText string, opts Ex
 	if !IsValidInstanceID(instanceID) {
 		return nil, ErrInvalidInstanceID
 	}
-	if strings.TrimSpace(b.dir) == "" {
+	if strings.TrimSpace(b.Dir()) == "" {
 		return nil, ErrBridgeUnavailable
 	}
 	insts, _ := b.ListInstances()
@@ -335,6 +425,8 @@ func BuildSafeLua(plan *PushPlan) string {
 			"if not string.find(p:getFileName() or \"\", \"%s\", 1, true) then error(\"WRONG_SV2_INSTANCE\") end\n", gk))
 	}
 	sb.WriteString("local ta = p:getTimeAxis()\n")
+	sb.WriteString("pcall(function() local ms = ta:getAllMeasureMarks(); for i = #ms, 1, -1 do ta:removeMeasureMark(ms[i].position) end end)\n")
+	sb.WriteString("pcall(function() local ts = ta:getAllTempoMarks(); for i = #ts, 1, -1 do ta:removeTempoMark(ts[i].position) end end)\n")
 	sb.WriteString("pcall(function() ta:removeMeasureMark(0) end)\n")
 	sb.WriteString("pcall(function() ta:removeTempoMark(0) end)\n")
 	for _, m := range plan.payload.Meters {
@@ -347,10 +439,10 @@ func BuildSafeLua(plan *PushPlan) string {
 		tgt := plan.TrackMappings[ti].TargetTrackIndex
 		sb.WriteString(fmt.Sprintf("do\n  while p:getNumTracks() < %d do p:addTrack(SV:create(\"Track\")) end\n", tgt))
 		sb.WriteString(fmt.Sprintf("  local tr = p:getTrack(%d)\n", tgt))
-		// Clean replace across ALL existing groups without removing the track (preserves Voicebanks!)
 		sb.WriteString("  for gi = 1, tr:getNumGroups() do\n")
 		sb.WriteString("    local g = tr:getGroupReference(gi):getTarget()\n")
 		sb.WriteString("    while g:getNumNotes() > 0 do g:removeNote(g:getNumNotes()) end\n")
+		sb.WriteString("    pcall(function() for _, pn in ipairs({\"pitchDelta\",\"loudness\",\"tension\",\"breathiness\",\"vibratoEnv\",\"voicing\",\"gender\",\"toneShift\",\"mouthOpening\"}) do local am = g:getParameter(pn); if am then am:removeAll() end end end)\n")
 		sb.WriteString("  end\n")
 		sb.WriteString("  local ref = tr:getGroupReference(1)\n")
 		sb.WriteString("  local grp = ref:getTarget()\n")
@@ -364,9 +456,16 @@ func BuildSafeLua(plan *PushPlan) string {
 				maxEnd = n.Onset + n.Duration
 			}
 			lyr := escapeLuaString(n.Lyrics)
-			sb.WriteString(fmt.Sprintf(
-				"  n = SV:create(\"Note\"); n:setTimeRange(%d, %d); n:setPitch(%d); n:setLyrics(\"%s\"); grp:addNote(n)\n",
-				n.Onset, n.Duration, n.Pitch, lyr))
+			if strings.TrimSpace(n.Phonemes) != "" {
+				ph := escapeLuaString(strings.TrimSpace(n.Phonemes))
+				sb.WriteString(fmt.Sprintf(
+					"  n = SV:create(\"Note\"); n:setTimeRange(%d, %d); n:setPitch(%d); n:setLyrics(\"%s\"); n:setPhonemes(\"%s\"); grp:addNote(n)\n",
+					n.Onset, n.Duration, n.Pitch, lyr, ph))
+			} else {
+				sb.WriteString(fmt.Sprintf(
+					"  n = SV:create(\"Note\"); n:setTimeRange(%d, %d); n:setPitch(%d); n:setLyrics(\"%s\"); grp:addNote(n)\n",
+					n.Onset, n.Duration, n.Pitch, lyr))
+			}
 		}
 		if len(tr.Notes) > 0 {
 			sb.WriteString(fmt.Sprintf("  if not ref:isMain() then ref:setTimeRange(%d, %d) end\n", minOn, maxEnd))
@@ -394,10 +493,11 @@ func (b *BridgeClient) ConfirmPush(ctx context.Context, confirmToken string) (*P
 	if err := validateUniqueTargets(plan.TrackMappings); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(b.dir) == "" {
+	dir := b.Dir()
+	if strings.TrimSpace(dir) == "" {
 		return nil, ErrBridgeUnavailable
 	}
-	if _, err := os.Stat(b.dir); err != nil {
+	if _, err := os.Stat(dir); err != nil {
 		return nil, ErrBridgeUnavailable
 	}
 	reqPath, err := b.safeBridgeFile("req", plan.InstanceID)
@@ -408,17 +508,51 @@ func (b *BridgeClient) ConfirmPush(ctx context.Context, confirmToken string) (*P
 	if err != nil {
 		return nil, err
 	}
+	lockBase, err := b.safeBridgeFile("lock", plan.InstanceID)
+	if err != nil {
+		return nil, err
+	}
+	lockPath := strings.TrimSuffix(lockBase, ".json") + ".lock"
+	lockDeadline := time.Now().Add(5 * time.Second)
+	for {
+		lf, lerr := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if lerr == nil {
+			_ = lf.Close()
+			break
+		}
+		if st, serr := os.Stat(lockPath); serr == nil && time.Since(st.ModTime()) > 15*time.Second {
+			_ = os.Remove(lockPath)
+			continue
+		}
+		if time.Now().After(lockDeadline) {
+			return nil, errors.New("SV2 bridge busy: timed out acquiring instance lock")
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	defer os.Remove(lockPath)
 
 	lua := BuildSafeLua(plan)
 	reqID := fmt.Sprintf("tymp_%d", time.Now().UnixNano())
 	reqBody, _ := json.Marshal(map[string]any{
 		"id":          reqID,
 		"instance_id": plan.InstanceID,
-		"action":      "eval",
-		"code":        lua,
+		"action":      "eval_lua",
+		"params": map[string]any{
+			"code": lua,
+		},
+		"sent_at": float64(time.Now().Unix()),
 	})
 	_ = os.Remove(resPath)
-	if err := os.WriteFile(reqPath, reqBody, 0o644); err != nil {
+	tmpReq := strings.TrimSuffix(reqPath, ".json") + ".tmp"
+	if err := os.WriteFile(tmpReq, reqBody, 0o644); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(tmpReq, reqPath); err != nil {
+		_ = os.Remove(tmpReq)
 		return nil, err
 	}
 
@@ -444,8 +578,12 @@ func (b *BridgeClient) ConfirmPush(ctx context.Context, confirmToken string) (*P
 			if rid, _ := resp["id"].(string); rid != "" && rid != reqID {
 				continue
 			}
+			_ = os.Remove(resPath)
 			if errStr, _ := resp["error"].(string); errStr != "" {
 				return nil, fmt.Errorf("SV2 bridge error: %s", errStr)
+			}
+			if okFlag, hasOk := resp["ok"].(bool); hasOk && !okFlag {
+				return nil, errors.New("SV2 bridge error: command rejected (ok=false)")
 			}
 			return &PushResult{
 				OK:             true,

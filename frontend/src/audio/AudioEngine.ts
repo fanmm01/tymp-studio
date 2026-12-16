@@ -1,5 +1,15 @@
-import type { AstNote, AstResponse, AstVoice, MixerChannel } from '../api/types';
+import type { AstNote, AstResponse, AstVoice, MixerChannel, SvsPhraseNote } from '../api/types';
 import { getBeatMetrics } from '../editor/beatNavigation';
+import { scheduleFormantVocalNote } from './FormantVocalSynth';
+import {
+  buildTempoTimeline,
+  formatTempoNumber,
+  getTempoInfoAtCol,
+  isCompoundThreeEighth,
+  type ActiveTempoInfo,
+} from './tempoMap';
+
+export { formatTempoNumber, isCompoundThreeEighth, type ActiveTempoInfo };
 
 export type SynthBackend = 'webaudio' | 'loading-sf3' | 'spessasynth';
 export type SoundFontTier = 'synth' | 'lite' | 'full';
@@ -105,6 +115,8 @@ interface ScheduledNote {
   voiceIdx: number;
   program: number;
   isPerc: boolean;
+  lyric?: string;
+  lyricRuby?: string;
 }
 
 interface TempoPoint {
@@ -223,108 +235,29 @@ export function computeVoiceNoteSpans(notes: readonly AstNote[]): NoteTickSpan[]
   return out;
 }
 
-export interface ActiveTempoInfo {
-  quarterBpm: number;
-  displayBpm: number;
-  tempoUnit: 'quarter' | 'dotted-quarter';
-  glyph: '♩' | '♩.';
-  label: string;
-}
-
-export function isCompoundThreeEighth(beats: number, beatType: number): boolean {
-  return beatType === 8 && beats >= 3 && beats % 3 === 0;
-}
-
-export function formatTempoNumber(bpm: number): string {
-  if (!Number.isFinite(bpm) || bpm <= 0) return '120';
-  const rounded = Math.round(bpm * 10) / 10;
-  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
-}
-
 /**
- * Resolves the active quarter-note BPM and display metronome unit (`♩` vs `♩.`)
- * at a given column using the exact same precedence as `buildTimeline`.
+ * Resolves the active quarter-note BPM, display metronome unit (`♩` vs `♩.`),
+ * and ramp/fermata state at a given column.
  */
 export function getActiveTempoInfoAt(
   ast: AstResponse | null | undefined,
   workIdx = 0,
   col = 0
 ): ActiveTempoInfo {
-  if (!ast) {
-    return { quarterBpm: 120, displayBpm: 120, tempoUnit: 'quarter', glyph: '♩', label: '♩=120' };
-  }
-  const workSegs = (ast.timeSegs ?? []).filter((s) => s.work === workIdx);
-  const segs = [...(workSegs.length ? workSegs : (ast.timeSegs ?? []))].sort((a, b) => a.startCol - b.startCol);
-
-  let quarterBpm = segs[0]?.tempo > 0 ? segs[0].tempo : 120;
-  let tempoUnit: 'quarter' | 'dotted-quarter' =
-    segs[0]?.tempoUnit === 'dotted-quarter' ? 'dotted-quarter' : 'quarter';
-  let displayBpm =
-    segs[0]?.displayTempo && segs[0].displayTempo > 0
-      ? segs[0].displayTempo
-      : tempoUnit === 'dotted-quarter'
-      ? quarterBpm / 1.5
-      : quarterBpm;
-
-  let bestCol = 0;
-  let prevSegTempo = -1;
-  for (let idx = 0; idx < segs.length; idx++) {
-    const s = segs[idx];
-    const explicitTempo =
-      idx === 0 ||
-      s.tempoValid === true ||
-      (s.tempoValid === undefined && s.tempo !== prevSegTempo);
-    if (s.tempo > 0 && explicitTempo && s.startCol <= col && s.startCol >= bestCol) {
-      bestCol = s.startCol;
-      quarterBpm = s.tempo;
-      tempoUnit = s.tempoUnit === 'dotted-quarter' ? 'dotted-quarter' : 'quarter';
-      displayBpm =
-        s.displayTempo && s.displayTempo > 0
-          ? s.displayTempo
-          : tempoUnit === 'dotted-quarter'
-          ? quarterBpm / 1.5
-          : quarterBpm;
-    }
-    if (s.tempo > 0) prevSegTempo = s.tempo;
-  }
-
-  for (const d of ast.directions ?? []) {
-    if (d.work !== workIdx || d.kind !== 'tempo' || !(d.tempo > 0)) continue;
-    if (d.col <= col && d.col >= bestCol) {
-      bestCol = d.col;
-      quarterBpm = d.tempo;
-      tempoUnit = d.tempoUnit === 'dotted-quarter' ? 'dotted-quarter' : 'quarter';
-      displayBpm =
-        d.displayTempo && d.displayTempo > 0
-          ? d.displayTempo
-          : tempoUnit === 'dotted-quarter'
-          ? quarterBpm / 1.5
-          : quarterBpm;
-    }
-  }
-
-  const glyph = tempoUnit === 'dotted-quarter' ? '♩.' : '♩';
-  return {
-    quarterBpm,
-    displayBpm,
-    tempoUnit,
-    glyph,
-    label: `${glyph}=${formatTempoNumber(displayBpm)}`,
-  };
+  return getTempoInfoAtCol(ast, workIdx, col);
 }
 
 /**
  * Resolves the active canonical quarter-note BPM at a given column for a work.
  */
 export function getActiveTempoAt(ast: AstResponse | null | undefined, workIdx = 0, col = 0): number {
-  return getActiveTempoInfoAt(ast, workIdx, col).quarterBpm;
+  return getTempoInfoAtCol(ast, workIdx, col).quarterBpm;
 }
 
 /**
- * Builds a piecewise column -> seconds map respecting timeSegs & tempo directions for a single work.
- * Consistent with `tymp2musicXML.c` (`<beat-unit>quarter</beat-unit>`), `tymp2svp.c`, and SMF:
- * BPM is quarter-notes per minute and 1 grid column is always 1/16 note (`COLS_PER_QUARTER = 4`),
- * so switching e.g. `4/4 -> 7/8` preserves steady eighth-note/quarter-note pulse without halving speed!
+ * Builds a piecewise column -> seconds map respecting timeSegs, tempo directions,
+ * linear BPM ramps (`|rit`/`|rall`/`|accel`/`|vi-`/`|vi+`/`|ve`/`|vr`/`|a tempo`),
+ * and fermatas (`|。`/`|vt`) using exact analytical log-integrals.
  */
 export function buildTimeline(ast: AstResponse, workIdx = 0): {
   points: TempoPoint[];
@@ -333,54 +266,13 @@ export function buildTimeline(ast: AstResponse, workIdx = 0): {
   totalCols: number;
   totalSec: number;
 } {
-  const workSegs = (ast.timeSegs ?? []).filter((s) => s.work === workIdx);
-  const segs = [...(workSegs.length ? workSegs : (ast.timeSegs ?? []))].sort((a, b) => a.startCol - b.startCol);
-  const dirs = [...(ast.directions ?? [])]
-    .filter((d) => d.kind === 'tempo' && d.tempo > 0 && d.work === workIdx)
-    .sort((a, b) => a.col - b.col);
-
-  const defaultBpm = segs[0]?.tempo > 0 ? segs[0].tempo : 120;
-
-  const changeMap = new Map<number, { bpm?: number }>();
-  changeMap.set(0, { bpm: defaultBpm });
-  let prevSegTempo = -1;
-  for (let idx = 0; idx < segs.length; idx++) {
-    const s = segs[idx];
-    // Pure meter-change segments (tempoValid === false) must NEVER clobber an earlier |vbN tempo!
-    const explicitTempo =
-      idx === 0 ||
-      s.tempoValid === true ||
-      (s.tempoValid === undefined && s.tempo !== prevSegTempo);
-    if (s.tempo > 0 && explicitTempo) {
-      const cur = changeMap.get(s.startCol) ?? {};
-      cur.bpm = s.tempo;
-      changeMap.set(s.startCol, cur);
-    }
-    if (s.tempo > 0) prevSegTempo = s.tempo;
-  }
-  // Explicit |vbN directions override base segment tempo on the same column
-  for (const d of dirs) {
-    const cur = changeMap.get(d.col) ?? {};
-    cur.bpm = d.tempo;
-    changeMap.set(d.col, cur);
-  }
-
-  const cols = [...changeMap.keys()].sort((a, b) => a - b);
-  const points: TempoPoint[] = [];
-  let curSec = 0;
-  let curBpm = Math.max(5, Math.min(960, defaultBpm));
-  let prevCol = 0;
-
-  for (const c of cols) {
-    if (c > prevCol) {
-      const secPerCol = 60 / (curBpm * COLS_PER_QUARTER);
-      curSec += (c - prevCol) * secPerCol;
-    }
-    const ch = changeMap.get(c)!;
-    if (ch.bpm && ch.bpm > 0) curBpm = Math.max(5, Math.min(960, ch.bpm));
-    points.push({ col: c, sec: curSec, bpm: curBpm, accu: COLS_PER_QUARTER });
-    prevCol = c;
-  }
+  const tl = buildTempoTimeline(ast, workIdx);
+  const points: TempoPoint[] = tl.segments.map((seg) => ({
+    col: seg.startCol,
+    sec: seg.startSec,
+    bpm: seg.startBpm,
+    accu: COLS_PER_QUARTER,
+  }));
 
   let maxCol = 0;
   for (const w of ast.works ?? []) {
@@ -395,50 +287,62 @@ export function buildTimeline(ast: AstResponse, workIdx = 0): {
   }
   if (maxCol < 16) maxCol = 16;
 
-  const colToSec = (col: number): number => {
-    if (col <= 0) return 0;
-    let pt = points[0];
-    for (let i = 1; i < points.length; i++) {
-      if (points[i].col <= col) pt = points[i];
-      else break;
-    }
-    return pt.sec + (col - pt.col) * (60 / (pt.bpm * COLS_PER_QUARTER));
-  };
-
-  const secToCol = (sec: number): number => {
-    if (sec <= 0) return 0;
-    let pt = points[0];
-    for (let i = 1; i < points.length; i++) {
-      if (points[i].sec <= sec) pt = points[i];
-      else break;
-    }
-    return pt.col + (sec - pt.sec) * ((pt.bpm * COLS_PER_QUARTER) / 60);
-  };
-
   return {
     points,
-    colToSec,
-    secToCol,
+    colToSec: tl.colToSec,
+    secToCol: tl.secToCol,
     totalCols: maxCol,
-    totalSec: colToSec(maxCol),
+    totalSec: tl.colToSec(maxCol),
   };
 }
 
 function getDynamicVel(ast: AstResponse, voice: AstVoice, col: number): number {
   let lvl = 6; // mf default
   let bestCol = -1;
+  const appliesToVoice = (d: { work: number; scope: number; partRow: number }) =>
+    d.work === voice.workIdx &&
+    (d.scope === 0 || (d.scope === 1 && !voice.isAccomp) || (d.scope === 2 && d.partRow === voice.line));
+
   for (const d of ast.directions ?? []) {
-    if (d.kind !== 'dynamic' || d.work !== voice.workIdx || d.col > col) continue;
-    const applies =
-      d.scope === 0 ||
-      (d.scope === 1 && !voice.isAccomp) ||
-      (d.scope === 2 && d.partRow === voice.line);
-    if (applies && d.level >= 1 && d.level <= 10 && d.col >= bestCol) {
+    if (d.kind !== 'dynamic' || d.col > col) continue;
+    if (appliesToVoice(d) && d.level >= 1 && d.level <= 10 && d.col >= bestCol) {
       bestCol = d.col;
       lvl = d.level;
     }
   }
-  const base = Math.round(28 + (lvl / 10) * 86);
+  let base = Math.round(28 + (lvl / 10) * 86);
+
+  // Smooth linear velocity interpolation across crescendo / diminuendo wedges (`|si+`, `|si-`, `<`, `>`)
+  let activeWedge: { col: number; dir: 1 | -1; endCol: number } | null = null;
+  const dynDirs = (ast.directions ?? [])
+    .filter((d) => (d.kind === 'wedge' || d.kind === 'dynamic') && appliesToVoice(d))
+    .sort((a, b) => a.col - b.col);
+  for (let i = 0; i < dynDirs.length; i++) {
+    const d = dynDirs[i];
+    if (d.col > col) break;
+    if (d.kind === 'dynamic') {
+      activeWedge = null;
+    } else if (d.kind === 'wedge') {
+      const tx = (d.text || '').toLowerCase();
+      if (tx.includes('stop') || tx === 'sr' || tx === 'se') {
+        activeWedge = null;
+      } else {
+        const isDim = tx.includes('dim') || tx.includes('decresc') || tx.includes('si-') || tx === '>';
+        let endCol = d.col + 16;
+        for (let j = i + 1; j < dynDirs.length; j++) {
+          if (dynDirs[j].col > d.col) {
+            endCol = dynDirs[j].col;
+            break;
+          }
+        }
+        activeWedge = { col: d.col, dir: isDim ? -1 : 1, endCol: Math.max(d.col + 4, endCol) };
+      }
+    }
+  }
+  if (activeWedge && col >= activeWedge.col && col <= activeWedge.endCol) {
+    const frac = (col - activeWedge.col) / Math.max(1, activeWedge.endCol - activeWedge.col);
+    base += Math.round(activeWedge.dir * 18 * frac);
+  }
   return Math.max(20, Math.min(122, base));
 }
 
@@ -458,6 +362,13 @@ export function extractNotes(ast: AstResponse, colToSec: (col: number) => number
       endTick60: number;
       midi: number;
       tieStart: boolean;
+      graceKind?: AstNote['graceKind'];
+      graces?: AstNote['graces'];
+      ornaments?: string[];
+      trillAlter?: number;
+      step?: string;
+      lyric?: string;
+      lyricRuby?: string;
     }
     const merged: MergedSpan[] = [];
     for (const sp of spans) {
@@ -485,26 +396,146 @@ export function extractNotes(ast: AstResponse, colToSec: (col: number) => number
           endTick60: sp.endTick60,
           midi,
           tieStart: n.tieStart,
+          graceKind: n.graceKind,
+          graces: n.graces,
+          ornaments: n.ornaments,
+          trillAlter: n.trillAlter,
+          step: n.step,
+          lyric: n.lyric ?? undefined,
+          lyricRuby: n.lyricRuby ?? undefined,
         });
       }
     }
 
+    // Group simultaneous chord notes by startTick60 for arpeggio stagger (`|arp` / `|arpv`)
+    const arpGroups = new Map<number, MergedSpan[]>();
     for (const ms of merged) {
-      const startCol = ms.startTick60 / TICK60_PER_COL;
-      const endCol = ms.endTick60 / TICK60_PER_COL;
-      const startSec = colToSec(startCol);
-      const endSec = Math.max(startSec + 0.02, colToSec(endCol));
-      const vel = getDynamicVel(ast, v, ms.col);
+      const tk = Math.round(ms.startTick60);
+      const arr = arpGroups.get(tk);
+      if (arr) arr.push(ms);
+      else arpGroups.set(tk, [ms]);
+    }
+    const arpOffsetMap = new Map<MergedSpan, number>();
+    for (const grp of arpGroups.values()) {
+      if (grp.length <= 1) continue;
+      const hasUp = grp.some((x) => x.ornaments?.includes('arpeggio'));
+      const hasDown = grp.some((x) => x.ornaments?.includes('arpeggio-down'));
+      if (hasUp || hasDown) {
+        const sorted = [...grp].sort((a, b) => (hasDown ? b.midi - a.midi : a.midi - b.midi));
+        sorted.forEach((item, idx) => arpOffsetMap.set(item, idx * 0.032));
+      }
+    }
+
+    const pushNote = (s: number, e: number, col: number, midi: number, vel: number, lyric?: string, lyricRuby?: string) => {
+      const clampedMidi = Math.max(12, Math.min(115, Math.round(midi)));
       out.push({
-        startSec,
-        endSec,
-        col: ms.col,
-        midi: ms.midi,
-        vel,
+        startSec: Math.max(0, s),
+        endSec: Math.max(Math.max(0, s) + 0.02, e),
+        col,
+        midi: isPerc ? midi : clampedMidi,
+        vel: Math.max(16, Math.min(125, Math.round(vel))),
         voiceIdx: v.index,
         program: prog,
         isPerc,
+        lyric,
+        lyricRuby,
       });
+    };
+
+    for (const ms of merged) {
+      const startCol = ms.startTick60 / TICK60_PER_COL;
+      const endCol = ms.endTick60 / TICK60_PER_COL;
+      let startSec = colToSec(startCol) + (arpOffsetMap.get(ms) ?? 0);
+      let endSec = Math.max(startSec + 0.025, colToSec(endCol));
+      let vel = getDynamicVel(ast, v, ms.col);
+      const orns = ms.ornaments ?? [];
+
+      // Articulation velocity & gate adjustments
+      if (orns.includes('accent')) vel += 16;
+      if (orns.includes('marcato')) vel += 24;
+      if (orns.includes('staccato')) {
+        endSec = startSec + Math.max(0.035, (endSec - startSec) * 0.48);
+      } else if (orns.includes('tenuto')) {
+        endSec = startSec + Math.max(0.04, (endSec - startSec) * 0.98);
+      }
+
+      // 1. Grace notes (acciaccatura / appoggiatura / after-grace)
+      const graces = ms.graces ?? [];
+      if (!isPerc && graces.length > 0) {
+        const mainDur = Math.max(0.04, endSec - startSec);
+        if (ms.graceKind === 'appoggiatura') {
+          const totalG = Math.min(mainDur * 0.5, 0.35 * graces.length);
+          const each = totalG / graces.length;
+          for (let gi = 0; gi < graces.length; gi++) {
+            const gStart = startSec + gi * each;
+            pushNote(gStart, gStart + each * 0.96, ms.col, graces[gi].midi, vel * 0.92);
+          }
+          startSec += totalG;
+          endSec = Math.max(startSec + 0.03, endSec);
+        } else if (ms.graceKind === 'after') {
+          const totalG = Math.min(mainDur * 0.32, 0.075 * graces.length);
+          const each = totalG / graces.length;
+          const gBase = Math.max(startSec + 0.03, endSec - totalG);
+          endSec = gBase;
+          for (let gi = 0; gi < graces.length; gi++) {
+            const gStart = gBase + gi * each;
+            pushNote(gStart, gStart + each * 0.94, ms.col, graces[gi].midi, vel * 0.85);
+          }
+        } else {
+          // Acciaccatura (slashed crisp short grace right before/at onset)
+          const each = Math.min(0.055, (mainDur * 0.25) / graces.length);
+          const totalG = each * graces.length;
+          const gBase = startSec >= totalG ? startSec - totalG : startSec;
+          if (startSec < totalG) startSec += totalG;
+          for (let gi = 0; gi < graces.length; gi++) {
+            const gStart = gBase + gi * each;
+            pushNote(gStart, gStart + each * 0.95, ms.col, graces[gi].midi, vel * 0.86);
+          }
+        }
+      }
+
+      const dur = Math.max(0.025, endSec - startSec);
+      const upperSemi =
+        ms.trillAlter && ms.trillAlter > 0
+          ? 2
+          : ms.trillAlter && ms.trillAlter < 0
+          ? 1
+          : ms.step === 'E' || ms.step === 'B'
+          ? 1
+          : 2;
+      const lowerSemi = ms.step === 'C' || ms.step === 'F' ? 1 : 2;
+
+      // 2. Melodic ornaments (trill / mordent / turn)
+      if (!isPerc && orns.includes('trill') && dur >= 0.14) {
+        const stepSec = Math.max(0.055, Math.min(0.085, dur / 4));
+        let t = startSec;
+        let toggle = 0;
+        while (t < endSec - 0.02) {
+          const nxt = Math.min(endSec, t + stepSec);
+          pushNote(t, nxt - 0.005, ms.col, toggle % 2 === 0 ? ms.midi : ms.midi + upperSemi, vel * (toggle === 0 ? 1 : 0.9));
+          t = nxt;
+          toggle++;
+        }
+      } else if (!isPerc && (orns.includes('mordent') || orns.includes('inverted-mordent')) && dur >= 0.12) {
+        const snap = Math.min(0.06, dur * 0.2);
+        const neighbor = orns.includes('inverted-mordent') ? ms.midi - lowerSemi : ms.midi + upperSemi;
+        pushNote(startSec, startSec + snap, ms.col, ms.midi, vel);
+        pushNote(startSec + snap, startSec + snap * 2, ms.col, neighbor, vel * 0.9);
+        pushNote(startSec + snap * 2, endSec, ms.col, ms.midi, vel * 0.95);
+      } else if (!isPerc && (orns.includes('turn') || orns.includes('inverted-turn')) && dur >= 0.16) {
+        const inv = orns.includes('inverted-turn');
+        const seq = inv
+          ? [ms.midi - lowerSemi, ms.midi, ms.midi + upperSemi, ms.midi]
+          : [ms.midi + upperSemi, ms.midi, ms.midi - lowerSemi, ms.midi];
+        const segDur = Math.min(0.085, dur / 4);
+        for (let k = 0; k < 4; k++) {
+          const s0 = startSec + k * segDur;
+          const e0 = k === 3 ? endSec : s0 + segDur * 0.95;
+          pushNote(s0, e0, ms.col, seq[k], vel * (k === 0 ? 0.95 : 0.9));
+        }
+      } else {
+        pushNote(startSec, endSec, ms.col, ms.midi, vel, ms.lyric, ms.lyricRuby);
+      }
     }
   }
   out.sort((a, b) => a.startSec - b.startSec || a.voiceIdx - b.voiceIdx || a.midi - b.midi);
@@ -550,6 +581,12 @@ class TympAudioEngine {
   private activeAst: AstResponse | null = null;
   private activeWorkIdx = 0;
   private mixer: Record<string, MixerChannel> = {};
+  private vocalEngines: Record<string, 'instrument' | 'diffsinger' | 'formant'> = {};
+  private vocalSingers: Record<string, string> = {};
+  private svsFetcher: ((req: { voicebankId: string; lang?: string; notes: SvsPhraseNote[] }) => Promise<{ wav: ArrayBuffer }>) | null = null;
+  private svsBufferCache = new Map<string, AudioBuffer>();
+  private svsInflight = new Set<string>();
+  private svsScheduledVoices = new Set<number>();
   private onTickCb: ((col: number, sec: number, playing: boolean) => void) | null = null;
   private activeWebNodes = new Set<ActiveVoiceNode>();
   private pendingOffTimers: number[] = [];
@@ -1104,6 +1141,131 @@ class TympAudioEngine {
     };
   }
 
+  public setVocalConfig(
+    engines?: Record<string, 'instrument' | 'diffsinger' | 'formant'>,
+    singers?: Record<string, string>
+  ): void {
+    this.vocalEngines = { ...(engines ?? {}) };
+    this.vocalSingers = { ...(singers ?? {}) };
+  }
+
+  public setSvsFetcher(
+    fn: ((req: { voicebankId: string; lang?: string; notes: SvsPhraseNote[] }) => Promise<{ wav: ArrayBuffer }>) | null
+  ): void {
+    this.svsFetcher = fn;
+  }
+
+  private getVocalEngineForVoice(voiceIdx: number): 'instrument' | 'diffsinger' | 'formant' {
+    return this.vocalEngines[String(voiceIdx)] ?? 'instrument';
+  }
+
+  private primeDiffSingerPhrases(ctx: AudioContext) {
+    this.svsScheduledVoices.clear();
+    if (!this.svsFetcher || !this.activeAst) return;
+    const notesByVoice = new Map<number, ScheduledNote[]>();
+    for (const n of this.notes) {
+      if (this.getVocalEngineForVoice(n.voiceIdx) !== 'diffsinger') continue;
+      if (n.endSec <= this.scoreStartSec) continue;
+      const arr = notesByVoice.get(n.voiceIdx);
+      if (arr) arr.push(n);
+      else notesByVoice.set(n.voiceIdx, [n]);
+    }
+    for (const [voiceIdx, vNotes] of notesByVoice.entries()) {
+      const mix = this.getVoiceMix(voiceIdx);
+      if (!mix.audible) continue;
+      const singerId = this.vocalSingers[String(voiceIdx)] || 'chiaki-diffsinger';
+      // Split into breath-separated phrases (gap > 0.75s or > 20 notes)
+      const phrases: ScheduledNote[][] = [];
+      let cur: ScheduledNote[] = [];
+      for (const nt of vNotes) {
+        if (cur.length > 0 && (nt.startSec - cur[cur.length - 1].endSec > 0.75 || cur.length >= 20)) {
+          phrases.push(cur);
+          cur = [];
+        }
+        cur.push(nt);
+      }
+      if (cur.length > 0) phrases.push(cur);
+
+      let anyCachedReady = false;
+      for (const ph of phrases) {
+        const phStart = ph[0].startSec;
+        const payload: SvsPhraseNote[] = ph.map((x) => ({
+          midi: x.midi,
+          startSec: Math.round((x.startSec - phStart) * 1000) / 1000,
+          durSec: Math.max(0.06, Math.round((x.endSec - x.startSec) * 1000) / 1000),
+          lyric: x.lyric || 'a',
+          ruby: x.lyricRuby || undefined,
+        }));
+        const key = `${singerId}|${JSON.stringify(payload)}`;
+        const cached = this.svsBufferCache.get(key);
+        if (cached) {
+          anyCachedReady = true;
+          this.scheduleVocalAudioBuffer(ctx, cached, phStart - 0.06, mix);
+        } else if (!this.svsInflight.has(key)) {
+          this.svsInflight.add(key);
+          void this.svsFetcher({ voicebankId: singerId, lang: 'mandarin', notes: payload })
+            .then(async ({ wav }) => {
+              const decoded = await ctx.decodeAudioData(wav.slice(0));
+              if (this.svsBufferCache.size >= 40) {
+                const oldest = this.svsBufferCache.keys().next().value;
+                if (oldest) this.svsBufferCache.delete(oldest);
+              }
+              this.svsBufferCache.set(key, decoded);
+            })
+            .catch(() => { /* silently fall back to Formant synth */ })
+            .finally(() => {
+              this.svsInflight.delete(key);
+            });
+        }
+      }
+      if (anyCachedReady) {
+        this.svsScheduledVoices.add(voiceIdx);
+      }
+    }
+  }
+
+  private scheduleVocalAudioBuffer(
+    ctx: AudioContext,
+    buf: AudioBuffer,
+    phraseStartScoreSec: number,
+    mix: { gain: number; pan: number }
+  ) {
+    if (!this.masterGain) return;
+    const nowCtx = ctx.currentTime;
+    const curScoreSec = this.getCurrentScoreSec();
+    const deltaReal = (phraseStartScoreSec - curScoreSec) / this.tempoScale;
+    let when = nowCtx + deltaReal;
+    let offset = 0;
+    if (when < nowCtx) {
+      offset = (nowCtx - when) * this.tempoScale;
+      when = nowCtx;
+    }
+    if (offset >= buf.duration) return;
+
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.playbackRate.value = this.tempoScale;
+    const gn = ctx.createGain();
+    gn.gain.value = Math.min(1.4, mix.gain * 1.05);
+    src.connect(gn);
+    if (typeof ctx.createStereoPanner === 'function' && mix.pan) {
+      const panner = ctx.createStereoPanner();
+      panner.pan.value = mix.pan;
+      gn.connect(panner);
+      panner.connect(this.masterGain);
+    } else {
+      gn.connect(this.masterGain);
+    }
+    src.start(when, offset);
+    const handle: ActiveVoiceNode = {
+      stop: () => {
+        try { src.stop(); } catch { /* ignore */ }
+      },
+    };
+    this.activeWebNodes.add(handle);
+    src.onended = () => this.activeWebNodes.delete(handle);
+  }
+
   public getCurrentScoreSec(): number {
     if (!this.playing || !this.ctx) return this.scoreStartSec;
     return this.scoreStartSec + (this.ctx.currentTime - this.ctxStartTime) * this.tempoScale;
@@ -1141,6 +1303,7 @@ class TympAudioEngine {
     }
     this.nextIdx = lo;
     this.playing = true;
+    this.primeDiffSingerPhrases(ctx);
     const workTitle = ast.works?.find((w) => w.index === workIdx)?.title || 'Tymp Score';
     this.updateMediaSession('playing', workTitle);
 
@@ -1203,6 +1366,28 @@ class TympAudioEngine {
       const deltaReal = (n.startSec - curScoreSec) / this.tempoScale;
       const when = Math.max(nowCtx, nowCtx + deltaReal);
       const durReal = Math.max(0.04, (n.endSec - n.startSec) / this.tempoScale);
+
+      const vocalEng = !n.isPerc ? this.getVocalEngineForVoice(n.voiceIdx) : 'instrument';
+      if (vocalEng === 'diffsinger' && this.svsScheduledVoices.has(n.voiceIdx)) {
+        // Cached DiffSinger WAV AudioBuffer is already playing cleanly for this voice!
+        continue;
+      }
+      if ((vocalEng === 'formant' || vocalEng === 'diffsinger') && this.masterGain) {
+        const handle = scheduleFormantVocalNote(this.ctx, this.masterGain, {
+          midi: n.midi,
+          startTime: when,
+          durationSec: durReal,
+          velocity: n.vel,
+          gainScale: mix.gain,
+          pan: mix.pan,
+          lyric: n.lyric,
+          ruby: n.lyricRuby,
+        });
+        this.activeWebNodes.add(handle);
+        const cleanupT = window.setTimeout(() => this.activeWebNodes.delete(handle), Math.round((when - nowCtx + durReal + 0.15) * 1000));
+        this.pendingOffTimers.push(cleanupT);
+        continue;
+      }
 
       if (this.sfSynth) {
         const ch = voiceColorChannel(n.voiceIdx, n.isPerc);

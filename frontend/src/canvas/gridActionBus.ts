@@ -44,3 +44,28 @@ export function dispatchGridAction(action: GridAction): void {
     void activeHandler(action);
   }
 }
+
+export type LyricAction =
+  | { kind: 'insert_text'; text: string }
+  | { kind: 'insert_ruby' }
+  | { kind: 'backspace' }
+  | { kind: 'move_caret'; delta: -1 | 1 }
+  | { kind: 'commit' }
+  | { kind: 'cancel' };
+
+type LyricHandler = (action: LyricAction) => void | Promise<void>;
+
+let activeLyricHandler: LyricHandler | null = null;
+
+export function registerLyricActionHandler(fn: LyricHandler): () => void {
+  activeLyricHandler = fn;
+  return () => {
+    if (activeLyricHandler === fn) activeLyricHandler = null;
+  };
+}
+
+export function dispatchLyricAction(action: LyricAction): void {
+  if (activeLyricHandler) {
+    void activeLyricHandler(action);
+  }
+}
