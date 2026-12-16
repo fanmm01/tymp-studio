@@ -23,7 +23,7 @@ import (
 )
 
 // Version identifies the Tymp Studio / tymp-server application release version.
-const Version = "1.4.2"
+const Version = "1.4.3"
 
 type Options struct {
 	WorkspaceDir      string

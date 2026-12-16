@@ -3107,8 +3107,12 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
       previous: st.undoStack.at(-1),
       keys: st.gridKeys, cascade: st.cascadeDeleteNoteAttachments, drafts: st.meta.lyricDrafts ?? [],
     });
+    if (!tx) {
+      if (warning) showToast(warning, 'warn');
+      return;
+    }
+    if (confirm && !window.confirm(confirm)) return;
     if (warning) showToast(warning, 'warn');
-    if (!tx || (confirm && !window.confirm(confirm))) return;
     clearSelections();
     setAcState(null);
     if (tx.nextCaret) ensureCaretVisible(tx.nextCaret.line, tx.nextCaret.col);

@@ -20,6 +20,12 @@ export interface DeleteRange {
   colEnd: number;
 }
 
+export interface ProtectedLineConfig {
+  spans: readonly [number, number][];
+  /** True for group_head / chord / group_tail where any two adjacent non-space tokens must keep >=1 space. */
+  preserveTokenGap?: boolean;
+}
+
 export interface GridDeleteOpts {
   kind: 'backspace' | 'delete' | 'ripple-backspace';
   ranges: DeleteRange[];
@@ -27,6 +33,7 @@ export interface GridDeleteOpts {
   nextCaret: Caret;
   cascadeDelete: boolean;
   shiftOwnedAux?: boolean;
+  protectedLines?: ReadonlyMap<number, ProtectedLineConfig>;
   currentDrafts?: SparseLyricDraft[];
   previous?: AppliedUndo;
   label?: string;
@@ -48,6 +55,199 @@ export interface GridDeleteResult {
   removedLyricCount: number;
   shiftedAuxCount: number;
   preservedPipeCollision: boolean;
+  protectedUntouched: boolean;
+  deletedRangesByLine: Map<number, DeleteRange[]>;
+}
+
+export interface SafeRippleLinePlan {
+  nextMusic: string;
+  /** Ranges actually deleted on this line (in original pre-edit column coordinates). */
+  effectiveDeletedRanges: { colStart: number; colEnd: number }[];
+  /** True when at least one protected multi-char token or token-separator space was kept untouched. */
+  protectedUntouched: boolean;
+}
+
+function normalizeDisjointSpans(spans: readonly [number, number][], maxLen: number): [number, number][] {
+  const valid: [number, number][] = [];
+  for (const [rawS, rawE] of spans) {
+    const s = Math.max(0, rawS);
+    const e = Math.min(maxLen, rawE);
+    if (e > s) valid.push([s, e]);
+  }
+  valid.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged: [number, number][] = [];
+  for (const [s, e] of valid) {
+    const prev = merged[merged.length - 1];
+    if (prev && s < prev[1]) {
+      prev[1] = Math.max(prev[1], e);
+    } else {
+      merged.push([s, e]);
+    }
+  }
+  return merged;
+}
+
+function isDirectiveLikeSpan(music: string, start: number): boolean {
+  const ch = music[start];
+  return ch === '|' || ch === '\\' || ch === '@';
+}
+
+function spanContaining(spans: readonly [number, number][], col: number): [number, number] | undefined {
+  return spans.find(([s, e]) => col >= s && col < e);
+}
+
+function needsSeparatorGap(
+  music: string,
+  spans: readonly [number, number][],
+  leftIdx: number,
+  rightIdx: number,
+  preserveTokenGap: boolean
+): boolean {
+  if (leftIdx < 0 || rightIdx >= music.length) return false;
+  const leftCh = music[leftIdx];
+  const rightCh = music[rightIdx];
+  if (!leftCh || !rightCh || /\s/.test(leftCh) || /\s/.test(rightCh)) return false;
+  if (preserveTokenGap) return true;
+  const leftSpan = spanContaining(spans, leftIdx);
+  if (leftSpan && isDirectiveLikeSpan(music, leftSpan[0]) && rightCh !== '|' && rightCh !== '\\') {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Safely executes right-to-left column ripple-deletion (`rangesDesc`) on a single music line
+ * without truncating protected multi-character tokens (e.g. `|vb120`, `|vbr90`, `|vs6-4`,
+ * `|s6`, `Cmaj7`, `G7/B`, `[135]`, `1+`) or fusing adjacent whitespace-delimited tokens.
+ *
+ * When a deleted column overlaps a multi-character token, that token stays locked in place
+ * (never truncated or bounced back), and any excess whitespace immediately following the locked
+ * token (preserving at least 1 separator space when required) absorbs the deleted column count so
+ * tokens / bare aux marks further right on the same line stay column-aligned with sibling rows.
+ */
+export function planSafeRippleDeleteLine(
+  rawMusic: string,
+  protectedSpans: readonly [number, number][],
+  rangesDesc: readonly { colStart: number; colEnd: number }[],
+  preserveTokenGap = false
+): SafeRippleLinePlan {
+  if (!rawMusic || rangesDesc.length === 0) {
+    return { nextMusic: rawMusic, effectiveDeletedRanges: [], protectedUntouched: false };
+  }
+
+  let cur = rawMusic;
+  const spans = normalizeDisjointSpans(protectedSpans, cur.length);
+  const effectiveDeletedRanges: { colStart: number; colEnd: number }[] = [];
+  let protectedUntouched = false;
+
+  const spliceOut = (start: number, count: number) => {
+    if (count <= 0 || start >= cur.length) return;
+    const actualCount = Math.min(count, cur.length - start);
+    if (actualCount <= 0) return;
+    cur = cur.slice(0, start) + cur.slice(start + actualCount);
+    for (let i = spans.length - 1; i >= 0; i--) {
+      const [s, e] = spans[i];
+      if (e <= start) continue;
+      if (s >= start + actualCount) {
+        spans[i] = [s - actualCount, e - actualCount];
+      } else {
+        // Span was fully covered by deletion; remove it
+        spans.splice(i, 1);
+      }
+    }
+    effectiveDeletedRanges.push({ colStart: start, colEnd: start + actualCount });
+  };
+
+  for (const r of rangesDesc) {
+    const delStart = Math.max(0, r.colStart);
+    const delEnd = Math.max(delStart, r.colEnd);
+    const delLen = delEnd - delStart;
+    if (delLen <= 0 || delStart >= cur.length) continue;
+    const boundedEnd = Math.min(delEnd, cur.length);
+
+    const partialOverlaps = spans.filter(
+      ([s, e]) => s < boundedEnd && e > delStart && (s < delStart || e > boundedEnd)
+    );
+
+    if (partialOverlaps.length === 0) {
+      // No multi-char token is sliced; still guard against fusing two adjacent tokens by deleting their sole separator space.
+      if (needsSeparatorGap(cur, spans, delStart - 1, boundedEnd, preserveTokenGap)) {
+        const slice = cur.slice(delStart, boundedEnd);
+        if (slice.length <= 1) {
+          protectedUntouched = true;
+          continue;
+        }
+        if (cur[delStart] === ' ') {
+          spliceOut(delStart + 1, slice.length - 1);
+        } else if (cur[boundedEnd - 1] === ' ') {
+          spliceOut(delStart, slice.length - 1);
+        } else {
+          // Non-space token deleted directly between two other non-space tokens: keep 1 separator space
+          cur = cur.slice(0, delStart) + ' ' + cur.slice(boundedEnd);
+          const netDelta = slice.length - 1;
+          for (let i = spans.length - 1; i >= 0; i--) {
+            const [s, e] = spans[i];
+            if (e <= delStart) continue;
+            if (s >= boundedEnd) spans[i] = [s - netDelta, e - netDelta];
+            else spans.splice(i, 1);
+          }
+          effectiveDeletedRanges.push({ colStart: delStart, colEnd: delStart + netDelta });
+        }
+        protectedUntouched = true;
+      } else {
+        spliceOut(delStart, boundedEnd - delStart);
+      }
+      continue;
+    }
+
+    // One or more multi-char tokens partially overlap [delStart, boundedEnd): lock them in place!
+    protectedUntouched = true;
+    const lockStart = Math.min(...partialOverlaps.map(([s]) => s));
+    const lockEnd = Math.max(...partialOverlaps.map(([, e]) => e));
+
+    // Pre-calculate safe free prefix [delStart, lockStart) (only non-empty for multi-col selections)
+    let prefStart = delStart;
+    let prefLen = 0;
+    if (delStart < lockStart) {
+      prefLen = lockStart - delStart;
+      if (needsSeparatorGap(cur, spans, delStart - 1, lockStart, preserveTokenGap)) {
+        if (prefLen <= 1) {
+          prefLen = 0;
+        } else {
+          prefStart = delStart + 1;
+          prefLen -= 1;
+        }
+      }
+    }
+
+    // Splice right-to-left: absorb excess whitespace AFTER lockEnd first, then delete the free
+    // prefix BEFORE lockStart, keeping every entry in `effectiveDeletedRanges` in exact descending
+    // original column coordinates.
+    const remaining = delLen - prefLen;
+    if (remaining > 0 && lockEnd < cur.length) {
+      let wsEnd = lockEnd;
+      while (wsEnd < cur.length && cur[wsEnd] === ' ') wsEnd++;
+      // Only absorb if there is non-whitespace content after the gap (no need to trim trailing EOL spaces).
+      if (wsEnd < cur.length) {
+        const minGap = needsSeparatorGap(cur, spans, lockEnd - 1, wsEnd, preserveTokenGap) ? 1 : 0;
+        const available = Math.max(0, wsEnd - lockEnd - minGap);
+        const absorb = Math.min(remaining, available);
+        if (absorb > 0) {
+          spliceOut(lockEnd, absorb);
+        }
+      }
+    }
+
+    if (prefLen > 0) {
+      spliceOut(prefStart, prefLen);
+    }
+  }
+
+  return {
+    nextMusic: cur,
+    effectiveDeletedRanges,
+    protectedUntouched,
+  };
 }
 
 function isInsidePipeSpans(spans: readonly [number, number][], col: number): boolean {
@@ -118,6 +318,10 @@ export function rippleShiftAuxMusicLeft(
           buf[dst] = m.ch;
           shiftedCount++;
         } else {
+          // Keep the colliding aux mark in place instead of silently dropping it or blocking the delete.
+          if (m.col >= 0 && m.col < buf.length && !protectedMask[m.col] && buf[m.col] === ' ') {
+            buf[m.col] = m.ch;
+          }
           preservedPipeCollision = true;
         }
       }
@@ -218,6 +422,8 @@ export function buildGridDeleteTx(
   let removedLyricCount = 0;
   let shiftedAuxCount = 0;
   let preservedPipeCollision = false;
+  let protectedUntouched = false;
+  const deletedRangesByLine = new Map<number, DeleteRange[]>();
 
   for (const [lineNo, rawRanges] of byLine.entries()) {
     // Normalize and merge overlapping ranges on this line, then process right-to-left
@@ -232,33 +438,59 @@ export function buildGridDeleteTx(
       }
     }
     const rangesDesc = merged.slice().reverse();
-    const { music: lineMusic } = splitHeadMusic(lines[lineNo - 1] ?? '');
+    const rawPrimaryLine = lines[lineNo - 1] ?? '';
+    const { head: lineHead, hasBar: lineHasBar, music: lineMusic } = splitHeadMusic(rawPrimaryLine);
+    const protectedCfg = opts.protectedLines?.get(lineNo);
 
     // 1) Primary line ops
-    for (const r of rangesDesc) {
-      const delLen = r.colEnd - r.colStart;
-      if (opts.kind === 'ripple-backspace') {
-        if (r.colStart < lineMusic.length) {
+    let effectiveLineRanges: DeleteRange[] = merged;
+    if (opts.kind === 'ripple-backspace' && protectedCfg) {
+      const plan = planSafeRippleDeleteLine(
+        lineMusic,
+        protectedCfg.spans,
+        rangesDesc,
+        Boolean(protectedCfg.preserveTokenGap)
+      );
+      if (plan.protectedUntouched) protectedUntouched = true;
+      effectiveLineRanges = plan.effectiveDeletedRanges.map((r) => ({
+        line: lineNo,
+        colStart: r.colStart,
+        colEnd: r.colEnd,
+      }));
+      if (plan.nextMusic !== lineMusic) {
+        ops.push({
+          kind: 'set_line',
+          line: lineNo,
+          text: formatHeadMusic(lineHead, plan.nextMusic, lineHasBar, headWidth),
+        });
+      }
+    } else {
+      for (const r of rangesDesc) {
+        const delLen = r.colEnd - r.colStart;
+        if (opts.kind === 'ripple-backspace') {
+          if (r.colStart < lineMusic.length) {
+            ops.push({
+              kind: 'splice_music',
+              line: lineNo,
+              start: r.colStart,
+              deleteCount: delLen,
+              insert: '',
+              headWidth,
+            });
+          }
+        } else {
           ops.push({
             kind: 'splice_music',
             line: lineNo,
             start: r.colStart,
             deleteCount: delLen,
-            insert: '',
+            insert: ' '.repeat(delLen),
             headWidth,
           });
         }
-      } else {
-        ops.push({
-          kind: 'splice_music',
-          line: lineNo,
-          start: r.colStart,
-          deleteCount: delLen,
-          insert: ' '.repeat(delLen),
-          headWidth,
-        });
       }
     }
+    deletedRangesByLine.set(lineNo, effectiveLineRanges);
 
     const voice = ast.voices.find((v) => v.line === lineNo);
     if (!voice) continue;
@@ -268,7 +500,7 @@ export function buildGridDeleteTx(
       if (n.isRest || n.isChord || n.originKind !== 0) return false;
       const sc = noteSourceCol(n);
       if (sc < 0) return false;
-      return merged.some((r) => sc >= r.colStart && sc < r.colEnd);
+      return effectiveLineRanges.some((r) => sc >= r.colStart && sc < r.colEnd);
     });
     const deletedNoteCols = [...new Set(deletedNotes.map((n) => noteSourceCol(n)).filter((c) => c >= 0))];
     const deletedLyricSlots = [...new Set(deletedNotes.map((n) => n.lyricSlot).filter((s) => s >= 0))].sort(
@@ -394,6 +626,8 @@ export function buildGridDeleteTx(
     removedLyricCount,
     shiftedAuxCount,
     preservedPipeCollision,
+    protectedUntouched,
+    deletedRangesByLine,
   };
 }
 

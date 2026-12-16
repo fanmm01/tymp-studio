@@ -6,7 +6,7 @@
 import pkg from '../../package.json';
 import { getNativeAppInfo, isCapacitorNative, nativeFetchReleaseText } from './mobileBridge';
 
-export const APP_BUNDLE_VERSION: string = (pkg as { version?: string }).version || '1.4.2';
+export const APP_BUNDLE_VERSION: string = (pkg as { version?: string }).version || '1.4.3';
 
 export type UpdateSourcePolicy =
   | 'server-first'

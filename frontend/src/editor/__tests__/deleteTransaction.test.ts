@@ -4,6 +4,7 @@ import { getCompletions } from '../../intellisense/providers';
 import {
   buildGridDeleteTx,
   buildNoteInputTx,
+  planSafeRippleDeleteLine,
   removeLyricSlotsFromMusic,
   rippleShiftAuxMusicLeft,
 } from '../deleteTransaction';
@@ -224,11 +225,40 @@ describe('v1.1 #2: Shift+Backspace ripple delete pulling subsequent columns & ba
     expect(out[3]).toBe('/*lyr*/ ||*l|"一 三 四 五 六"|mf|rit.');
   });
 
-  it('protects pipeSpans when a shifted bare aux mark would collide with a directive span', () => {
+  it('protects pipeSpans when a shifted bare aux mark would collide with a directive span without losing the mark', () => {
     const r = rippleShiftAuxMusicLeft("  '  |vb140+ ", [[5, 11]], [{ colStart: 0, colEnd: 1 }]);
     expect(r.preservedPipeCollision).toBe(true);
     expect(r.nextMusic.slice(5, 11)).toBe('|vb140');
     expect(r.nextMusic[1]).toBe("'");
+    expect(r.nextMusic[11]).toBe('+');
+  });
+
+  it('planSafeRippleDeleteLine locks overlapping directives, absorbs trailing excess spaces, and guards separator spaces', () => {
+    // 1) Overlapping |vb90 absorbs excess space before |vb120
+    const p1 = planSafeRippleDeleteLine('        |vb90     |vb120', [[8, 13], [18, 24]], [{ colStart: 9, colEnd: 10 }], true);
+    expect(p1.protectedUntouched).toBe(true);
+    expect(p1.nextMusic).toBe('        |vb90    |vb120');
+    expect(p1.effectiveDeletedRanges).toEqual([{ colStart: 13, colEnd: 14 }]);
+
+    // 2) Guard against fusing adjacent tokens when only 1 space remains
+    const p2 = planSafeRippleDeleteLine('Cmaj7 G7/B', [[0, 5], [6, 10]], [{ colStart: 5, colEnd: 6 }], true);
+    expect(p2.protectedUntouched).toBe(true);
+    expect(p2.nextMusic).toBe('Cmaj7 G7/B');
+    expect(p2.effectiveDeletedRanges).toEqual([]);
+
+    // 3) Guard against fusing |vb90 with bare aux mark "'" on an aux row
+    const p3 = planSafeRippleDeleteLine("        |vb90 '", [[8, 13]], [{ colStart: 13, colEnd: 14 }], false);
+    expect(p3.protectedUntouched).toBe(true);
+    expect(p3.nextMusic).toBe("        |vb90 '");
+
+    // 4) Multi-col selection spanning prefix + overlapping [135] keeps effectiveDeletedRanges in exact descending original coords
+    const p4 = planSafeRippleDeleteLine('1   2   [135]   6', [[8, 13]], [{ colStart: 6, colEnd: 10 }], false);
+    expect(p4.protectedUntouched).toBe(true);
+    expect(p4.nextMusic).toBe('1   2 [135] 6');
+    expect(p4.effectiveDeletedRanges).toEqual([
+      { colStart: 13, colEnd: 15 },
+      { colStart: 6, colEnd: 8 },
+    ]);
   });
 
   it('supports multi-range Shift+Backspace selection on a single line right-to-left', () => {

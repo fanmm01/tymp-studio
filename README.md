@@ -424,6 +424,15 @@ Linux / macOS 用户可直接使用根目录 [`Makefile`](Makefile)：`make all`
 
 ## 版本更新日志（Changelog）
 
+### v1.4.3（2026-12-16）
+
+- **检查更新默认分发源切换为服务器内部（`https://xingxu-fz.fun` 优先）**：
+  - `tymp-server` 新增 `--releases-dir` / `releasesDir` 配置与免鉴权只读端点 `GET /api/v1/releases/latest`、`GET/HEAD /api/v1/releases/download/<file>`（严格路径/扩展名白名单与 `EvalSymlinks` 防穿越，支持断点续传与内嵌 SHA-256）。
+  - Android 原生更新插件（`TympAppUpdaterPlugin.java`）与前端更新引擎默认策略升级为 **`server-first`（官方服务器 `https://xingxu-fz.fun` → 静默回退 Gitee → 静默回退 GitHub）**，保留 `server-only` / `gitee-first` / `gitee-only` / `github-only` 切换并平滑迁移旧版默认设置。
+- **修复列删除遇多符号体（速度记号/和弦/指令）整次弹回与直接退格纠错受阻**：
+  - 整组删列（`Shift+Backspace`）与 `voice` 作用域插/删列遇他行存在 `|vb120`、`|vbr90`、`|vs6-4`、`|s6`、`G7/B`、`[135]` 等多符号体时，不再一票否决整次弹回：受保护记号原地锁定不截断，并从其紧接右侧多余空白吸收等量空格（严格保留 ≥1 分隔空格防粘连），保持同行后续变速、和弦及八度点 `'` 与主旋律逐列对齐。
+  - 光标所在单行直接编辑（如输错 `|vbv`、`Cmaj8`、`[136]` 后按 `Backspace`/`Delete`/`Shift+Backspace`，或在 `Cmaj7|Am7` 间插空）直接放行，仅对整组兄弟行与多行矩形块选区施加多符号体连带保护。
+
 ### v1.4.2（2026-12-12）
 
 - **修复自动保存误报冲突**：后端写盘广播的文件变更事件早于保存响应返回时，前端现通过 SHA-256 校验并等待在途保存确认，准确区分自身保存与外部修改——自身自动保存不再误报冲突、保存期间继续输入保留最新改动，真正的外部修改仍正常触发冲突保护。

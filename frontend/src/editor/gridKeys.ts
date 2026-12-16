@@ -1,7 +1,7 @@
 import type { AstResponse, SparseLyricDraft } from '../api/types';
 import { isAuxSym, noteSourceCol, orderedCandidateAuxLines } from './auxTransaction';
 import { smartBackspaceTarget } from './beatNavigation';
-import { buildGridDeleteTx } from './deleteTransaction';
+import { buildGridDeleteTx, type ProtectedLineConfig } from './deleteTransaction';
 import { musicOfLine, splitDocLines, type AppliedUndo, type Caret, type Transaction } from './documentModel';
 import { normalizeSelections, type SelectionRange } from './selectionModel';
 import { buildSpaceTransaction } from './spaceTransaction';
@@ -41,6 +41,7 @@ type Input = {
 };
 type Result = { tx?: Transaction; warning?: string; confirm?: string };
 const blocked = { warning: '操作会截断指令、和弦或组合记号，请先调整光标或选区' };
+const protectedNotice = '该列存在受保护的指令、和弦或组合记号，已原地保留未截断';
 
 export function gridEdit({ content, ast, caret, keys, key, selections, drafts, cascade, previous }: Input): Result {
   const forward = key === 'space' || key === 'shiftSpace';
@@ -76,19 +77,25 @@ export function gridEdit({ content, ast, caret, keys, key, selections, drafts, c
     const first = inserts[0];
     const tx: Transaction = { label: describeKey(keys, key), ops: [], prevCaret: caret,
       nextCaret: { line: selections[0]?.line ?? caret.line, col: first.colEnd } };
+    const singleDirectInsert = selections.length === 0 || new Set(selections.map((s) => s.line)).size === 1;
     for (const r of inserts.slice().reverse()) {
       const pos = { line: r.line, col: r.colStart };
-      if (spans(pos.line).some(([a,b]) => a < pos.col && pos.col < b)) return blocked;
+      if (!singleDirectInsert && spans(pos.line).some(([a,b]) => a < pos.col && pos.col < b)) return blocked;
       const part = buildSpaceTransaction(content, ast, pos,
         keys.scope === 'group' ? 'shift-group-all' : 'insert-space', ast.headWidth);
       for (const op of part.ops) {
         if (op.kind !== 'splice_music') continue;
         op.insert = ' '.repeat(r.colEnd - r.colStart);
-        const token = spans(op.line).find(([a,b]) => a < op.start && op.start < b);
-        if (token) op.start = token[0];
+        // Protect sibling rows from splitting mid-token, while letting direct single-line cursor
+        // insertion split a mistyped joined token (e.g. `Cmaj7|Am7` -> `Cmaj7 Am7`).
+        if (op.line !== pos.line || !singleDirectInsert) {
+          const token = spans(op.line).find(([a,b]) => a < op.start && op.start < b);
+          if (token) op.start = token[0];
+        }
         tx.ops.push(op);
       }
     }
+    let voiceAuxProtected = false;
     if (keys.scope === 'voice') {
       for (const v of ast.voices) {
         const own = inserts.filter(r => r.line === v.line);
@@ -99,7 +106,11 @@ export function gridEdit({ content, ast, caret, keys, key, selections, drafts, c
             if (!isAuxSym(raw[col]) || fixed.some(([a,b]) => col >= a && col < b)) continue;
             const dest = own.reduce((c,r) => col >= r.colStart ? c + r.colEnd - r.colStart : c, col);
             if (fixed.some(([a,b]) => dest >= a && dest < b) ||
-                (raw[dest]?.trim() && !isAuxSym(raw[dest]))) return blocked;
+                (raw[dest]?.trim() && !isAuxSym(raw[dest]))) {
+              // Keep the colliding aux mark in place instead of rejecting the entire voice insert.
+              voiceAuxProtected = true;
+              continue;
+            }
             const op = { kind: 'set_music_char' as const, line, headWidth: ast.headWidth };
             tx.ops.push({ ...op, col, char: ' ' }, { ...op, col: dest, char: raw[col] });
           }
@@ -108,7 +119,7 @@ export function gridEdit({ content, ast, caret, keys, key, selections, drafts, c
     }
     if (drafts.length) tx.nextDrafts = drafts.map(d => ({ ...d, col: tx.ops.reduce((col,op) =>
       op.line === d.voiceLine && op.kind === 'splice_music' && op.start <= d.col ? col + op.insert.length : col, d.col) }));
-    return { tx };
+    return { tx, warning: voiceAuxProtected ? protectedNotice : undefined };
   }
 
   const back = !forward && key !== 'delete';
@@ -134,28 +145,89 @@ export function gridEdit({ content, ast, caret, keys, key, selections, drafts, c
     }
     return out;
   })) : ranges;
-  for (const r of expanded) {
-    if (spans(r.line).some(([a,b]) => a < r.colEnd && b > r.colStart && (a < r.colStart || b > r.colEnd))) return blocked;
+  const multiCharSpans = (line: number): [number, number][] =>
+    spans(line).filter(([a, b]) => b - a > 1);
+  const explicitLines = new Set(ranges.map((r) => r.line));
+  // When editing directly on a single line (normal cursor without selection, or a single-line
+  // selection), allow direct character corrections inside tokens (e.g. backspacing `v` in `|vbv`,
+  // fixing `Cmaj8` -> `Cmaj7`, or `[136]` -> `[135]`). Multi-char protection applies to
+  // auto-expanded sibling rows and multi-row block selections to prevent collateral truncation.
+  const directSingleLine = explicitLines.size === 1 ? ranges[0].line : -1;
+
+  if (!ripple) {
+    let skippedProtected = false;
+    const safeClearRanges =
+      directSingleLine > 0
+        ? expanded
+        : expanded.filter((r) => {
+            const conflicts = multiCharSpans(r.line).some(
+              ([a, b]) => a < r.colEnd && b > r.colStart && (a < r.colStart || b > r.colEnd)
+            );
+            if (conflicts) skippedProtected = true;
+            return !conflicts;
+          });
+    if (!safeClearRanges.length) return blocked;
+    if (safeClearRanges.every(r => !music(r.line).slice(r.colStart, r.colEnd).trim())) return move(nextCaret);
+    const clearRes = buildGridDeleteTx(content, ast, {
+      kind: back ? 'backspace' : 'delete',
+      ranges: safeClearRanges, prevCaret: caret, nextCaret, cascadeDelete: cascade, currentDrafts: drafts, previous,
+      shiftOwnedAux: false,
+    });
+    return { tx: clearRes.tx, warning: skippedProtected ? protectedNotice : undefined };
   }
-  if (!ripple && expanded.every(r => !music(r.line).slice(r.colStart,r.colEnd).trim())) return move(nextCaret);
+
+  // Ripple delete (Shift+Backspace / column delete):
+  // - On `directSingleLine` (the row where the user explicitly placed their cursor), allow direct
+  //   character/column deletion even inside a mistyped token (e.g. `|vbv` -> `|vb`).
+  // - On all sibling rows (expanded by `scope: 'group'`) and multi-row selections, lock overlapping
+  //   multi-char tokens in place and absorb trailing excess spaces so nothing is truncated or bounced back.
+  const protectedLines = new Map<number, ProtectedLineConfig>();
+  for (const r of expanded) {
+    if (r.line === directSingleLine || protectedLines.has(r.line)) continue;
+    const role = rows.get(r.line)?.role;
+    protectedLines.set(r.line, {
+      spans: multiCharSpans(r.line),
+      preserveTokenGap: role === 'chord' || role === 'group_head' || role === 'group_tail',
+    });
+  }
+
   const res = buildGridDeleteTx(content, ast, {
-    kind: ripple ? 'ripple-backspace' : back ? 'backspace' : 'delete',
+    kind: 'ripple-backspace',
     ranges: expanded, prevCaret: caret, nextCaret, cascadeDelete: cascade, currentDrafts: drafts, previous,
     shiftOwnedAux: keys.scope === 'voice',
+    protectedLines,
   });
-  if (res.preservedPipeCollision) return blocked;
-  if (ripple && res.nextDrafts.length) res.tx.nextDrafts = res.nextDrafts.map(d => ({
-    ...d, col: expanded.reduce((col, r) => r.line === d.voiceLine && r.colStart < d.col
-      ? col - (Math.min(d.col, r.colEnd) - r.colStart) : col, d.col),
-  }));
+
+  const hadProtection = res.protectedUntouched || res.preservedPipeCollision;
+  if (!res.tx.ops.length && hadProtection) {
+    return blocked;
+  }
+
+  if (res.nextDrafts.length) {
+    res.tx.nextDrafts = res.nextDrafts.map(d => {
+      const voiceDeleted = res.deletedRangesByLine.get(d.voiceLine) ?? [];
+      return {
+        ...d,
+        col: voiceDeleted.reduce(
+          (col, r) => (r.colStart < col ? col - (Math.min(col, r.colEnd) - r.colStart) : col),
+          d.col
+        ),
+      };
+    });
+  }
   const affected: string[] = [];
   if (group && keys.confirm) {
     for (const v of ast.voices) {
       if (v.line === caret.line) continue;
-      const count = v.notes.filter(n => !n.isRest && !n.tieStop && expanded.some(r =>
-        r.line === v.line && r.colStart <= noteSourceCol(n) && noteSourceCol(n) < r.colEnd)).length;
+      const voiceDeleted = res.deletedRangesByLine.get(v.line) ?? [];
+      const count = v.notes.filter(n => !n.isRest && !n.tieStop && voiceDeleted.some(r =>
+        r.colStart <= noteSourceCol(n) && noteSourceCol(n) < r.colEnd)).length;
       if (count) affected.push('L' + v.line + ' ' + (v.nameZh || v.id) + '（' + count + ' 音）');
     }
   }
-  return { tx: res.tx, confirm: affected.length ? '整组删列还会删除以下声部的音符，是否继续？\n' + affected.join('\n') : undefined };
+  return {
+    tx: res.tx,
+    warning: hadProtection ? protectedNotice : undefined,
+    confirm: affected.length ? '整组删列还会删除以下声部的音符，是否继续？\n' + affected.join('\n') : undefined,
+  };
 }

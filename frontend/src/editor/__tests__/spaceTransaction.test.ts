@@ -121,10 +121,25 @@ describe('paired editor keys', () => {
     expect(edit('backspace',1).tx?.ops[0]).toMatchObject({insert:' ', start:0});
     expect(edit('space',0,{...defaults,space:'clear'}).tx?.ops[0]).toMatchObject({insert:' ', start:0});
   });
-  it('moves a group once, protects directives and leaves other groups untouched', () => {
+  it('moves a group once, protects directives without bouncing back, and leaves other groups untouched', () => {
     expect(edit('shiftSpace',6).tx!.ops.length).toBeGreaterThan(4);
     expect(edit('shiftSpace',6,{...defaults,scope:'line'}).tx!.ops).toHaveLength(1);
-    expect(edit('shiftBackspace',10).warning).toBeTruthy();
+
+    // Deleting col 9 (caret at 10) overlaps |vb90 ([8,13)), G7/B ([8,12)), |s6 ([8,11)), |ve ([8,11)):
+    // must NOT bounce back! Melody/PNO delete col 9, locked tokens stay intact at col 8,
+    // and trailing chords (Am7, F) absorb 1 spare space after G7/B to stay column-aligned.
+    const delOverDir = edit('shiftBackspace', 10);
+    expect(delOverDir.tx).toBeTruthy();
+    expect(delOverDir.warning).toBeTruthy();
+    const afterOverDir = applyTransactionText(makeFixture().content, delOverDir.tx!.ops).split('\n');
+    expect(afterOverDir[3]).toBe('{ |4/4 |=C }||        |vb90');
+    expect(afterOverDir[4]).toBe('chords      ||Cmaj7   G7/B   Am7     F');
+    expect(afterOverDir[5]).toBe('            ||        |s6');
+    expect(afterOverDir[6]).toBe('melody >4   ||1   2   3  4   5   6');
+    expect(afterOverDir[9]).toBe('PNO >3      ||1       5      6       4');
+    expect(afterOverDir[10]).toBe('}           ||        |ve');
+    expect(afterOverDir[12]).toBe('melody >4   ||7   6   5   4');
+
     const fixture = makeFixture();
     fixture.ast.voices = [{line:10,id:'PNO',groupIdx:0,lyricLines:[],auxAboveLines:[],auxBelowLines:[],
       notes:[{col:24,originKind:0,lyricSlot:-1}]}] as unknown as AstResponse['voices'];
@@ -133,6 +148,228 @@ describe('paired editor keys', () => {
     expect(result.confirm).toContain('PNO');
     expect(result.tx!.ops.filter(x=>x.line===10)).toHaveLength(1);
     expect(result.tx!.ops.every(x=>x.line!==9 && x.line<12)).toBe(true);
+  });
+
+  it('allows repeated Shift+Backspace across |vb90 / |s6 / G7/B while keeping downstream tempo, chords & octave marks aligned', () => {
+    const f = makeFixture();
+    const lines = f.content.split('\n');
+    lines[3] = '{ |4/4 |=C }||        |vb90     |vb120';
+    lines[4] = 'chords      ||Cmaj7   G7/B      Am7';
+    lines[5] = "            ||        |s6       '";
+    lines[6] = 'melody >4   ||1   2   3   4     5';
+    lines[9] = 'PNO >3      ||1       5         6';
+    f.ast.rows[1].pipeSpans = [[8, 13], [18, 24]];
+    let content = lines.join('\n');
+    let col = 12;
+
+    // Delete 4 columns one by one (cols 11, 10, 9, 8) right across |vb90, G7/B, |s6
+    for (let i = 0; i < 4; i++) {
+      const r = gridEdit({
+        content,
+        ast: f.ast,
+        caret: { line: 7, col },
+        keys: defaults,
+        key: 'shiftBackspace',
+        selections: [],
+        drafts: [],
+        cascade: true,
+      });
+      expect(r.tx).toBeTruthy();
+      content = applyTransactionText(content, r.tx!.ops);
+      col = r.tx!.nextCaret!.col;
+    }
+
+    const out = content.split('\n');
+    // Note '5' moved from col 18 -> col 14; |vb120, Am7, aux "'", and PNO '6' ALL stayed aligned at col 14!
+    // (Note '3' on melody and '5' on PNO at col 8 were both excised on the 4th press.)
+    expect(out[6]).toBe('melody >4   ||1   2   4     5');
+    expect(out[6].slice(14)[14]).toBe('5');
+    expect(out[3]).toBe('{ |4/4 |=C }||        |vb90 |vb120');
+    expect(out[3].slice(14).indexOf('|vb120')).toBe(14);
+    expect(out[4]).toBe('chords      ||Cmaj7   G7/B  Am7');
+    expect(out[4].slice(14).indexOf('Am7')).toBe(14);
+    expect(out[5]).toBe("            ||        |s6   '");
+    expect(out[5].slice(14)[14]).toBe("'");
+    expect(out[9]).toBe('PNO >3      ||1             6');
+    expect(out[9].slice(14)[14]).toBe('6');
+
+    // A 5th press inside |vb90 when only 1 space remains between |vb90 and |vb120 must NOT fuse them!
+    const tight = gridEdit({
+      content,
+      ast: { ...f.ast, rows: f.ast.rows.map((r) => (r.line === 4 ? { ...r, pipeSpans: [[8, 13], [14, 20]] } : r)) },
+      caret: { line: 7, col: 10 },
+      keys: defaults,
+      key: 'shiftBackspace',
+      selections: [],
+      drafts: [],
+      cascade: true,
+    });
+    expect(tight.tx).toBeTruthy();
+    const afterTight = applyTransactionText(content, tight.tx!.ops).split('\n');
+    expect(afterTight[3]).toBe('{ |4/4 |=C }||        |vb90 |vb120'); // >=1 separator space preserved!
+    expect(afterTight[6]).toBe('melody >4   ||1   2   4    5');
+  });
+
+  it('allows direct Backspace / Delete / Shift+Backspace / Shift+Space typo correction inside |vbv, chords & [136] on the caret row while protecting sibling rows', () => {
+    const f = makeFixture();
+    const lines = f.content.split('\n');
+    lines[3] = '{ |4/4 |=C }||        |vbv';
+    lines[4] = 'chords      ||Cmaj7Am7G7/B    Am7     F';
+    f.content = lines.join('\n');
+    f.ast.rows[1].pipeSpans = [[8, 12]];
+
+    // 1) Typing `|vbv` then pressing Backspace at col 12 erases typo `v` -> `|vb `
+    const bsTypo = gridEdit({
+      ...f,
+      caret: { line: 4, col: 12 },
+      keys: defaults,
+      key: 'backspace',
+      selections: [],
+      drafts: [],
+      cascade: true,
+    });
+    expect(bsTypo.tx).toBeTruthy();
+    expect(bsTypo.warning).toBeUndefined();
+    expect(applyTransactionText(f.content, bsTypo.tx!.ops).split('\n')[3]).toBe('{ |4/4 |=C }||        |vb ');
+    expect(bsTypo.tx!.nextCaret).toEqual({ line: 4, col: 11 });
+
+    // 2) Pressing Delete on `v` (col 11) also works directly
+    const delTypo = gridEdit({
+      ...f,
+      caret: { line: 4, col: 11 },
+      keys: defaults,
+      key: 'delete',
+      selections: [],
+      drafts: [],
+      cascade: true,
+    });
+    expect(delTypo.tx).toBeTruthy();
+    expect(applyTransactionText(f.content, delTypo.tx!.ops).split('\n')[3]).toBe('{ |4/4 |=C }||        |vb ');
+
+    // 3) Single-line Shift+Backspace on `|vbv` at col 12 deletes `v` -> `|vb`
+    const lineRipple = gridEdit({
+      ...f,
+      caret: { line: 4, col: 12 },
+      keys: { ...defaults, scope: 'line' },
+      key: 'shiftBackspace',
+      selections: [],
+      drafts: [],
+      cascade: true,
+    });
+    expect(lineRipple.tx).toBeTruthy();
+    expect(applyTransactionText(f.content, lineRipple.tx!.ops).split('\n')[3]).toBe('{ |4/4 |=C }||        |vb');
+
+    // 4) Group Shift+Backspace on `|vbv` at col 12 deletes `v` on caret row L4 while protecting sibling G7/B & |s6
+    const groupRippleOnHead = gridEdit({
+      ...f,
+      caret: { line: 4, col: 12 },
+      keys: defaults,
+      key: 'shiftBackspace',
+      selections: [],
+      drafts: [],
+      cascade: true,
+    });
+    expect(groupRippleOnHead.tx).toBeTruthy();
+    const afterGroupHead = applyTransactionText(f.content, groupRippleOnHead.tx!.ops).split('\n');
+    expect(afterGroupHead[3]).toBe('{ |4/4 |=C }||        |vb');
+    expect(afterGroupHead[5]).toBe('            ||        |s6'); // sibling aux protected!
+
+    // 5) Direct Shift+Space between joined chords `Cmaj7|Am7` splits them on caret row
+    const splitChords = gridEdit({
+      ...f,
+      caret: { line: 5, col: 5 },
+      keys: { ...defaults, scope: 'line' },
+      key: 'shiftSpace',
+      selections: [],
+      drafts: [],
+      cascade: true,
+    });
+    expect(splitChords.tx).toBeTruthy();
+    expect(applyTransactionText(f.content, splitChords.tx!.ops).split('\n')[4]).toBe('chords      ||Cmaj7 Am7G7/B    Am7     F');
+
+    // 6) Multi-row block Delete across L4 (|vbv) + L7 (melody) STILL protects L4's |vbv while clearing L7
+    const blockClear = gridEdit({
+      ...f,
+      caret: { line: 7, col: 10 },
+      keys: defaults,
+      key: 'delete',
+      selections: [
+        { line: 4, colStart: 10, colEnd: 11 },
+        { line: 7, colStart: 8, colEnd: 9 },
+      ],
+      drafts: [],
+      cascade: true,
+    });
+    expect(blockClear.tx).toBeTruthy();
+    expect(blockClear.warning).toBeTruthy();
+    const afterBlock = applyTransactionText(f.content, blockClear.tx!.ops).split('\n');
+    expect(afterBlock[3]).toBe('{ |4/4 |=C }||        |vbv'); // preserved in multi-row block!
+    expect(afterBlock[6]).toBe('melody >4   ||1   2       4   5   6'); // melody cleared!
+  });
+
+  it('protects sibling voice [135] composite chord without false cross-voice delete confirmation', () => {
+    const f = makeFixture();
+    const lines = f.content.split('\n');
+    lines[9] = 'PNO >3      ||1       [135]   6';
+    f.content = lines.join('\n');
+    f.ast.voices = [
+      {
+        line: 10,
+        id: 'PNO',
+        nameZh: '钢琴',
+        groupIdx: 0,
+        lyricLines: [],
+        auxAboveLines: [],
+        auxBelowLines: [],
+        notes: [
+          { col: 8, srcCol: 8, originKind: 0, lyricSlot: -1, isRest: false, tieStop: false },
+          { col: 9, srcCol: 9, originKind: 0, lyricSlot: -1, isRest: false, tieStop: false },
+        ],
+      },
+    ] as unknown as AstResponse['voices'];
+
+    const res = gridEdit({
+      ...f,
+      caret: { line: 7, col: 10 },
+      keys: defaults,
+      key: 'shiftBackspace',
+      selections: [],
+      drafts: [],
+      cascade: true,
+    });
+    expect(res.tx).toBeTruthy();
+    expect(res.confirm).toBeUndefined(); // [135] was preserved untouched, not deleted!
+    const out = applyTransactionText(f.content, res.tx!.ops).split('\n');
+    expect(out[9]).toBe('PNO >3      ||1       [135]  6');
+    expect(out[6]).toBe('melody >4   ||1   2   3  4   5   6');
+  });
+
+  it('does not bounce back voice-scope ripple delete/insert when an owned aux mark collides with a pipe directive', () => {
+    const f = makeFixture();
+    const lines = f.content.split('\n');
+    lines[5] = "            ||  '  |vb140+ ";
+    lines[6] = 'melody >4   ||1 2 3 4   5 6';
+    f.content = lines.join('\n');
+    f.ast.rows[3].pipeSpans = [[5, 11]];
+    f.ast.voices = [
+      { line: 7, groupIdx: 0, lyricLines: [9], auxAboveLines: [6], auxBelowLines: [8], notes: [] },
+    ] as unknown as AstResponse['voices'];
+
+    const delRes = gridEdit({
+      ...f,
+      caret: { line: 7, col: 1 },
+      keys: { ...defaults, scope: 'voice' },
+      key: 'shiftBackspace',
+      selections: [],
+      drafts: [],
+      cascade: true,
+    });
+    expect(delRes.tx).toBeTruthy();
+    expect(delRes.warning).toBeTruthy();
+    const afterDel = applyTransactionText(f.content, delRes.tx!.ops).split('\n');
+    expect(afterDel[6]).toBe('melody >4   || 2 3 4   5 6');
+    expect(afterDel[5].slice(14).slice(5, 11)).toBe('|vb140');
+    expect(afterDel[5].slice(14)[11]).toBe('+'); // kept in place instead of dropped or bouncing back!
   });
   it('pairs voice insertion and deletion without shifting the tempo directive', () => {
     const f = makeFixture();
