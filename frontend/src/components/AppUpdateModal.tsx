@@ -182,7 +182,7 @@ export const AppUpdateModal: React.FC<{ onClose: () => void }> = ({ onClose }) =
   const currentVer = result?.currentVersion || APP_BUNDLE_VERSION;
   const sourceLabel =
     result?.source === 'server'
-      ? '官方服务器 (xingxu-fz.fun)'
+      ? '官方服务器 (154.8.155.71:27865)'
       : result?.source === 'github'
         ? result.fallbackUsed
           ? 'GitHub（自动回退）'
@@ -261,7 +261,7 @@ export const AppUpdateModal: React.FC<{ onClose: () => void }> = ({ onClose }) =
               style={{ flex: 1, minWidth: 180, fontSize: 12 }}
             >
               <option value="server-first">官方服务器优先（自动回退 Gitee / GitHub）</option>
-              <option value="server-only">仅官方服务器（xingxu-fz.fun）</option>
+              <option value="server-only">仅官方服务器（154.8.155.71:27865）</option>
               <option value="gitee-first">Gitee 优先（不可达自动回退 GitHub）</option>
               <option value="gitee-only">仅 Gitee 源</option>
               <option value="github-only">仅 GitHub 源</option>

@@ -1,12 +1,13 @@
 /**
  * Android APK automatic update checker & release resolver.
- * Default strategy: official self-hosted server primary (https://xingxu-fz.fun/api/v1/releases/latest),
+ * Default strategy: official self-hosted server primary (http://154.8.155.71:27865/api/v1/releases/latest
+ * while xingxu-fz.fun is undergoing ICP filing review),
  * silently falling back to Gitee (fan-yixu/tymp-studio) and then GitHub (fanmm01/tymp-studio).
  */
 import pkg from '../../package.json';
 import { getNativeAppInfo, isCapacitorNative, nativeFetchReleaseText } from './mobileBridge';
 
-export const APP_BUNDLE_VERSION: string = (pkg as { version?: string }).version || '1.4.4';
+export const APP_BUNDLE_VERSION: string = (pkg as { version?: string }).version || '1.4.4.1';
 
 export type UpdateSourcePolicy =
   | 'server-first'
@@ -55,8 +56,8 @@ const PREFS_KEY = 'tymp_apk_update_prefs_v1';
 const CURRENT_POLICY_VERSION = 2;
 export const AUTO_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000; // 12 hours
 
-export const DEFAULT_UPDATE_SERVER_URL = 'https://xingxu-fz.fun';
-export const DEFAULT_UPDATE_SERVER_FALLBACK_URL = 'http://154.8.155.71:27865';
+export const DEFAULT_UPDATE_SERVER_URL = 'http://154.8.155.71:27865';
+export const DEFAULT_UPDATE_SERVER_FALLBACK_URL = 'https://xingxu-fz.fun';
 export const GITEE_OWNER = 'fan-yixu';
 export const GITEE_REPO_CANDIDATES = ['tymp-studio', 'tymp-studio.git'] as const;
 export const GITHUB_OWNER = 'fanmm01';
@@ -210,8 +211,21 @@ export function isNewerVersion(remoteTag: string, currentVersion: string): boole
 
 export function isSafeReleaseDownloadUrl(url: string): boolean {
   const trimmed = url.trim();
-  if (/^https:\/\//i.test(trimmed)) return true;
-  return trimmed.startsWith(`${DEFAULT_UPDATE_SERVER_FALLBACK_URL}/api/v1/releases/`);
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:') {
+      return Boolean(parsed.hostname);
+    }
+    return (
+      parsed.protocol === 'http:' &&
+      parsed.hostname === '154.8.155.71' &&
+      parsed.port === '27865' &&
+      parsed.pathname.startsWith('/api/v1/releases/')
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function pickPreferredApkAsset(assets: ReleaseAssetInfo[]): ReleaseAssetInfo | null {
@@ -308,10 +322,27 @@ interface ParsedSourceRelease {
 function resolveMaybeRelativeUrl(rawUrl: string, baseUrl?: string): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) return '';
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  if (trimmed.startsWith('/') && baseUrl) {
-    return `${baseUrl.replace(/\/+$/, '')}${trimmed}`;
+  if (baseUrl) {
+    const cleanBase = baseUrl.replace(/\/+$/, '');
+    if (trimmed.startsWith('/')) {
+      return `${cleanBase}${trimmed}`;
+    }
+    // If querying via direct IP while the domain is under ICP review, keep release asset downloads on the IP origin.
+    if (cleanBase === DEFAULT_UPDATE_SERVER_URL) {
+      try {
+        const parsed = new URL(trimmed);
+        if (
+          parsed.hostname.toLowerCase() === 'xingxu-fz.fun' &&
+          parsed.pathname.startsWith('/api/v1/releases/')
+        ) {
+          return `${cleanBase}${parsed.pathname}${parsed.search}`;
+        }
+      } catch {
+        // fall through
+      }
+    }
   }
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
   return trimmed;
 }
 
@@ -338,14 +369,9 @@ function buildServerReleaseCandidates(customServerUrls?: string[]): string[] {
   if (customServerUrls && customServerUrls.length > 0) {
     return customServerUrls.map((u) => u.trim().replace(/\/+$/, '')).filter(Boolean);
   }
-  const out: string[] = [DEFAULT_UPDATE_SERVER_URL];
-  const allowHttpFallback =
-    typeof window !== 'undefined' &&
-    (isCapacitorNative() || window.location?.protocol !== 'https:');
-  if (allowHttpFallback) {
-    out.push(DEFAULT_UPDATE_SERVER_FALLBACK_URL);
-  }
-  return out;
+  // Connect to official update server via direct IP while xingxu-fz.fun undergoes ICP filing review.
+  // Android native uses HttpURLConnection (no mixed-content block).
+  return [DEFAULT_UPDATE_SERVER_URL];
 }
 
 async function fetchLatestFromServer(
@@ -367,10 +393,13 @@ async function fetchLatestFromServer(
         const rec = JSON.parse(res.text) as RawReleaseRecord;
         if (rec && !rec.draft && typeof rec.tag_name === 'string' && rec.tag_name.trim()) {
           const tag = rec.tag_name.trim();
-          const fallbackHtmlUrl = base.startsWith('https://') ? `${base}/` : `${DEFAULT_UPDATE_SERVER_URL}/`;
+          const giteeTagUrl = `https://gitee.com/${GITEE_OWNER}/${GITEE_REPO_CANDIDATES[0]}/releases/tag/${encodeURIComponent(tag)}`;
+          const fallbackHtmlUrl = base.startsWith('https://') ? `${base}/` : giteeTagUrl;
+          const rawHtmlUrl = typeof rec.html_url === 'string' ? rec.html_url.trim() : '';
+          const isPendingDomainUrl = /^https?:\/\/xingxu-fz\.fun(?:\/|$)/i.test(rawHtmlUrl);
           const htmlUrl =
-            typeof rec.html_url === 'string' && isSafeReleaseDownloadUrl(rec.html_url)
-              ? rec.html_url.trim()
+            rawHtmlUrl && isSafeReleaseDownloadUrl(rawHtmlUrl) && !(base === DEFAULT_UPDATE_SERVER_URL && isPendingDomainUrl)
+              ? rawHtmlUrl
               : fallbackHtmlUrl;
           return {
             release: {
@@ -630,10 +659,10 @@ export async function checkForAppUpdate(opts?: {
   }
 
   const defaultReleasePage =
-    lastSource === 'server'
-      ? `${DEFAULT_UPDATE_SERVER_URL}/`
-      : lastSource === 'github'
-        ? `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases`
+    lastSource === 'github'
+      ? `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases`
+      : lastSource === 'server' && DEFAULT_UPDATE_SERVER_URL.startsWith('https://')
+        ? `${DEFAULT_UPDATE_SERVER_URL}/`
         : `https://gitee.com/${GITEE_OWNER}/${GITEE_REPO_CANDIDATES[0]}/releases`;
 
   if (!resolved) {

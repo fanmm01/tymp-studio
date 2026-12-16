@@ -316,7 +316,7 @@ describe('v1.4.4 frontend editor, sync, updater & platform regressions', () => {
     setScopeSpy.mockRestore();
   });
 
-  it('P2-14: HTTP fallback releasePageUrl resolves to HTTPS official domain & openExternalHttpsUrl blocks path traversal', async () => {
+  it('P2-14: HTTP IP update source releasePageUrl resolves to HTTPS release page & openExternalHttpsUrl blocks path traversal', async () => {
     const res = await checkForAppUpdate({
       currentVersion: '1.4.0',
       policy: 'server-only',
@@ -329,7 +329,7 @@ describe('v1.4.4 frontend editor, sync, updater & platform regressions', () => {
       }),
     });
     expect(res.status).toBe('update-available');
-    expect(res.releasePageUrl).toMatch(/^https:\/\/xingxu-fz\.fun\//);
+    expect(res.releasePageUrl).toMatch(/^https:\/\/gitee\.com\/fan-yixu\/tymp-studio\/releases\/tag\/v1\.4\.4$/);
 
     // Path traversal on HTTP fallback MUST be rejected!
     await expect(openExternalHttpsUrl('http://154.8.155.71:27865/api/v1/releases/../../login')).rejects.toThrow();
