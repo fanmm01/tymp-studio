@@ -83,9 +83,13 @@ func TestLookupRuleTOCAndQueries(t *testing.T) {
 
 func TestMCPValidatePatchLinesAndDraftConsistency(t *testing.T) {
 	ws := t.TempDir()
-	coreDir, err := filepath.Abs(filepath.Join("..", "..", "core"))
-	if err != nil {
-		t.Fatal(err)
+	coreDir := strings.TrimSpace(os.Getenv("TYMP_CORE_DIR"))
+	if coreDir == "" {
+		var err error
+		coreDir, err = filepath.Abs(filepath.Join("..", "..", "core"))
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	scorePath := filepath.Join(ws, "song.tymp")
 	if err := os.WriteFile(scorePath, []byte(minimalScoreV1), 0o644); err != nil {

@@ -11,7 +11,7 @@ import (
 )
 
 func TestComprehensiveChordsAndSlashBassV13(t *testing.T) {
-	eng := engine.New("../../core")
+	eng := engine.New(testCoreDir())
 	defer eng.Close()
 	ctx := context.Background()
 
@@ -179,7 +179,7 @@ func TestComprehensiveChordsAndSlashBassV13(t *testing.T) {
 }
 
 func TestSlashBassTranspositionAndFullDim7RelativeVoicing(t *testing.T) {
-	eng := engine.New("../../core")
+	eng := engine.New(testCoreDir())
 	defer eng.Close()
 	ctx := context.Background()
 

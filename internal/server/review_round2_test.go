@@ -196,10 +196,7 @@ func writeMockAgyCLI(t *testing.T, dir, name, stdinDumpPath string, lines []stri
 func TestAIModelTruthEmbeddedPromptAndDraftEndpoint(t *testing.T) {
 	ws := t.TempDir()
 	binDir := t.TempDir()
-	coreDir, err := filepath.Abs(filepath.Join("..", "..", "core"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	coreDir := serverTestCoreDir(t)
 	diskScore := "Disk Song by Author\ninstruments:PNO\n#timestamp:||| . . . |\n{ |4/4 |=C |vb120||\nmelody >4  ||1 2 3 4 |\n}          ||\n"
 	draftScore := "Draft Song by Author\ninstruments:PNO\n#timestamp:||| . . . |\n{ |4/4 |=C |vb120||\nmelody >4  ||5 5 6 5 |\n}          ||\n"
 	if err := os.WriteFile(filepath.Join(ws, "live.tymp"), []byte(diskScore), 0o644); err != nil {
@@ -372,10 +369,7 @@ func TestAIModelTruthEmbeddedPromptAndDraftEndpoint(t *testing.T) {
 func TestAgy15StreamJsonProtocolAndRecheck(t *testing.T) {
 	ws := t.TempDir()
 	binDir := t.TempDir()
-	coreDir, err := filepath.Abs(filepath.Join("..", "..", "core"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	coreDir := serverTestCoreDir(t)
 	score := "Stream Test by Author\ninstruments:PNO\n#timestamp:||| . . . |\n{ |4/4 |=C |vb120||\nmelody >4  ||1 2 3 4 |\n}          ||\n"
 	if err := os.WriteFile(filepath.Join(ws, "stream.tymp"), []byte(score), 0o644); err != nil {
 		t.Fatal(err)

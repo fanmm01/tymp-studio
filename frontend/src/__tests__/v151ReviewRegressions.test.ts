@@ -278,4 +278,33 @@ describe('v1.5.1 Independent Code Review 1-to-1 Regressions', () => {
       engineController.setMode(prevMode);
     }
   });
+
+  it('v1.5.3: WASM preserves Chinese, A-G, comment-prefixed, and multi-work titles/authors', async () => {
+    const score = [
+      '// leading comment',
+      '如梦人生 by 范逸徐 // 2026',
+      'instruments:Vocal',
+      '  { |4/4 |=C |vb120 }||        |',
+      '                  >4||1 2 3 4 |',
+      '                   }||        |',
+      '',
+      'FirstWork by Alice',
+      'instruments:PNO',
+      '  { |3/4 |=G |vb96  }||      |',
+      '                  *4||5 6 7 |',
+      '                   }||      |',
+      '',
+      '第二乐章 by 范逸徐 // 续',
+      'instruments:PNO',
+      '  { |4/4 |=F |vb100 }||        |',
+      '                  *4||1 3 5 6 |',
+      '                   }||        |',
+    ].join('\n');
+    const ast = await parseViaWasm(score);
+    expect(ast.works.map((w) => ({ title: w.title, author: w.author }))).toEqual([
+      { title: '如梦人生', author: '范逸徐' },
+      { title: 'FirstWork', author: 'Alice' },
+      { title: '第二乐章', author: '范逸徐' },
+    ]);
+  });
 });

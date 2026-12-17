@@ -17,7 +17,7 @@ import (
 )
 
 func TestEngineSvpJianpuAndPermissions(t *testing.T) {
-	eng := engine.New("../../core")
+	eng := engine.New(testCoreDir())
 	defer eng.Close()
 
 	sample := "Demo Song by Tester\n{ |4/4 |=G |vb120 }||\nchords:||G       Em      C       D       \n  ||    '           \n>4||1   2   3   4   %12345  6   \n*l||\"你， 好！ 世 - 一二三四五 界\"\n}||\n"
@@ -116,7 +116,7 @@ func TestEngineSvpJianpuAndPermissions(t *testing.T) {
 }
 
 func TestEmptyVoiceSlotsToolsAndImportGuards(t *testing.T) {
-	eng := engine.New("../../core")
+	eng := engine.New(testCoreDir())
 	defer eng.Close()
 	ctx := context.Background()
 
@@ -185,7 +185,7 @@ func TestEmptyVoiceSlotsToolsAndImportGuards(t *testing.T) {
 
 	// 3) ImportLocalFile rejects 0-byte files and imports non-empty scores cleanly
 	ws := t.TempDir()
-	svc, err := app.NewService(app.Options{WorkspaceDir: ws, CoreDir: "../../core", IsDesktop: true})
+	svc, err := app.NewService(app.Options{WorkspaceDir: ws, CoreDir: testCoreDir(), IsDesktop: true})
 	if err != nil {
 		t.Fatalf("NewService failed: %v", err)
 	}
@@ -205,7 +205,7 @@ func TestEmptyVoiceSlotsToolsAndImportGuards(t *testing.T) {
 }
 
 func TestTupletHardCutoffSrcColAuxAndJianpuAccidental(t *testing.T) {
-	eng := engine.New("../../core")
+	eng := engine.New(testCoreDir())
 	defer eng.Close()
 	ctx := context.Background()
 
@@ -319,7 +319,7 @@ func TestTupletHardCutoffSrcColAuxAndJianpuAccidental(t *testing.T) {
 }
 
 func TestBelowAuxRowDecouplingCopyAndExtraAboveAux(t *testing.T) {
-	eng := engine.New("../../core")
+	eng := engine.New(testCoreDir())
 	defer eng.Close()
 	ctx := context.Background()
 
@@ -440,7 +440,7 @@ func TestBelowAuxRowDecouplingCopyAndExtraAboveAux(t *testing.T) {
 }
 
 func TestV11TwoMeasureMaxNoteSustain(t *testing.T) {
-	eng := engine.New("../../core")
+	eng := engine.New(testCoreDir())
 	defer eng.Close()
 	ctx := context.Background()
 
@@ -586,7 +586,7 @@ func TestV11TwoMeasureMaxNoteSustain(t *testing.T) {
 }
 
 func TestV11ContiguousPipeDirectivesWithoutSpaces(t *testing.T) {
-	eng := engine.New("../../core")
+	eng := engine.New(testCoreDir())
 	defer eng.Close()
 	ctx := context.Background()
 
@@ -719,7 +719,7 @@ func TestV11ContiguousPipeDirectivesWithoutSpaces(t *testing.T) {
 }
 
 func TestTempoVbPreservedAfterMeterChangeAndOutOfOrderSvp(t *testing.T) {
-	eng := engine.New("../../core")
+	eng := engine.New(testCoreDir())
 	defer eng.Close()
 	ctx := context.Background()
 
@@ -1062,7 +1062,7 @@ func TestTempoVbPreservedAfterMeterChangeAndOutOfOrderSvp(t *testing.T) {
 }
 
 func TestBareLyricRowWithDashPreservesAllSyllablesAndLegacyAux(t *testing.T) {
-	eng := engine.New("../../core")
+	eng := engine.New(testCoreDir())
 	defer eng.Close()
 	ctx := context.Background()
 
@@ -1211,7 +1211,7 @@ func TestBareLyricRowWithDashPreservesAllSyllablesAndLegacyAux(t *testing.T) {
 }
 
 func TestV14VbrAndVsTempoResolution(t *testing.T) {
-	eng := engine.New("../../core")
+	eng := engine.New(testCoreDir())
 	defer eng.Close()
 	ctx := context.Background()
 

@@ -428,6 +428,13 @@ Linux / macOS 用户可直接使用根目录 [`Makefile`](Makefile)：`make all`
 
 ## 版本更新日志（Changelog）
 
+### v1.5.3（2026-12-17）
+
+- **修复 C99 核心与 WASM 作品标题/多作品切分回归**：
+  - 修复 `v1.5.0` 引入注释剥离后，[tymp2musicXML.c](core/tymp2musicXML.c) 仅读取 `rows[i].head` 导致所有以中文（非 ASCII）、`A–G` 字母、数字或括号开头的乐谱标题（`find_metadata_end` 返回 `0`、正文落入 `rows[i].music`）在 AST、MusicXML、SVP 导出中丢失 `title`/`author` 且多作品 `" by "` 切分失效的问题；改为通过 `row_full_text()` 拼合无注释整行提取首作品与后续作品标题/作者。
+  - 统一全仓 Go 测试辅助函数支持 `TYMP_CORE_DIR` 环境变量覆盖，确保 Windows/Linux 下均针对最新编译的 C99 核心执行测试，并新增中文 / `A–G` / 注释前导 / 多作品标题的 Go 与 WASM 双端回归测试。
+  - 同步重编 C99 核心与纯 C99 WASM（`tymp-core.wasm`），包含 `v1.5.2` 全部 React `#185` 热修与崩溃隔离级应急更新器；Android / iOS `versionCode` 升级至 `16`。
+
 ### v1.5.2（2026-12-17）
 
 - **紧急热修：彻底根治 React Error #185（无限重渲染崩溃）**：

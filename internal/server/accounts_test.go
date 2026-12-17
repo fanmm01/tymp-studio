@@ -19,10 +19,8 @@ import (
 
 func newMultiUserServer(t *testing.T, ws, adminPass, inviteToken string, disableRegister bool) (*app.Service, *server.HTTPServer) {
 	t.Helper()
-	coreDir, err := filepath.Abs(filepath.Join("..", "..", "core"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	coreDir := serverTestCoreDir(t)
+	var err error
 	var passHash string
 	if adminPass != "" {
 		passHash, err = auth.HashPassword(adminPass)

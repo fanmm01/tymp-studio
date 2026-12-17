@@ -27,13 +27,26 @@ import (
 	"tymp-studio/internal/sv2"
 )
 
-func newTestServer(t *testing.T) (*app.Service, *httptest.Server, string) {
+func serverTestCoreDir(t *testing.T) string {
 	t.Helper()
-	ws := t.TempDir()
+	if env := strings.TrimSpace(os.Getenv("TYMP_CORE_DIR")); env != "" {
+		abs, err := filepath.Abs(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return abs
+	}
 	coreDir, err := filepath.Abs(filepath.Join("..", "..", "core"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	return coreDir
+}
+
+func newTestServer(t *testing.T) (*app.Service, *httptest.Server, string) {
+	t.Helper()
+	ws := t.TempDir()
+	coreDir := serverTestCoreDir(t)
 	svc, err := app.NewService(app.Options{
 		WorkspaceDir: ws,
 		CoreDir:      coreDir,

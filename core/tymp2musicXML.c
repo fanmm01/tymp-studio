@@ -5025,6 +5025,20 @@ static void reset_group_state_for_work(GroupState *gs) {
     memset(gs->fixed_alter, 0, sizeof(gs->fixed_alter));
 }
 
+/* 拼合无注释行正文(用于组外标题行提取: 因 find_metadata_end 对 A-G / 0-8 / 非 ASCII
+ * 首字符返回 0, 标题内容可能落在 row->music 而非 row->head)。返回堆分配字符串, 调用方 free。 */
+static char *row_full_text(const Row *r) {
+    const char *h = (r && r->head) ? r->head : "";
+    const char *m = (r && r->music) ? r->music : "";
+    size_t hl = strlen(h), ml = strlen(m);
+    char *buf = (char *)malloc(hl + ml + 1);
+    if (!buf) return NULL;
+    memcpy(buf, h, hl);
+    memcpy(buf + hl, m, ml);
+    buf[hl + ml] = '\0';
+    return buf;
+}
+
 static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_len,
                              const char *dst, int nolyrics,
                              TympParseHook hook, void *userdata) {
@@ -5152,10 +5166,14 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
     char title[256] = {0}, author[256] = {0};
     for (int i = 0; i < nlines; i++) {
         if (rows[i].role == ROW_COMMENT || rows[i].role == ROW_BLANK) continue;
-        const char *h0 = rows[i].head;
+        char *full = row_full_text(&rows[i]);
+        const char *h0 = full ? full : "";
         while (*h0 == ' ' || *h0 == '\t') h0++;
-        if (!*h0) continue;
-        if (*h0 == '{' || !strncmp(h0, "instruments:", 12) || strstr(h0, "#timestamp")) break;
+        if (!*h0) { free(full); continue; }
+        if (*h0 == '{' || !strncmp(h0, "instruments:", 12) || strstr(h0, "#timestamp")) {
+            free(full);
+            break;
+        }
         const char *by = strstr(h0, " by ");
         if (by) {
             int n = (int)(by - h0); if (n > 255) n = 255;
@@ -5167,6 +5185,7 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
             strncpy(title, h0, 255); title[255] = '\0';
             strip_trailing_spaces(title);
         }
+        free(full);
         break;
     }
     int doc_head_width = (max_bar_w >= 0) ? max_bar_w : 64;
@@ -5227,23 +5246,32 @@ static int tymp_run_internal(const char *src, const char *mem_text, size_t mem_l
             continue;
         }
         /* 新作品标题行:仅在组外且已出现至少一个乐谱组(ngroups > 0)后检测 " by ", 避免文件前导注释分裂出空作品 0 */
-        if (cg_idx < 0 && ngroups > 0 && r->lineno > 2 && h[0] != ' ' && h[0] != '\t' && strstr(h, " by ")) {
-            cur_work++;
-            if (cur_work >= work_cap) {
-                int oldc = work_cap; work_cap *= 2;
-                work_titles = (char (*)[256])realloc(work_titles, (size_t)work_cap * 256);
-                work_authors = (char (*)[256])realloc(work_authors, (size_t)work_cap * 256);
-                memset(work_titles + oldc, 0, (size_t)(work_cap - oldc) * 256);
-                memset(work_authors + oldc, 0, (size_t)(work_cap - oldc) * 256);
+        if (cg_idx < 0 && ngroups > 0 && r->lineno > 2 && lines[i][0] != ' ' && lines[i][0] != '\t') {
+            char *full = row_full_text(r);
+            const char *f0 = full ? full : "";
+            while (*f0 == ' ' || *f0 == '\t') f0++;
+            if (*f0 && *f0 != '{' && *f0 != '}' && strncmp(f0, "instruments:", 12) != 0 && strstr(f0, " by ")) {
+                cur_work++;
+                if (cur_work >= work_cap) {
+                    int oldc = work_cap; work_cap *= 2;
+                    work_titles = (char (*)[256])realloc(work_titles, (size_t)work_cap * 256);
+                    work_authors = (char (*)[256])realloc(work_authors, (size_t)work_cap * 256);
+                    memset(work_titles + oldc, 0, (size_t)(work_cap - oldc) * 256);
+                    memset(work_authors + oldc, 0, (size_t)(work_cap - oldc) * 256);
+                }
+                const char *by2 = strstr(f0, " by ");
+                int n = by2 ? (int)(by2 - f0) : (int)strlen(f0);
+                if (n > 255) n = 255;
+                memcpy(work_titles[cur_work], f0, (size_t)n); work_titles[cur_work][n] = '\0';
+                strncpy(work_authors[cur_work], by2 ? by2 + 4 : "", 255);
+                work_authors[cur_work][255] = '\0';
+                strip_trailing_spaces(work_titles[cur_work]);
+                strip_trailing_spaces(work_authors[cur_work]);
+                if (cur_work + 1 > work_titles_n) work_titles_n = cur_work + 1;
+                free(full);
+                continue;
             }
-            const char *by2 = strstr(h, " by ");
-            int n = by2 ? (int)(by2 - h) : (int)strlen(h);
-            if (n > 255) n = 255;
-            memcpy(work_titles[cur_work], h, (size_t)n); work_titles[cur_work][n] = '\0';
-            strncpy(work_authors[cur_work], by2 ? by2 + 4 : "", 255);
-            work_authors[cur_work][255] = '\0';
-            if (cur_work + 1 > work_titles_n) work_titles_n = cur_work + 1;
-            continue;
+            free(full);
         }
         if (!strncmp(h, "instruments:", 12)) continue;
         int ghead = 0, gtail = 0;

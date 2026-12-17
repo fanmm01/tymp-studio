@@ -16,7 +16,7 @@ import (
 )
 
 func TestMidScoreMeter78AndJianpuSMF(t *testing.T) {
-	eng := engine.New("../../core")
+	eng := engine.New(testCoreDir())
 	defer eng.Close()
 	ctx := context.Background()
 

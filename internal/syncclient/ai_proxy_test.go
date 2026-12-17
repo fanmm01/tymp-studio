@@ -74,9 +74,13 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"cloud-conv-1","sta
 }
 
 func TestDesktopLocalVsCloudAgyProxyAndProposalSync(t *testing.T) {
-	coreDir, err := filepath.Abs(filepath.Join("..", "..", "core"))
-	if err != nil {
-		t.Fatal(err)
+	coreDir := strings.TrimSpace(os.Getenv("TYMP_CORE_DIR"))
+	if coreDir == "" {
+		var err error
+		coreDir, err = filepath.Abs(filepath.Join("..", "..", "core"))
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	binDir := t.TempDir()
 	mockAgy := writeMockAgyWithModels(t, binDir)
@@ -381,9 +385,13 @@ func TestDesktopLocalVsCloudAgyProxyAndProposalSync(t *testing.T) {
 }
 
 func TestDesktopCloudArtifactProxyAndUserIsolation(t *testing.T) {
-	coreDir, err := filepath.Abs(filepath.Join("..", "..", "core"))
-	if err != nil {
-		t.Fatal(err)
+	coreDir := strings.TrimSpace(os.Getenv("TYMP_CORE_DIR"))
+	if coreDir == "" {
+		var err error
+		coreDir, err = filepath.Abs(filepath.Join("..", "..", "core"))
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	binDir := t.TempDir()
 	mockAgy := writeMockAgyWithModels(t, binDir)

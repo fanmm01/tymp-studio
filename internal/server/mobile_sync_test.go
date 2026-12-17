@@ -20,10 +20,7 @@ import (
 func newAuthedMobileServer(t *testing.T, password string, allowedOrigins []string) (*app.Service, *httptest.Server, string) {
 	t.Helper()
 	ws := t.TempDir()
-	coreDir, err := filepath.Abs(filepath.Join("..", "..", "core"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	coreDir := serverTestCoreDir(t)
 	hash, err := auth.HashPassword(password)
 	if err != nil {
 		t.Fatal(err)
