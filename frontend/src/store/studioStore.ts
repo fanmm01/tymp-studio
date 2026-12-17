@@ -2143,7 +2143,15 @@ export const useStudioStore = create<StudioState>((set, get) => {
       persistMetaDebounced(get().filePath, meta);
     },
 
-    setLyricEditSession: (lyricEditSession) => set({ lyricEditSession }),
+    setLyricEditSession: (lyricEditSession) =>
+      set((s) => {
+        const cur = s.lyricEditSession;
+        if (cur === lyricEditSession) return s;
+        if (cur && lyricEditSession && cur.kind === lyricEditSession.kind && cur.voiceLine === lyricEditSession.voiceLine) {
+          return s;
+        }
+        return { lyricEditSession };
+      }),
     toggleShowLyricRuby: () => set((s) => ({ showLyricRuby: !s.showLyricRuby })),
     setLyricPronunciation: (entry) => {
       const curList = get().meta.lyricPronunciations ?? [];

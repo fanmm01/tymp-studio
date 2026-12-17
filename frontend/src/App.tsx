@@ -46,11 +46,44 @@ import {
   subscribeNetworkStatus,
   syncNativeStatusBar,
 } from './platform/mobileBridge';
+import { CrashRecoveryPanel } from './components/CrashRecoveryPanel';
 import { shouldAutoCheckNow } from './platform/appUpdater';
 import { getPresetMeta, subscribeSystemColorScheme } from './themes/themeCatalog';
 import { useStudioStore } from './store/studioStore';
 
-class ErrorBoundary extends React.Component<
+class MinimalFallbackBoundary extends React.Component<
+  { error: Error; onRecover: () => void; children: React.ReactNode },
+  { innerErr: Error | null }
+> {
+  state: { innerErr: Error | null } = { innerErr: null };
+  static getDerivedStateFromError(innerErr: Error) {
+    return { innerErr };
+  }
+  render() {
+    if (this.state.innerErr) {
+      return (
+        <div style={{ padding: 24, color: '#e5e7eb', background: '#0f1117', height: '100%', overflow: 'auto' }}>
+          <h2 style={{ margin: '0 0 10px', color: '#f87171' }}>Tymp Studio 界面渲染异常</h2>
+          <pre style={{ background: '#1a1f2c', padding: 12, borderRadius: 8, overflow: 'auto', fontSize: 12 }}>
+            {this.props.error.message}
+          </pre>
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 12 }}>
+            <button type="button" onClick={this.props.onRecover}>尝试恢复界面</button>
+            <a href="https://gitee.com/fan-yixu/tymp-studio/releases" target="_blank" rel="noopener noreferrer" style={{ color: '#60a5fa' }}>
+              前往 Gitee 下载更新
+            </a>
+            <a href="https://github.com/fanmm01/tymp-studio/releases" target="_blank" rel="noopener noreferrer" style={{ color: '#60a5fa' }}>
+              前往 GitHub 下载更新
+            </a>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+export class ErrorBoundary extends React.Component<
   { children: React.ReactNode },
   { err: Error | null }
 > {
@@ -60,22 +93,12 @@ class ErrorBoundary extends React.Component<
   }
   render() {
     if (this.state.err) {
+      const err = this.state.err;
+      const recover = () => this.setState({ err: null });
       return (
-        <div style={{ padding: 32, color: 'var(--text-primary)', background: 'var(--bg-frame)', height: '100%', display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <h2 style={{ margin: 0, color: 'var(--danger)' }}>Tymp Studio 界面渲染异常</h2>
-          <pre style={{ background: 'var(--bg-input)', padding: 12, borderRadius: 8, overflow: 'auto', fontSize: 12 }}>
-            {this.state.err.message}
-            {'\n'}
-            {this.state.err.stack}
-          </pre>
-          <button
-            className="btn btn-primary"
-            style={{ width: 160 }}
-            onClick={() => this.setState({ err: null })}
-          >
-            尝试恢复界面
-          </button>
-        </div>
+        <MinimalFallbackBoundary error={err} onRecover={recover}>
+          <CrashRecoveryPanel error={err} onRecover={recover} />
+        </MinimalFallbackBoundary>
       );
     }
     return this.props.children;

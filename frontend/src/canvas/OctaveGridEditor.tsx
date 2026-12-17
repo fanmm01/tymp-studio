@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { isWailsDesktop } from '../api/client';
-import type { AstNote, AstResponse, AstVoice, SparseLyricDraft } from '../api/types';
+import type { AstNote, AstResponse, AstVoice, LyricPronunciation, SparseLyricDraft } from '../api/types';
 import { audioEngine, computeVoiceNoteSpans, formatTempoNumber, getActiveTempoInfoAt, type NoteTickSpan } from '../audio/AudioEngine';
 import { ALL_MAJOR_KEYS, ALL_MINOR_KEYS, formatKeyFromSeg, getActiveKeyAtCol } from '../audio/tempoMap';
 import { buildRowTextEditTx, findTokenSpanAtCol } from '../editor/rowTextEdit';
@@ -91,6 +91,9 @@ import {
   TouchGestureController,
   type TouchSelectMode,
 } from './touchGestureController';
+
+const EMPTY_LYRIC_DRAFTS: SparseLyricDraft[] = [];
+const EMPTY_LYRIC_PRONUNCIATIONS: LyricPronunciation[] = [];
 
 interface InlineLyricState {
   voiceLine: number;
@@ -253,7 +256,6 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
   const shiftTabPreset = useStudioStore((s) => s.shiftTabPreset);
   const lyricGapStrategy = useStudioStore((s) => s.lyricGapStrategy);
   const showLyricRuby = useStudioStore((s) => s.showLyricRuby);
-  const lyricPronunciations = useStudioStore((s) => s.meta.lyricPronunciations ?? []);
   const globalOctaveLock = useStudioStore((s) => s.globalOctaveLock);
   const showGhostNotes = useStudioStore((s) => s.showGhostNotes);
   const typingAudition = useStudioStore((s) => s.typingAudition);
@@ -382,7 +384,8 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
   const [animTick, setAnimTick] = useState(0);
 
   const docLines = useMemo(() => splitDocLines(content).lines, [content]);
-  const lyricDrafts = meta.lyricDrafts ?? [];
+  const lyricDrafts = meta.lyricDrafts ?? EMPTY_LYRIC_DRAFTS;
+  const lyricPronunciations = meta.lyricPronunciations ?? EMPTY_LYRIC_PRONUNCIATIONS;
 
   // Compute active AI diff AST pair if inspecting a proposal or applied turn
   const diffPair = useMemo<{ base?: AstResponse; next?: AstResponse; label?: string } | null>(() => {
@@ -2459,15 +2462,18 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
   }, [filePath]);
 
   // Sync active lyric editing session to store so MobileNotationKeypad switches to Lyric Symbol Accessory Strip
+  // Depend ONLY on primitive voiceLine values so typing inside inlineLyric never churns App/Keypad re-renders.
+  const inlineLyricVoiceLine = inlineLyric?.voiceLine ?? null;
+  const lyricPillVoiceLine = lyricPill?.voiceLine ?? null;
   useEffect(() => {
-    if (inlineLyric) {
-      setLyricEditSession({ kind: 'inline', voiceLine: inlineLyric.voiceLine });
-    } else if (lyricPill) {
-      setLyricEditSession({ kind: 'pill', voiceLine: lyricPill.voiceLine });
+    if (inlineLyricVoiceLine !== null) {
+      setLyricEditSession({ kind: 'inline', voiceLine: inlineLyricVoiceLine });
+    } else if (lyricPillVoiceLine !== null) {
+      setLyricEditSession({ kind: 'pill', voiceLine: lyricPillVoiceLine });
     } else {
       setLyricEditSession(null);
     }
-  }, [inlineLyric, lyricPill, setLyricEditSession]);
+  }, [inlineLyricVoiceLine, lyricPillVoiceLine, setLyricEditSession]);
 
   useEffect(() => () => setLyricEditSession(null), [setLyricEditSession]);
 

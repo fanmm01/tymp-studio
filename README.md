@@ -428,6 +428,15 @@ Linux / macOS 用户可直接使用根目录 [`Makefile`](Makefile)：`make all`
 
 ## 版本更新日志（Changelog）
 
+### v1.5.2（2026-12-17）
+
+- **紧急热修：彻底根治 React Error #185（无限重渲染崩溃）**：
+  - 修复 [OctaveGridEditor.tsx](frontend/src/canvas/OctaveGridEditor.tsx) 在 Zustand v5（`useSyncExternalStore`）下使用 `useStudioStore((s) => s.meta.lyricPronunciations ?? [])` 导致打开任何无侧车读音注释乐谱时无限触发重渲染并抛出 `Minified React error #185` 崩溃的致命缺陷；改为复用已订阅的 `meta` 与模块级稳定空数组常量（同步稳定 `lyricDrafts` 引用与 `setLyricEditSession` 浅相等守卫，消除行内歌词打字期间冗余重渲染）。
+  - 新增全仓 Zustand 选择器静态不变量扫描与稳定性回归测试 [react185SelectorStability.test.ts](frontend/src/__tests__/react185SelectorStability.test.ts)，并在真实手机视口（`390×844`）生产包冒烟验真通过。
+- **新增崩溃隔离级应急更新器（界面崩溃时仍可升级）**：
+  - 新增零 Store 依赖的 [CrashRecoveryPanel.tsx](frontend/src/components/CrashRecoveryPanel.tsx) 并接入 `ErrorBoundary`（含内层极简兜底边界）：即使主界面或状态管理发生异常，崩溃恢复页仍自动/手动检测可用修复版、自由切换更新源（官方服务器 / Gitee / GitHub）、支持 Android 原生 APK 下载安装与未知来源权限续装，并常驻 Gitee / GitHub 发布页直达链接与「清缓存并重载」入口。
+- **工程卫生**：补齐 [vite-env.d.ts](frontend/src/vite-env.d.ts)（`/// <reference types="vite/client" />`），全面兼容 TypeScript `noUncheckedSideEffectImports` 检查；Android / iOS `versionCode` 升级至 `15`。
+
 ### v1.5.1（2026-12-16）
 
 - **全栈独立 Code Review 41 项缺陷闭环修复（2 P0 · 22 P1 · 16 P2 · 1 P3）**：
