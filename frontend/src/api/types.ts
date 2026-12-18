@@ -392,6 +392,7 @@ export interface SvsVoicebankInfo {
   approxSizeMb?: number;
   homepage?: string;
   downloadUrl?: string;
+  mirrorUrls?: string[];
   license?: string;
   attribution?: string;
   description?: string;
@@ -415,6 +416,7 @@ export interface SvsInstallProgress {
 
 export interface SvsStatus {
   available: boolean;
+  deploymentScope?: 'android-native' | 'desktop-local' | 'web-opfs';
   workerScript?: string;
   pythonPath?: string;
   hasOnnxRuntime: boolean;
@@ -426,6 +428,7 @@ export interface SvsStatus {
   cacheCount: number;
   cacheBytes: number;
   maxCacheBytes: number;
+  freeStorageBytes?: number;
   installProgress?: SvsInstallProgress;
   runtimeHint?: string;
 }

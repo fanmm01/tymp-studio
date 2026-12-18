@@ -24,7 +24,7 @@ import (
 )
 
 // Version identifies the Tymp Studio / tymp-server application release version.
-const Version = "1.5.3"
+const Version = "1.5.4"
 
 type Options struct {
 	WorkspaceDir      string
@@ -173,10 +173,15 @@ func NewService(opts Options) (*Service, error) {
 	bridge := sv2.NewBridgeClient(sv2Dir, svpExp)
 	conv := converter.New(eng, svpExp, opts.MuseScore4Path)
 	aud := audio.NewServer(opts.SoundFontPath)
-	svsMgr := svs.NewManager(svs.Options{
-		DataDir:    opts.SVSDir,
-		PythonPath: opts.SVSPython,
-	})
+	// v1.5.4: DiffSinger SVS voicebanks reside client-side (Android native, Desktop local, Web OPFS).
+	// Headless servers leave SVS disabled by default unless explicitly opted in via --svs-dir.
+	var svsMgr *svs.Manager
+	if opts.IsDesktop || strings.TrimSpace(opts.SVSDir) != "" {
+		svsMgr = svs.NewManager(svs.Options{
+			DataDir:    opts.SVSDir,
+			PythonPath: opts.SVSPython,
+		})
+	}
 
 	s := &Service{
 		Opts:      opts,

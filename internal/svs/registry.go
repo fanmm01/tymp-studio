@@ -26,6 +26,7 @@ type VoicebankInfo struct {
 	ApproxSizeMB  int      `json:"approxSizeMb"`
 	Homepage      string   `json:"homepage"`
 	DownloadURL   string   `json:"downloadUrl,omitempty"`
+	MirrorURLs    []string `json:"mirrorUrls,omitempty"`
 	License       string   `json:"license"`
 	Attribution   string   `json:"attribution"`
 	Description   string   `json:"description"`
@@ -61,6 +62,7 @@ func PresetVoicebanks() []VoicebankInfo {
 			ApproxSizeMB: 430,
 			Homepage:     "https://huggingface.co/chiakic/chiaki-diffsinger",
 			DownloadURL:  "https://huggingface.co/chiakic/chiaki-diffsinger/resolve/main/Chiaki.zip",
+			MirrorURLs:   []string{"https://hf-mirror.com/chiakic/chiaki-diffsinger/resolve/main/Chiaki.zip"},
 			License:      "OpenVPI DiffSinger · chiaki_vocoder (Apache-2.0) · 免费使用需署名",
 			Attribution:  "Vocals: CHiAKi (DiffSinger)",
 			Description:  "多语种（中文普通话/粤语/日语/英语等）高质量开源 DiffSinger 声库，内置 Apache-2.0 声码器。",

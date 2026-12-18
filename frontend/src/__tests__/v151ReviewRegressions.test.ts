@@ -264,17 +264,28 @@ describe('v1.5.1 Independent Code Review 1-to-1 Regressions', () => {
     ]);
   });
 
-  it('P2-15: svsApi rejects remote mutation/render calls in offline mode without hitting network', async () => {
+  it('P2-15 / v1.5.4: svsApi runs strictly client-side in offline mode without hitting any remote /api/v1/svs/* endpoint', async () => {
     const prevMode = engineController.getMode();
+    const origFetch = globalThis.fetch;
+    const remoteCalls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      remoteCalls.push(u);
+      throw new Error(`unexpected network call: ${u}`);
+    }) as typeof fetch;
     engineController.setMode('offline');
     try {
-      await expect(svsApi.clearCache()).rejects.toThrow(/离线/);
-      await expect(svsApi.installPreset('chiaki-diffsinger')).rejects.toThrow(/离线/);
-      await expect(svsApi.deleteVoicebank('chiaki-diffsinger')).rejects.toThrow(/离线/);
+      const st = await svsApi.status();
+      expect(st.deploymentScope).toBe('web-opfs');
+      expect(st.voicebanks.length).toBeGreaterThanOrEqual(2);
+      await svsApi.clearCache();
+      await svsApi.deleteVoicebank('non-existent-vb');
       await expect(
-        svsApi.renderPhrase({ voicebankId: '', notes: [{ midi: 60, startSec: 0, durSec: 0.5, lyric: 'a' }] })
-      ).rejects.toThrow(/离线/);
+        svsApi.renderPhrase({ voicebankId: 'missing-vb', notes: [{ midi: 60, startSec: 0, durSec: 0.5, lyric: 'a' }] })
+      ).rejects.toThrow(/未安装/);
+      expect(remoteCalls.filter((u) => u.includes('/api/v1/svs'))).toEqual([]);
     } finally {
+      globalThis.fetch = origFetch;
       engineController.setMode(prevMode);
     }
   });

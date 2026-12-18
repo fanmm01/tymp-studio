@@ -1012,6 +1012,9 @@ func (s *HTTPServer) routes() {
 		isPriv := s.svc.Opts.IsDesktop || sess == nil || sess.Role != auth.RoleUser
 		refresh := isPriv && r.URL.Query().Get("refresh") == "1"
 		st := s.svc.SVS.Status(r.Context(), refresh)
+		if s.svc.Opts.IsDesktop {
+			st.DeploymentScope = "desktop-local"
+		}
 		if !isPriv {
 			// Redact host filesystem paths from unprivileged multi-user accounts
 			st.WorkerScript = ""
@@ -1076,9 +1079,20 @@ func (s *HTTPServer) routes() {
 		}
 		var body struct {
 			PresetID string `json:"presetId"`
+			URL      string `json:"url"`
+			Name     string `json:"name"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&body); err != nil {
 			writeErr(w, 400, err)
+			return
+		}
+		if u := strings.TrimSpace(body.URL); u != "" {
+			vbID, err := s.svc.SVS.StartInstallFromURL(u, strings.TrimSpace(body.Name))
+			if err != nil {
+				writeErr(w, 400, err)
+				return
+			}
+			writeJSON(w, 202, map[string]any{"ok": true, "started": true, "voicebankId": vbID})
 			return
 		}
 		if err := s.svc.SVS.StartInstallPreset(strings.TrimSpace(body.PresetID)); err != nil {
@@ -1086,6 +1100,34 @@ func (s *HTTPServer) routes() {
 			return
 		}
 		writeJSON(w, 202, map[string]any{"ok": true, "started": true, "presetId": body.PresetID})
+	}))
+
+	s.mux.HandleFunc("/api/v1/svs/voicebanks/cancel", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if !s.svc.Opts.IsDesktop && sess != nil && sess.Role == auth.RoleUser {
+			writeErr(w, http.StatusForbidden, fmt.Errorf("仅管理员或桌面端可取消服务端下载"))
+			return
+		}
+		cancelled := s.svc.SVS != nil && s.svc.SVS.CancelInstall()
+		writeJSON(w, 200, map[string]any{"ok": true, "cancelled": cancelled})
+	}))
+
+	s.mux.HandleFunc("/api/v1/svs/unload", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if !s.svc.Opts.IsDesktop && sess != nil && sess.Role == auth.RoleUser {
+			writeErr(w, http.StatusForbidden, fmt.Errorf("仅管理员或桌面端可卸载服务端 SVS 进程"))
+			return
+		}
+		if s.svc.SVS != nil {
+			s.svc.SVS.UnloadWorker()
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
 	}))
 
 	s.mux.HandleFunc("/api/v1/svs/voicebanks", s.requireAuth(func(w http.ResponseWriter, r *http.Request, sess *auth.Session) {

@@ -1323,28 +1323,40 @@ class TympAudioEngine {
     else this.svsScheduledRanges.set(voiceIdx, [{ startSec, endSec }]);
   }
 
-  private primeDiffSingerPhrases(ctx: AudioContext) {
-    this.stopSvsVocalNodes();
-    if (!this.svsFetcher || !this.activeAst || !this.timeline) return;
-    const gen = this.playbackGen;
-    const curScoreSec = this.getCurrentScoreSec();
-    const loopEndSec =
-      this.loopEnabled && this.loopEndCol > this.loopStartCol
-        ? this.timeline.colToSec(this.loopEndCol)
-        : Infinity;
+  private collectDiffSingerPhraseJobs(
+    notes: ScheduledNote[],
+    curScoreSec: number,
+    loopEndSec: number
+  ): Array<{
+    voiceIdx: number;
+    mix: { gain: number; pan: number };
+    singerId: string;
+    phStart: number;
+    phEnd: number;
+    payload: SvsPhraseNote[];
+    key: string;
+  }> {
     const notesByVoice = new Map<number, ScheduledNote[]>();
-    for (const n of this.notes) {
+    for (const n of notes) {
       if (this.getVocalEngineForVoice(n.voiceIdx) !== 'diffsinger') continue;
       if (n.endSec <= curScoreSec || n.startSec >= loopEndSec) continue;
       const arr = notesByVoice.get(n.voiceIdx);
       if (arr) arr.push(n);
       else notesByVoice.set(n.voiceIdx, [n]);
     }
+    const jobs: Array<{
+      voiceIdx: number;
+      mix: { gain: number; pan: number };
+      singerId: string;
+      phStart: number;
+      phEnd: number;
+      payload: SvsPhraseNote[];
+      key: string;
+    }> = [];
     for (const [voiceIdx, vNotes] of notesByVoice.entries()) {
       const mix = this.getVoiceMix(voiceIdx);
       if (!mix.audible) continue;
       const singerId = this.vocalSingers[String(voiceIdx)] || '';
-      // Split into breath-separated phrases (gap > 0.75s or > 20 notes)
       const phrases: ScheduledNote[][] = [];
       let cur: ScheduledNote[] = [];
       for (const nt of vNotes) {
@@ -1367,40 +1379,109 @@ class TympAudioEngine {
           ruby: x.lyricRuby || undefined,
         }));
         const key = `${singerId}|${JSON.stringify(payload)}`;
-        const cached = this.svsBufferCache.get(key);
-        if (cached) {
-          this.addSvsCoveredRange(voiceIdx, phStart, phEnd);
-          this.scheduleVocalAudioBuffer(ctx, cached, phStart - 0.06, mix, loopEndSec);
-        } else if (!this.svsInflight.has(key)) {
-          this.svsInflight.add(key);
-          void this.svsFetcher({ voicebankId: singerId, lang: 'mandarin', notes: payload })
-            .then(async ({ wav }) => {
-              const decoded = await ctx.decodeAudioData(wav.slice(0));
-              if (this.svsBufferCache.size >= 40) {
-                const oldest = this.svsBufferCache.keys().next().value;
-                if (oldest) this.svsBufferCache.delete(oldest);
-              }
-              this.svsBufferCache.set(key, decoded);
-              // If still on the same playback generation and this phrase has not yet entered lookahead, schedule it live!
-              if (
-                this.playing &&
-                this.playbackGen === gen &&
-                this.ctx === ctx &&
-                phStart > this.getCurrentScoreSec() + 0.16 &&
-                phStart < loopEndSec &&
-                !this.isCoveredBySvs(voiceIdx, phStart)
-              ) {
-                this.addSvsCoveredRange(voiceIdx, phStart, phEnd);
-                this.scheduleVocalAudioBuffer(ctx, decoded, phStart - 0.06, mix, loopEndSec);
-              }
-            })
-            .catch(() => { /* silently fall back per-phrase to Formant synth */ })
-            .finally(() => {
-              this.svsInflight.delete(key);
-            });
-        }
+        jobs.push({ voiceIdx, mix, singerId, phStart, phEnd, payload, key });
       }
     }
+    jobs.sort((a, b) => a.phStart - b.phStart || a.voiceIdx - b.voiceIdx);
+    return jobs;
+  }
+
+  /**
+   * Pre-renders all DiffSinger vocal phrases for the current score into local cache & AudioBuffer memory,
+   * allowing instant, glitch-free neural vocal playback from beat 1 even offline on mobile.
+   */
+  public async preRenderDiffSingerPhrases(
+    ast: AstResponse,
+    workIdx = 0,
+    onProgress?: (done: number, total: number) => void,
+    signal?: AbortSignal
+  ): Promise<{ rendered: number; total: number }> {
+    if (!this.svsFetcher) throw new Error('歌声合成渲染器尚未初始化');
+    const ctx = this.ensureContext();
+    const tl = buildTimeline(ast, workIdx);
+    const notes = extractNotes(ast, tl.colToSec, workIdx, this.lyricPronunciations);
+    const jobs = this.collectDiffSingerPhraseJobs(notes, -1, Infinity);
+    const total = jobs.length;
+    onProgress?.(0, total);
+    let done = 0;
+    for (const job of jobs) {
+      if (signal?.aborted) break;
+      if (!this.svsBufferCache.has(job.key)) {
+        const { wav } = await this.svsFetcher({ voicebankId: job.singerId, lang: 'mandarin', notes: job.payload });
+        if (signal?.aborted) break;
+        if (ctx) {
+          const decoded = await ctx.decodeAudioData(wav.slice(0));
+          if (this.svsBufferCache.size >= 60) {
+            const oldest = this.svsBufferCache.keys().next().value;
+            if (oldest) this.svsBufferCache.delete(oldest);
+          }
+          this.svsBufferCache.set(job.key, decoded);
+        }
+      }
+      done++;
+      onProgress?.(done, total);
+    }
+    return { rendered: done, total };
+  }
+
+  private primeDiffSingerPhrases(ctx: AudioContext) {
+    this.stopSvsVocalNodes();
+    if (!this.svsFetcher || !this.activeAst || !this.timeline) return;
+    const gen = this.playbackGen;
+    const curScoreSec = this.getCurrentScoreSec();
+    const loopEndSec =
+      this.loopEnabled && this.loopEndCol > this.loopStartCol
+        ? this.timeline.colToSec(this.loopEndCol)
+        : Infinity;
+    const jobs = this.collectDiffSingerPhraseJobs(this.notes, curScoreSec, loopEndSec);
+    const pending: typeof jobs = [];
+
+    for (const job of jobs) {
+      const cached = this.svsBufferCache.get(job.key);
+      if (cached) {
+        this.addSvsCoveredRange(job.voiceIdx, job.phStart, job.phEnd);
+        this.scheduleVocalAudioBuffer(ctx, cached, job.phStart - 0.06, job.mix, loopEndSec);
+      } else if (!this.svsInflight.has(job.key)) {
+        pending.push(job);
+      }
+    }
+
+    if (pending.length === 0) return;
+
+    // Sequential, generation-checked queue so Stop/Seek immediately drops unstarted phrases on mobile
+    void (async () => {
+      for (const job of pending) {
+        if (!this.playing || this.playbackGen !== gen || this.ctx !== ctx || !this.svsFetcher) break;
+        // Skip phrases whose start has already passed the playhead
+        if (job.phStart < this.getCurrentScoreSec() - 0.05) continue;
+        if (this.svsBufferCache.has(job.key) || this.svsInflight.has(job.key)) continue;
+        this.svsInflight.add(job.key);
+        try {
+          const { wav } = await this.svsFetcher({ voicebankId: job.singerId, lang: 'mandarin', notes: job.payload });
+          const decoded = await ctx.decodeAudioData(wav.slice(0));
+          if (this.svsBufferCache.size >= 60) {
+            const oldest = this.svsBufferCache.keys().next().value;
+            if (oldest) this.svsBufferCache.delete(oldest);
+          }
+          this.svsBufferCache.set(job.key, decoded);
+          if (
+            this.playing &&
+            this.playbackGen === gen &&
+            this.ctx === ctx &&
+            job.phStart > this.getCurrentScoreSec() + 0.16 &&
+            job.phStart < loopEndSec &&
+            !this.isCoveredBySvs(job.voiceIdx, job.phStart)
+          ) {
+            this.addSvsCoveredRange(job.voiceIdx, job.phStart, job.phEnd);
+            this.scheduleVocalAudioBuffer(ctx, decoded, job.phStart - 0.06, job.mix, loopEndSec);
+          }
+        } catch {
+          /* silently fall back per-phrase to Formant synth */
+        } finally {
+          this.svsInflight.delete(job.key);
+        }
+      }
+    })();
   }
 
   private scheduleVocalAudioBuffer(

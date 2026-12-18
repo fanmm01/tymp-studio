@@ -87,6 +87,12 @@ try {
     }
     & npx cap sync android
     if ($LASTEXITCODE -ne 0) { throw "npx cap sync android failed" }
+    # Strip Web-only onnxruntime-web WASM assets because Android uses native onnxruntime-android
+    $apkOrtDir = Join-Path $androidDir "app\src\main\assets\public\ort-wasm"
+    if (Test-Path $apkOrtDir) {
+        Remove-Item -Recurse -Force $apkOrtDir
+        Write-Host "[OK] Stripped web-only ort-wasm from Android APK assets"
+    }
 } finally {
     Pop-Location
 }

@@ -2,7 +2,14 @@
  * Unified StudioBackend router preserving 100% backward-compatible `api` exports
  * while adding first-class 3-mode switching (`hybrid` / `remote` / `offline`).
  */
-import { isCapacitorNative } from '../platform/mobileBridge';
+import {
+  addNativeSvsProgressListener,
+  convertCapacitorFileSrc,
+  getNativeAndroidSvsPlugin,
+  hasNativeAndroidSvs,
+  isCapacitorNative,
+} from '../platform/mobileBridge';
+import { webSvsEngine } from '../svs/webSvsEngine';
 import { buildSyncScopeKey, DEFAULT_SYNC_SCOPE, localWorkspace } from '../storage/opfsStore';
 import type { ApiError, EventHandlers, StudioBackend, SyncConflictInfo, SyncSummary } from './backend';
 import { HybridSyncBackend } from './hybridSyncBackend';
@@ -36,6 +43,7 @@ import type {
   ExternalFileEntry,
   FileReadResult,
   PatchProposal,
+  SvsInstallProgress,
   SvsPhraseNote,
   SvsStatus,
   SvsVoicebankInfo,
@@ -758,133 +766,233 @@ export const desktopExternal = {
   },
 };
 
-/** Open-source DiffSinger ONNX Singing Voice Synthesis API (works on Desktop local host & paired remote servers). */
+/**
+ * Open-source DiffSinger ONNX Singing Voice Synthesis API (v1.5.4 · 100% Client-Side).
+ * Routes strictly to the local device engine across all modes (Offline / Hybrid / Remote):
+ *   1. Android APK (Capacitor) -> Native `TympSvs` plugin (`onnxruntime-android` + `filesDir/svs/`)
+ *   2. Desktop (Wails)         -> Local PC `127.0.0.1` Go `internal/svs`
+ *   3. Web / PWA / iOS         -> Client browser OPFS + lazy `onnxruntime-web` Web Worker
+ * Never sends voicebank deployment or synthesis requests to a remote `tymp-server`.
+ */
 export const svsApi = {
-  async fetchBase(): Promise<{ baseUrl: string; headers: Record<string, string> }> {
-    if (isWailsDesktopEnv()) {
-      const cfg = await resolveDesktopConfig();
-      const headers: Record<string, string> = {};
-      if (cfg.token) headers['X-Tymp-Desktop-Token'] = cfg.token;
-      return { baseUrl: cfg.baseUrl, headers };
-    }
-    const prof = settings.profiles.find((p) => p.id === settings.activeServerId) ?? null;
-    const tok = prof ? await readEffectiveToken(prof.id) : '';
+  deploymentScope(): 'android-native' | 'desktop-local' | 'web-opfs' {
+    if (hasNativeAndroidSvs()) return 'android-native';
+    if (isWailsDesktopEnv()) return 'desktop-local';
+    return 'web-opfs';
+  },
+  canPickNativeZip(): boolean {
+    return Boolean(getNativeAndroidSvsPlugin()?.pickAndImportZip);
+  },
+  onInstallProgress(cb: (prog: SvsInstallProgress) => void): () => void {
+    if (hasNativeAndroidSvs()) return addNativeSvsProgressListener(cb);
+    if (!isWailsDesktopEnv()) return webSvsEngine.onProgress(cb);
+    return () => {};
+  },
+  async fetchDesktopLocalBase(): Promise<{ baseUrl: string; headers: Record<string, string> }> {
+    const cfg = await resolveDesktopConfig();
     const headers: Record<string, string> = {};
-    if (tok) headers['Authorization'] = `Bearer ${tok}`;
-    return { baseUrl: prof?.url ? normalizeServerUrl(prof.url) : '', headers };
+    if (cfg.token) headers['X-Tymp-Desktop-Token'] = cfg.token;
+    return { baseUrl: cfg.baseUrl, headers };
   },
   async status(refresh = false): Promise<SvsStatus> {
-    if (!isWailsDesktopEnv() && settings.mode === 'offline') {
-      return {
-        available: false,
-        hasOnnxRuntime: false,
-        hasPyPinyin: false,
-        workerLoaded: false,
-        voicebanks: [],
-        cacheCount: 0,
-        cacheBytes: 0,
-        maxCacheBytes: 512 * 1024 * 1024,
-        runtimeHint: '当前为纯离线模式：可使用零下载内置「离线人声共振峰合成器」，或连接桌面/自托管服务端启用 DiffSinger 神经声库。',
-      };
+    const native = getNativeAndroidSvsPlugin();
+    if (native) {
+      return await native.getStatus();
     }
-    const { baseUrl, headers } = await this.fetchBase();
-    const res = await fetch(`${baseUrl}/api/v1/svs/status${refresh ? '?refresh=1' : ''}`, {
-      credentials: 'include',
-      headers,
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return (await res.json()) as SvsStatus;
-  },
-  assertOnlineOrDesktop(): void {
-    if (!isWailsDesktopEnv() && settings.mode === 'offline') {
-      throw new Error('纯离线模式不支持云端 DiffSinger 声库管理与渲染；请使用内置离线共振峰人声或连接服务端');
+    if (isWailsDesktopEnv()) {
+      const { baseUrl, headers } = await this.fetchDesktopLocalBase();
+      const res = await fetch(`${baseUrl}/api/v1/svs/status${refresh ? '?refresh=1' : ''}`, {
+        credentials: 'include',
+        headers,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const st = (await res.json()) as SvsStatus;
+      return { ...st, deploymentScope: 'desktop-local' };
     }
+    return await webSvsEngine.status();
   },
   async installPreset(presetId: string): Promise<{ ok: boolean; started?: boolean }> {
-    this.assertOnlineOrDesktop();
-    const { baseUrl, headers } = await this.fetchBase();
-    const res = await fetch(`${baseUrl}/api/v1/svs/voicebanks/install`, {
-      method: 'POST',
-      credentials: 'include',
-      headers: { ...headers, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ presetId }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
-    return data as { ok: boolean; started?: boolean };
+    const native = getNativeAndroidSvsPlugin();
+    if (native) {
+      return await native.installPreset({ presetId });
+    }
+    if (isWailsDesktopEnv()) {
+      const { baseUrl, headers } = await this.fetchDesktopLocalBase();
+      const res = await fetch(`${baseUrl}/api/v1/svs/voicebanks/install`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ presetId }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+      return data as { ok: boolean; started?: boolean };
+    }
+    return await webSvsEngine.installPreset(presetId);
+  },
+  async installFromUrl(url: string, name = ''): Promise<{ ok: boolean; started?: boolean; voicebankId?: string }> {
+    const native = getNativeAndroidSvsPlugin();
+    if (native) {
+      return await native.installFromUrl({ url, name });
+    }
+    if (isWailsDesktopEnv()) {
+      const { baseUrl, headers } = await this.fetchDesktopLocalBase();
+      const res = await fetch(`${baseUrl}/api/v1/svs/voicebanks/install`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url, name }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+      return data as { ok: boolean; started?: boolean; voicebankId?: string };
+    }
+    return await webSvsEngine.installFromUrl(url, name);
+  },
+  async cancelInstall(): Promise<{ cancelled: boolean }> {
+    const native = getNativeAndroidSvsPlugin();
+    if (native) {
+      return await native.cancelInstall();
+    }
+    if (isWailsDesktopEnv()) {
+      const { baseUrl, headers } = await this.fetchDesktopLocalBase();
+      const res = await fetch(`${baseUrl}/api/v1/svs/voicebanks/cancel`, {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+      });
+      const data = await res.json().catch(() => ({}));
+      return { cancelled: Boolean((data as { cancelled?: boolean }).cancelled) };
+    }
+    return await webSvsEngine.cancelInstall();
+  },
+  async pickAndImportNativeZip(): Promise<{ ok?: boolean; cancelled?: boolean; voicebank?: SvsVoicebankInfo }> {
+    const native = getNativeAndroidSvsPlugin();
+    if (!native?.pickAndImportZip) {
+      throw new Error('当前环境不支持 Android 原生文件选择器导入');
+    }
+    return await native.pickAndImportZip();
   },
   async importZip(file: File): Promise<{ ok: boolean; voicebank: SvsVoicebankInfo }> {
-    this.assertOnlineOrDesktop();
-    const { baseUrl, headers } = await this.fetchBase();
-    const fd = new FormData();
-    fd.append('file', file);
-    const res = await fetch(`${baseUrl}/api/v1/svs/voicebanks/install`, {
-      method: 'POST',
-      credentials: 'include',
-      headers,
-      body: fd,
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
-    return data as { ok: boolean; voicebank: SvsVoicebankInfo };
+    if (isWailsDesktopEnv()) {
+      const { baseUrl, headers } = await this.fetchDesktopLocalBase();
+      const fd = new FormData();
+      fd.append('file', file);
+      const res = await fetch(`${baseUrl}/api/v1/svs/voicebanks/install`, {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: fd,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+      return data as { ok: boolean; voicebank: SvsVoicebankInfo };
+    }
+    return await webSvsEngine.importZip(file);
   },
   async deleteVoicebank(id: string): Promise<void> {
-    this.assertOnlineOrDesktop();
-    const { baseUrl, headers } = await this.fetchBase();
-    const res = await fetch(`${baseUrl}/api/v1/svs/voicebanks?id=${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-      credentials: 'include',
-      headers,
-    });
-    if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
-      throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+    const native = getNativeAndroidSvsPlugin();
+    if (native) {
+      await native.deleteVoicebank({ id });
+      return;
     }
+    if (isWailsDesktopEnv()) {
+      const { baseUrl, headers } = await this.fetchDesktopLocalBase();
+      const res = await fetch(`${baseUrl}/api/v1/svs/voicebanks?id=${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        credentials: 'include',
+        headers,
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+      }
+      return;
+    }
+    await webSvsEngine.deleteVoicebank(id);
   },
   async clearCache(): Promise<void> {
-    this.assertOnlineOrDesktop();
-    const { baseUrl, headers } = await this.fetchBase();
-    const res = await fetch(`${baseUrl}/api/v1/svs/cache/clear`, {
-      method: 'POST',
-      credentials: 'include',
-      headers,
-    });
-    if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
-      throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+    const native = getNativeAndroidSvsPlugin();
+    if (native) {
+      await native.clearCache();
+      return;
     }
+    if (isWailsDesktopEnv()) {
+      const { baseUrl, headers } = await this.fetchDesktopLocalBase();
+      const res = await fetch(`${baseUrl}/api/v1/svs/cache/clear`, {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+      }
+      return;
+    }
+    await webSvsEngine.clearCache();
+  },
+  async unloadEngine(): Promise<void> {
+    const native = getNativeAndroidSvsPlugin();
+    if (native) {
+      await native.unloadEngine();
+      return;
+    }
+    if (isWailsDesktopEnv()) {
+      const { baseUrl, headers } = await this.fetchDesktopLocalBase();
+      await fetch(`${baseUrl}/api/v1/svs/unload`, {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+      });
+      return;
+    }
+    await webSvsEngine.unloadEngine();
   },
   async renderPhrase(req: {
     voicebankId: string;
     lang?: string;
     notes: SvsPhraseNote[];
   }): Promise<{ wav: ArrayBuffer; cacheHit: boolean; singer: string }> {
-    this.assertOnlineOrDesktop();
-    const { baseUrl, headers } = await this.fetchBase();
-    const res = await fetch(`${baseUrl}/api/v1/svs/render-phrase`, {
-      method: 'POST',
-      credentials: 'include',
-      headers: { ...headers, 'Content-Type': 'application/json' },
-      body: JSON.stringify(req),
-    });
-    if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
-      throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
-    }
-    const wav = await res.arrayBuffer();
-    const rawSinger = res.headers.get('X-Tymp-SVS-Singer') || '';
-    let decodedSinger = req.voicebankId;
-    if (rawSinger) {
-      try {
-        decodedSinger = decodeURIComponent(rawSinger);
-      } catch {
-        decodedSinger = rawSinger;
+    const native = getNativeAndroidSvsPlugin();
+    if (native) {
+      const res = await native.renderPhrase(req);
+      const url = convertCapacitorFileSrc(res.filePath);
+      const wavRes = await fetch(url);
+      if (!wavRes.ok) {
+        throw new Error(`读取端侧合成 WAV 失败 (HTTP ${wavRes.status})`);
       }
+      const wav = await wavRes.arrayBuffer();
+      return { wav, cacheHit: Boolean(res.cacheHit), singer: res.singer || req.voicebankId };
     }
-    return {
-      wav,
-      cacheHit: res.headers.get('X-Tymp-SVS-Cache') === 'hit',
-      singer: decodedSinger,
-    };
+    if (isWailsDesktopEnv()) {
+      const { baseUrl, headers } = await this.fetchDesktopLocalBase();
+      const res = await fetch(`${baseUrl}/api/v1/svs/render-phrase`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify(req),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+      }
+      const wav = await res.arrayBuffer();
+      const rawSinger = res.headers.get('X-Tymp-SVS-Singer') || '';
+      let decodedSinger = req.voicebankId;
+      if (rawSinger) {
+        try {
+          decodedSinger = decodeURIComponent(rawSinger);
+        } catch {
+          decodedSinger = rawSinger;
+        }
+      }
+      return {
+        wav,
+        cacheHit: res.headers.get('X-Tymp-SVS-Cache') === 'hit',
+        singer: decodedSinger,
+      };
+    }
+    return await webSvsEngine.renderPhrase(req);
   },
 };

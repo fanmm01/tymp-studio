@@ -40,6 +40,7 @@ function tympSwPrecachePlugin(): Plugin {
             rel === 'spessasynth_processor.min.js' ||
             rel.startsWith('assets/') ||
             rel.startsWith('wasm/') ||
+            rel.startsWith('svs/') ||
             rel.startsWith('icons/')
           ) {
             collected.push('/' + rel);
@@ -63,8 +64,50 @@ function tympSwPrecachePlugin(): Plugin {
   };
 }
 
+/**
+ * Copies ONLY the single lazy-loaded SIMD WebAssembly runtime needed by `svsOnnx.worker.ts`
+ * into `dist/ort-wasm/` (excluded from SW precache and stripped from Android APK builds),
+ * and serves `/ort-wasm/*` cleanly during `vite dev` / `vite preview`.
+ */
+function tympOrtWasmPlugin(): Plugin {
+  let rootDir = '';
+  let outDir = 'dist';
+  const needed = ['ort-wasm-simd-threaded.mjs', 'ort-wasm-simd-threaded.wasm'];
+  const srcDir = () => path.resolve(rootDir, 'node_modules/onnxruntime-web/dist');
+
+  return {
+    name: 'tymp-ort-wasm',
+    configResolved(cfg) {
+      rootDir = cfg.root;
+      outDir = path.resolve(cfg.root, cfg.build.outDir);
+    },
+    configureServer(server) {
+      server.middlewares.use('/ort-wasm', (req, res, next) => {
+        const name = path.basename((req.url || '').split('?')[0]);
+        if (!needed.includes(name)) return next();
+        const full = path.join(srcDir(), name);
+        if (!fs.existsSync(full)) return next();
+        res.setHeader('Content-Type', name.endsWith('.wasm') ? 'application/wasm' : 'application/javascript');
+        fs.createReadStream(full).pipe(res);
+      });
+    },
+    closeBundle() {
+      const sDir = srcDir();
+      if (!fs.existsSync(sDir)) return;
+      const dstDir = path.join(outDir, 'ort-wasm');
+      fs.mkdirSync(dstDir, { recursive: true });
+      for (const f of needed) {
+        const src = path.join(sDir, f);
+        if (fs.existsSync(src)) {
+          fs.copyFileSync(src, path.join(dstDir, f));
+        }
+      }
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), tympSwPrecachePlugin()],
+  plugins: [react(), tympOrtWasmPlugin(), tympSwPrecachePlugin()],
   server: {
     port: 27173,
     proxy: {
@@ -74,6 +117,9 @@ export default defineConfig({
         changeOrigin: true,
       },
     },
+  },
+  worker: {
+    format: 'es',
   },
   build: {
     outDir: 'dist',

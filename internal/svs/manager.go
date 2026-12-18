@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -52,6 +54,7 @@ type InstallProgress struct {
 
 type Status struct {
 	Available       bool             `json:"available"`
+	DeploymentScope string           `json:"deploymentScope,omitempty"`
 	WorkerScript    string           `json:"workerScript,omitempty"`
 	PythonPath      string           `json:"pythonPath,omitempty"`
 	HasOnnxRuntime  bool             `json:"hasOnnxRuntime"`
@@ -104,6 +107,7 @@ type Manager struct {
 
 	installMu       sync.Mutex
 	installProgress *InstallProgress
+	installCancel   context.CancelFunc
 }
 
 func defaultSVSDataDir() string {
@@ -574,7 +578,53 @@ func (m *Manager) ImportZipFile(name, zipPath string) (VoicebankInfo, error) {
 	return vb, nil
 }
 
-// StartInstallPreset begins asynchronous download & safe extraction of a curated preset voicebank.
+func (m *Manager) UnloadWorker() {
+	m.renderMu.Lock()
+	m.stopWorkerLocked()
+	m.renderMu.Unlock()
+}
+
+func (m *Manager) CancelInstall() bool {
+	m.installMu.Lock()
+	cancel := m.installCancel
+	if m.installProgress != nil && (m.installProgress.State == "downloading" || m.installProgress.State == "extracting") {
+		m.installProgress = &InstallProgress{
+			VoicebankID: m.installProgress.VoicebankID,
+			State:       "idle",
+			Percent:     0,
+			Message:     "已取消下载",
+		}
+	}
+	m.installMu.Unlock()
+	if cancel != nil {
+		cancel()
+		return true
+	}
+	return false
+}
+
+func isAllowedVoicebankURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == "https" {
+		return true
+	}
+	if scheme == "http" {
+		host := strings.ToLower(u.Hostname())
+		if host == "localhost" || host == "127.0.0.1" || host == "10.0.2.2" || host == "154.8.155.71" {
+			return true
+		}
+		if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsPrivate()) {
+			return true
+		}
+	}
+	return false
+}
+
+// StartInstallPreset begins asynchronous download (with mirror fallback) & safe extraction of a curated preset voicebank.
 func (m *Manager) StartInstallPreset(presetID string) error {
 	var target *VoicebankInfo
 	for _, p := range PresetVoicebanks() {
@@ -587,21 +637,75 @@ func (m *Manager) StartInstallPreset(presetID string) error {
 	if target == nil {
 		return fmt.Errorf("未知预置声库: %s", presetID)
 	}
+	urls := make([]string, 0, 1+len(target.MirrorURLs))
+	if strings.TrimSpace(target.DownloadURL) != "" {
+		urls = append(urls, strings.TrimSpace(target.DownloadURL))
+	}
+	for _, mu := range target.MirrorURLs {
+		if strings.TrimSpace(mu) != "" {
+			urls = append(urls, strings.TrimSpace(mu))
+		}
+	}
+	return m.startDownloadAndInstall(*target, urls)
+}
 
+// StartInstallFromURL begins asynchronous download & safe extraction of a custom OpenUtau DiffSinger .zip URL.
+func (m *Manager) StartInstallFromURL(rawURL, customName string) (string, error) {
+	uStr := strings.TrimSpace(rawURL)
+	if !isAllowedVoicebankURL(uStr) {
+		return "", errors.New("请输入合法的 HTTPS 声库 .zip 下载链接（或局域网 HTTP 链接）")
+	}
+	guess := strings.TrimSpace(customName)
+	if guess == "" {
+		if parsed, err := url.Parse(uStr); err == nil {
+			guess = strings.TrimSuffix(filepath.Base(parsed.Path), filepath.Ext(parsed.Path))
+		}
+	}
+	id := SanitizeVoicebankID(guess)
+	disp := guess
+	if disp == "" {
+		disp = id
+	}
+	vb := VoicebankInfo{
+		ID:          id,
+		Name:        disp,
+		Languages:   []string{"mandarin"},
+		License:     "用户通过链接部署的 OpenUtau DiffSinger 声库（请遵循原声库许可协议）",
+		Attribution: fmt.Sprintf("Vocals: %s (DiffSinger)", disp),
+		Preset:      false,
+	}
+	if err := m.startDownloadAndInstall(vb, []string{uStr}); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+func (m *Manager) startDownloadAndInstall(target VoicebankInfo, urls []string) error {
+	if len(urls) == 0 {
+		return errors.New("缺少声库下载地址")
+	}
 	m.installMu.Lock()
 	if m.installProgress != nil && (m.installProgress.State == "downloading" || m.installProgress.State == "extracting") {
 		m.installMu.Unlock()
-		return fmt.Errorf("正在安装声库 %s，请稍候完成", m.installProgress.VoicebankID)
+		return fmt.Errorf("正在安装声库 %s，请稍候完成或先取消", m.installProgress.VoicebankID)
 	}
+	dlCtx, dlCancel := context.WithTimeout(m.bgCtx, 30*time.Minute)
+	m.installCancel = dlCancel
 	m.installProgress = &InstallProgress{
 		VoicebankID: target.ID,
 		State:       "downloading",
 		Percent:     0,
-		Message:     fmt.Sprintf("正在从 %s 下载 %s…", target.Homepage, target.Name),
+		Message:     fmt.Sprintf("准备下载 %s…", target.Name),
 	}
 	m.installMu.Unlock()
 
-	go func(vb VoicebankInfo) {
+	go func(vb VoicebankInfo, candURLs []string, ctx context.Context, cancel context.CancelFunc) {
+		defer func() {
+			cancel()
+			m.installMu.Lock()
+			m.installCancel = nil
+			m.installMu.Unlock()
+		}()
 		setProg := func(state string, pct int, dl, total int64, msg string) {
 			m.installMu.Lock()
 			m.installProgress = &InstallProgress{
@@ -618,79 +722,56 @@ func (m *Manager) StartInstallPreset(presetID string) error {
 		tmpZip := filepath.Join(m.dataDir, fmt.Sprintf(".dl_%s_%d.zip", vb.ID, time.Now().UnixNano()))
 		defer os.Remove(tmpZip)
 
-		dlCtx, dlCancel := context.WithTimeout(m.bgCtx, 30*time.Minute)
-		defer dlCancel()
+		var dlBytes, totalBytes int64
+		var lastErr error
+		downloadedOK := false
 		client := &http.Client{}
-		req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, vb.DownloadURL, nil)
-		if err != nil {
-			setProg("error", 0, 0, 0, err.Error())
-			return
-		}
-		req.Header.Set("User-Agent", "TympStudio-SVS/1.5.1")
-		resp, err := client.Do(req)
-		if err != nil {
-			setProg("error", 0, 0, 0, fmt.Sprintf("下载失败（可在网页手动下载压缩包后点击「导入本地 .zip」）：%v", err))
-			return
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			setProg("error", 0, 0, 0, fmt.Sprintf("上游返回 HTTP %d（可打开 %s 手动下载 .zip 后本地导入）", resp.StatusCode, vb.Homepage))
-			return
-		}
-		if resp.ContentLength > MaxZipExtractBytes {
-			setProg("error", 0, 0, resp.ContentLength, "声库压缩包体积超过 1.6 GiB 安全上限")
-			return
-		}
-
-		out, err := os.OpenFile(tmpZip, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-		if err != nil {
-			setProg("error", 0, 0, 0, err.Error())
-			return
-		}
-		total := resp.ContentLength
-		var dl int64
-		buf := make([]byte, 64*1024)
-		limBody := io.LimitReader(resp.Body, MaxZipExtractBytes+1)
-		for {
-			n, rerr := limBody.Read(buf)
-			if n > 0 {
-				if dl+int64(n) > MaxZipExtractBytes {
-					_ = out.Close()
-					setProg("error", 0, dl, total, "声库下载体积超过 1.6 GiB 安全上限")
-					return
-				}
-				if _, werr := out.Write(buf[:n]); werr != nil {
-					_ = out.Close()
-					setProg("error", 0, dl, total, werr.Error())
-					return
-				}
-				dl += int64(n)
-				pct := 0
-				if total > 0 {
-					pct = int((dl * 85) / total)
-				}
-				setProg("downloading", pct, dl, total, fmt.Sprintf("已下载 %.1f MB", float64(dl)/(1024*1024)))
-			}
-			if rerr == io.EOF {
-				break
-			}
-			if rerr != nil {
-				_ = out.Close()
-				setProg("error", 0, dl, total, rerr.Error())
+		for ui, uStr := range candURLs {
+			if ctx.Err() != nil {
+				setProg("idle", 0, 0, 0, "已取消下载")
 				return
 			}
+			if ui == 0 {
+				setProg("downloading", 0, 0, 0, fmt.Sprintf("正在连接下载源下载 %s…", vb.Name))
+			} else {
+				setProg("downloading", 0, 0, 0, fmt.Sprintf("主源不可达，正在切换镜像下载 %s…", vb.Name))
+			}
+			dl, tot, err := downloadZipOnce(ctx, client, uStr, tmpZip, func(pct int, got, total int64, msg string) {
+				setProg("downloading", pct, got, total, msg)
+			})
+			if err == nil {
+				dlBytes, totalBytes = dl, tot
+				downloadedOK = true
+				break
+			}
+			if ctx.Err() != nil {
+				setProg("idle", 0, 0, 0, "已取消下载")
+				return
+			}
+			lastErr = err
+			_ = os.Remove(tmpZip)
 		}
-		_ = out.Close()
+		if !downloadedOK {
+			hint := fmt.Sprintf("下载失败（可在网页手动下载 .zip 后点击「导入本地 .zip」）：%v", lastErr)
+			setProg("error", 0, 0, 0, hint)
+			return
+		}
 
-		setProg("extracting", 90, dl, total, "正在安全校验并解压声库…")
+		setProg("extracting", 90, dlBytes, totalBytes, "正在安全校验并解压声库…")
 		dstDir := filepath.Join(m.vbDir, vb.ID)
 		m.renderMu.Lock()
 		m.stopWorkerLocked()
 		extErr := ExtractZipSafe(tmpZip, dstDir)
 		m.renderMu.Unlock()
 		if extErr != nil {
-			setProg("error", 0, dl, total, extErr.Error())
+			setProg("error", 0, dlBytes, totalBytes, extErr.Error())
 			return
+		}
+		if !vb.Preset {
+			if parsed := parseCharacterName(dstDir); parsed != "" {
+				vb.Name = parsed
+				vb.Attribution = fmt.Sprintf("Vocals: %s (DiffSinger)", parsed)
+			}
 		}
 		_ = writeVoicebankMeta(dstDir, localVoicebankMeta{
 			ID:          vb.ID,
@@ -702,10 +783,90 @@ func (m *Manager) StartInstallPreset(presetID string) error {
 			Description: vb.Description,
 			InstalledAt: time.Now().UTC().Format(time.RFC3339Nano),
 		})
-		setProg("done", 100, dl, total, fmt.Sprintf("%s 安装完成", vb.Name))
-	}(*target)
+		_ = m.cache.Clear()
+		setProg("done", 100, dlBytes, totalBytes, fmt.Sprintf("%s 安装完成（可完全离线试唱）", vb.Name))
+	}(target, urls, dlCtx, dlCancel)
 
 	return nil
+}
+
+func downloadZipOnce(
+	ctx context.Context,
+	client *http.Client,
+	rawURL string,
+	dstPath string,
+	onProg func(pct int, dl, total int64, msg string),
+) (int64, int64, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	req.Header.Set("User-Agent", "TympStudio-SVS/1.5.4")
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, 0, fmt.Errorf("上游返回 HTTP %d", resp.StatusCode)
+	}
+	if resp.ContentLength > MaxZipExtractBytes {
+		return 0, resp.ContentLength, errors.New("声库压缩包体积超过 1.6 GiB 安全上限")
+	}
+	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer out.Close()
+	total := resp.ContentLength
+	var dl int64
+	var hdr [4]byte
+	hdrGot := 0
+	buf := make([]byte, 64*1024)
+	limBody := io.LimitReader(resp.Body, MaxZipExtractBytes+1)
+	for {
+		n, rerr := limBody.Read(buf)
+		if n > 0 {
+			if hdrGot < 4 {
+				take := 4 - hdrGot
+				if n < take {
+					take = n
+				}
+				copy(hdr[hdrGot:], buf[:take])
+				hdrGot += take
+				if hdrGot == 4 {
+					isZip := hdr[0] == 'P' && hdr[1] == 'K' && (hdr[2] == 3 || hdr[2] == 5) && (hdr[3] == 4 || hdr[3] == 6)
+					if !isZip {
+						return dl, total, errors.New("下载内容不是有效的 .zip 声库文件")
+					}
+				}
+			}
+			if dl+int64(n) > MaxZipExtractBytes {
+				return dl, total, errors.New("声库下载体积超过 1.6 GiB 安全上限")
+			}
+			if _, werr := out.Write(buf[:n]); werr != nil {
+				return dl, total, werr
+			}
+			dl += int64(n)
+			if onProg != nil {
+				pct := 0
+				if total > 0 {
+					pct = int((dl * 85) / total)
+				}
+				onProg(pct, dl, total, fmt.Sprintf("已下载 %.1f MB", float64(dl)/(1024*1024)))
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return dl, total, rerr
+		}
+	}
+	if dl < 22 {
+		return dl, total, errors.New("下载的声库压缩包不完整")
+	}
+	return dl, total, nil
 }
 
 func (m *Manager) DeleteVoicebank(id string) error {

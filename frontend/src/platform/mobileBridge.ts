@@ -11,6 +11,7 @@ interface CapWindow extends Window {
   Capacitor?: {
     isNativePlatform?: () => boolean;
     getPlatform?: () => 'android' | 'ios' | 'web';
+    convertFileSrc?: (filePath: string) => string;
     Plugins?: {
       Filesystem?: {
         writeFile: (opts: { path: string; data: string; directory: string; encoding?: string; recursive?: boolean }) => Promise<{ uri: string }>;
@@ -115,6 +116,33 @@ interface CapWindow extends Window {
         addListener?: (
           ev: 'downloadProgress',
           cb: (ev: ApkDownloadProgress) => void
+        ) => CapListenerResult;
+      };
+      TympSvs?: {
+        getStatus: () => Promise<import('../api/types').SvsStatus>;
+        installPreset: (opts: { presetId: string }) => Promise<{ ok: boolean; started?: boolean; presetId?: string }>;
+        installFromUrl: (opts: { url: string; name?: string }) => Promise<{ ok: boolean; started?: boolean; voicebankId?: string }>;
+        cancelInstall: () => Promise<{ cancelled: boolean }>;
+        pickAndImportZip: () => Promise<{ ok?: boolean; cancelled?: boolean; voicebank?: import('../api/types').SvsVoicebankInfo }>;
+        deleteVoicebank: (opts: { id: string }) => Promise<{ ok: boolean }>;
+        clearCache: () => Promise<{ ok: boolean }>;
+        unloadEngine: () => Promise<{ ok: boolean }>;
+        renderPhrase: (opts: {
+          voicebankId: string;
+          lang?: string;
+          notes: import('../api/types').SvsPhraseNote[];
+        }) => Promise<{
+          filePath: string;
+          cacheHit: boolean;
+          singer: string;
+          sampleRate: number;
+          frames: number;
+          durationSec: number;
+          padPreSec: number;
+        }>;
+        addListener?: (
+          ev: 'svsInstallProgress',
+          cb: (ev: import('../api/types').SvsInstallProgress) => void
         ) => CapListenerResult;
       };
     };
@@ -813,4 +841,30 @@ export async function deleteAndroidSafFile(relPath: string): Promise<boolean> {
   if (!bridge?.deleteTreeFile) return false;
   const res = await bridge.deleteTreeFile({ path: relPath });
   return Boolean(res?.deleted);
+}
+
+// ==================== v1.5.4 Android Native Client-Side SVS Bridge ====================
+
+export function hasNativeAndroidSvs(): boolean {
+  return Boolean(getCap()?.Plugins?.TympSvs?.getStatus);
+}
+
+export function getNativeAndroidSvsPlugin() {
+  return getCap()?.Plugins?.TympSvs ?? null;
+}
+
+export function convertCapacitorFileSrc(filePath: string): string {
+  const cap = getCap();
+  if (cap?.convertFileSrc) {
+    return cap.convertFileSrc(filePath);
+  }
+  const normalized = filePath.startsWith('/') ? filePath : `/${filePath}`;
+  return `https://localhost/_capacitor_file_${normalized}`;
+}
+
+export function addNativeSvsProgressListener(
+  cb: (ev: import('../api/types').SvsInstallProgress) => void
+): () => void {
+  const plugin = getCap()?.Plugins?.TympSvs;
+  return attachCapListener(plugin, 'svsInstallProgress', cb);
 }

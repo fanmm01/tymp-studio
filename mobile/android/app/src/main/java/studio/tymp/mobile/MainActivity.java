@@ -18,6 +18,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(TympSecureStoragePlugin.class);
         registerPlugin(TympSystemBarsPlugin.class);
         registerPlugin(TympAppUpdaterPlugin.class);
+        registerPlugin(TympSvsPlugin.class);
         super.onCreate(savedInstanceState);
 
         // Android 15/16 (targetSdk 35/36) enforces edge-to-edge by default; apply system bar,

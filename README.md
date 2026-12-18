@@ -428,6 +428,15 @@ Linux / macOS 用户可直接使用根目录 [`Makefile`](Makefile)：`make all`
 
 ## 版本更新日志（Changelog）
 
+### v1.5.4（2026-12-17）
+
+- **全端客户端侧 DiffSinger 声库部署与离线推理架构（彻底取消服务端声库管理员限制）**：
+  - **Android 原生端侧 SVS 引擎（`TympSvsPlugin` + `onnxruntime-android 1.32.0` + `SnakeYAML 2.3`）**：声库直接部署并存储在手机本地私有目录（`filesDir/svs/`），支持在离线、混合、直连任意模式下自由下载预置声库（内置 `hf-mirror.com` 自动回退与 HTTP `307/308` 重定向支持）、粘贴自定义 HTTPS `.zip` 直链下载、调用 Android 原生 SAF 文件选择器流式导入任意本地 OpenUtau DiffSinger `.zip`（支持 UTF-8 / GB18030 / Shift_JIS 文件名、Zip-Slip 拦截与 `StatFs` 空间校验）、取消下载、清空本地 WAV 缓存、90 秒空闲自动卸载与系统低内存回调释放模型；安装完成后**飞行模式亦可 100% 离线神经试唱**。
+  - **浏览器 / PWA 端侧 OPFS + 懒加载 Web ONNX**：新增 [webSvsEngine.ts](frontend/src/svs/webSvsEngine.ts)、[opfsVoicebankStore.ts](frontend/src/svs/opfsVoicebankStore.ts) 与 [svsOnnx.worker.ts](frontend/src/svs/svsOnnx.worker.ts)（自研零依赖 ONNX Protobuf 头解析精确还原输入张量维度与类型），将声库与 WAV 缓存存储在浏览器本地 OPFS 并按需懒加载 `/ort-wasm/`（不阻塞首屏、不进入 SW 预缓存、自动从 Android APK 剔除）。
+  - **跨端共享 43.7 KB 紧凑汉字拼音词典**：新增 [gen_hanzi_pinyin_bin.py](scripts/gen_hanzi_pinyin_bin.py) 与 [hanzi_pinyin.bin](frontend/public/svs/hanzi_pinyin.bin)（覆盖 `U+4E00..U+9FFF` 全部 20,924 个映射汉字），Android Java 与 Web/PWA 零依赖 O(1) 离线查表并完整支持 `字[读音]` 覆盖。
+  - **桌面端对齐与无头服务端精简**：桌面端本地 SVS 同步新增镜像回退、自定义链接下载、取消下载与手动释放进程接口；无头 `tymp-server` 默认不再启用服务端 SVS（显式配置 `--svs-dir` 仍向后兼容），节省云端内存与磁盘。
+  - **播放体验优化**：[VocalSynthModal.tsx](frontend/src/components/VocalSynthModal.tsx) 全面解禁离线/普通用户操作并新增「预渲染当前乐谱人声」「释放内存」「链接下载」「取消下载」与可用空间显示；[AudioEngine.ts](frontend/src/audio/AudioEngine.ts) 改为顺序代际可取消乐句渲染队列，停止/拖动光标立即丢弃过期乐句省电省算力；Android / iOS `versionCode` 升级至 `17`（默认 `arm64-v8a` 精简发版）。
+
 ### v1.5.3（2026-12-17）
 
 - **修复 C99 核心与 WASM 作品标题/多作品切分回归**：
