@@ -978,8 +978,9 @@ describe('Round-2 cross-layer review regressions (#1-#3, #5-#8, #13-#16)', () =>
     expect(plainOnlyRes).toEqual({ kind: 'bundle', bundle, includeAux: false });
   });
 
-  it('pre-seeds default headless server http://154.8.155.71:27865 and defaults APK to hybrid mode', () => {
-    expect(DEFAULT_SERVER_URL).toBe('http://154.8.155.71:27865');
+  it('pre-seeds default HTTPS server https://xingxu-fz.fun and defaults APK to hybrid mode', () => {
+    expect(DEFAULT_SERVER_URL).toBe('https://xingxu-fz.fun');
+    expect(normalizeServerUrl('xingxu-fz.fun')).toBe('https://xingxu-fz.fun');
     expect(normalizeServerUrl('154.8.155.71:27865')).toBe('http://154.8.155.71:27865');
     expect(normalizeServerUrl('music.example.com:27865')).toBe('https://music.example.com:27865');
 
@@ -992,14 +993,14 @@ describe('Round-2 cross-layer review regressions (#1-#3, #5-#8, #13-#16)', () =>
     const nativeCfg = loadEngineSettings();
     expect(nativeCfg.mode).toBe('hybrid');
     expect(nativeCfg.activeServerId).toBe(DEFAULT_SERVER_PROFILE_ID);
-    expect(nativeCfg.profiles[0]?.url).toBe('http://154.8.155.71:27865');
+    expect(nativeCfg.profiles[0]?.url).toBe('https://xingxu-fz.fun');
 
     // Fresh hosted Web/PWA -> preserves same-origin (activeServerId=null) while exposing preset node
     vi.stubGlobal('window', { location: { protocol: 'https:' } });
     const webCfg = loadEngineSettings();
     expect(webCfg.mode).toBe('remote');
     expect(webCfg.activeServerId).toBeNull();
-    expect(webCfg.profiles.some((p) => p.url === 'http://154.8.155.71:27865')).toBe(true);
+    expect(webCfg.profiles.some((p) => p.url === 'https://xingxu-fz.fun')).toBe(true);
   });
 
   it('isolates offline sync scope by username on the same server and supports register/login/redeemInviteCode', async () => {

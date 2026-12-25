@@ -17,7 +17,8 @@ import {
 } from 'lucide-react';
 import { svsApi } from '../api/client';
 import { audioEngine } from '../audio/AudioEngine';
-import type { SvsInstallProgress, SvsStatus } from '../api/types';
+import type { SvsExpressionParams, SvsInstallProgress, SvsLanguage, SvsStatus } from '../api/types';
+import { SVS_LANGUAGE_OPTIONS } from '../svs/multiLangPhonemizer';
 import { useStudioStore } from '../store/studioStore';
 
 function formatBytes(n: number): string {
@@ -38,6 +39,7 @@ export const VocalSynthModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
   const meta = useStudioStore((s) => s.meta);
   const caretLine = useStudioStore((s) => s.caret.line);
   const updateVoiceVocalConfig = useStudioStore((s) => s.updateVoiceVocalConfig);
+  const updateVocalExpression = useStudioStore((s) => s.updateVocalExpression);
   const showToast = useStudioStore((s) => s.showToast);
   const activeWorkIdx =
     ast?.voices?.find((v) => v.line === caretLine)?.workIdx ??
@@ -496,6 +498,7 @@ export const VocalSynthModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
                 const key = String(v.index);
                 const eng = meta.vocalEngineByVoice?.[key] ?? 'instrument';
                 const singer = meta.vocalSingerByVoice?.[key] ?? (installedVbs[0]?.id ?? status?.voicebanks?.[0]?.id ?? '');
+                const vLang: SvsLanguage = meta.vocalLangByVoice?.[key] ?? 'auto';
                 const vLabel = v.isMelody ? '主唱 Melody' : v.isHarmony ? `和声 ${v.id}` : v.nameZh || v.id;
                 return (
                   <div
@@ -513,7 +516,7 @@ export const VocalSynthModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
                     }}
                   >
                     <span style={{ fontSize: 12, fontWeight: 600 }}>{vLabel} (L{v.line})</span>
-                    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                       <select
                         value={eng}
                         style={{ height: 26, fontSize: 11.5 }}
@@ -521,7 +524,8 @@ export const VocalSynthModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
                           updateVoiceVocalConfig(
                             v.index,
                             e.target.value as 'instrument' | 'diffsinger' | 'formant',
-                            singer
+                            singer,
+                            vLang
                           )
                         }
                       >
@@ -529,11 +533,27 @@ export const VocalSynthModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
                         <option value="formant">离线人声 (Formant · 零下载)</option>
                         <option value="diffsinger">DiffSinger 神经人声（本机离线）</option>
                       </select>
+                      {eng !== 'instrument' && (
+                        <select
+                          value={vLang}
+                          style={{ height: 26, fontSize: 11.5 }}
+                          title="切换该声部演唱语种（支持中文普通话/粤语/日语/英语/韩语/自动识别）"
+                          onChange={(e) =>
+                            updateVoiceVocalConfig(v.index, eng, singer, e.target.value as SvsLanguage)
+                          }
+                        >
+                          {SVS_LANGUAGE_OPTIONS.map((opt) => (
+                            <option key={opt.code} value={opt.code}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      )}
                       {eng === 'diffsinger' && (
                         <select
                           value={singer}
                           style={{ height: 26, fontSize: 11.5 }}
-                          onChange={(e) => updateVoiceVocalConfig(v.index, 'diffsinger', e.target.value)}
+                          onChange={(e) => updateVoiceVocalConfig(v.index, 'diffsinger', e.target.value, vLang)}
                         >
                           {(status?.voicebanks ?? []).map((vb) => (
                             <option key={vb.id} value={vb.id}>
@@ -546,6 +566,70 @@ export const VocalSynthModal: React.FC<{ onClose: () => void }> = ({ onClose }) 
                   </div>
                 );
               })}
+
+              {/* Global Expressiveness Controls (Breathiness, Tension, Gender, Velocity, Vibrato, AP Breath) */}
+              {(() => {
+                const ex: SvsExpressionParams = meta.vocalExpression ?? {};
+                const setEx = (patch: Partial<SvsExpressionParams>) => updateVocalExpression(patch);
+                return (
+                  <div
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: 7,
+                      background: 'var(--bg-panel-alt)',
+                      border: '1px solid var(--border-subtle)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 6,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 11.5 }}>
+                      <strong>歌声表现力微调（实时生效于 DiffSinger / 共振峰与离线混音）</strong>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11 }}>
+                          <input
+                            type="checkbox"
+                            checked={ex.autoBreath !== false}
+                            onChange={(e) => setEx({ autoBreath: e.target.checked })}
+                          />
+                          乐句自动换气 (AP)
+                        </label>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost-border"
+                          onClick={() =>
+                            setEx({ breathiness: 0, tension: 0, gender: 0, velocity: 1, vibratoDepth: 1, autoBreath: true })
+                          }
+                        >
+                          重置
+                        </button>
+                      </div>
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: 8, fontSize: 11 }}>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                        <span>气声 Breathiness ({Math.round((ex.breathiness ?? 0) * 100)}%)</span>
+                        <input type="range" min={-1} max={1} step={0.05} value={ex.breathiness ?? 0} onChange={(e) => setEx({ breathiness: parseFloat(e.target.value) })} />
+                      </label>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                        <span>张力 Tension ({Math.round((ex.tension ?? 0) * 100)}%)</span>
+                        <input type="range" min={-1} max={1} step={0.05} value={ex.tension ?? 0} onChange={(e) => setEx({ tension: parseFloat(e.target.value) })} />
+                      </label>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                        <span>性别音色 Gender ({Math.round((ex.gender ?? 0) * 100)}%)</span>
+                        <input type="range" min={-1} max={1} step={0.05} value={ex.gender ?? 0} onChange={(e) => setEx({ gender: parseFloat(e.target.value) })} />
+                      </label>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                        <span>咬字速度 Velocity ({(ex.velocity ?? 1).toFixed(2)}×)</span>
+                        <input type="range" min={0.5} max={1.5} step={0.05} value={ex.velocity ?? 1} onChange={(e) => setEx({ velocity: parseFloat(e.target.value) })} />
+                      </label>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                        <span>颤音幅度 Vibrato ({Math.round((ex.vibratoDepth ?? 1) * 100)}%)</span>
+                        <input type="range" min={0} max={2} step={0.1} value={ex.vibratoDepth ?? 1} onChange={(e) => setEx({ vibratoDepth: parseFloat(e.target.value) })} />
+                      </label>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           )}
 

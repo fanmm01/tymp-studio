@@ -1,11 +1,13 @@
 package studio.tymp.mobile;
 
+import android.content.pm.PackageInfo;
 import android.content.res.Configuration;
 import android.os.Bundle;
 import android.view.View;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import androidx.annotation.NonNull;
+import androidx.core.content.pm.PackageInfoCompat;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
@@ -14,6 +16,16 @@ import com.getcapacitor.BridgeActivity;
 public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        // Wave 6 Web OTA Watchdog: runs BEFORE Capacitor Bridge initializes WebView so any
+        // crash-looping OTA bundle (>= 2 unconfirmed launches) or stale OTA after APK upgrade
+        // is rolled back to immutable built-in assets/public synchronously.
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            long verCode = PackageInfoCompat.getLongVersionCode(pi);
+            WebOtaManager.checkWatchdogBeforeBridgeInit(this, verCode);
+        } catch (Exception ignored) {
+        }
+
         registerPlugin(TympFileBridgePlugin.class);
         registerPlugin(TympSecureStoragePlugin.class);
         registerPlugin(TympSystemBarsPlugin.class);

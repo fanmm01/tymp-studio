@@ -575,7 +575,7 @@ func main() {
 			fmt.Println("  (Password auth active: password is NOT embedded in URI; enter it inside the app.)")
 		}
 		if opts.tlsCert == "" && !strings.HasPrefix(strings.ToLower(targets[0]), "https://") {
-			fmt.Println("  (Note: Release Android APK enforces HTTPS except whitelisted default host 154.8.155.71; use Caddy/Tailscale or --tls-cert/--tls-key for other public hosts.)")
+			fmt.Println("  (Note: Release Android APK enforces HTTPS via https://xingxu-fz.fun; use Caddy/Tailscale or --tls-cert/--tls-key for public hosts.)")
 		}
 		fmt.Println("---------------------------------------------------------------------")
 	}

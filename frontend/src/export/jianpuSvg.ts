@@ -12,6 +12,61 @@ export interface JianpuOptions {
   measuresPerRow?: number;
   showChords?: boolean;
   showLyrics?: boolean;
+  showFretboards?: boolean;
+}
+
+const GUITAR_FRETBOARDS: Record<string, number[]> = {
+  C: [-1, 3, 2, 0, 1, 0],
+  G: [3, 2, 0, 0, 0, 3],
+  D: [-1, -1, 0, 2, 3, 2],
+  A: [-1, 0, 2, 2, 2, 0],
+  E: [0, 2, 2, 1, 0, 0],
+  F: [1, 3, 3, 2, 1, 1],
+  Am: [-1, 0, 2, 2, 1, 0],
+  Em: [0, 2, 2, 0, 0, 0],
+  Dm: [-1, -1, 0, 2, 3, 1],
+  Bm: [-1, 2, 4, 4, 3, 2],
+  G7: [3, 2, 0, 0, 0, 1],
+  C7: [-1, 3, 2, 3, 1, 0],
+  D7: [-1, -1, 0, 2, 1, 2],
+  A7: [-1, 0, 2, 0, 2, 0],
+  E7: [0, 2, 0, 1, 0, 0],
+};
+
+function renderMiniFretboard(raw: string, x: number, y: number): string {
+  const key = raw.trim().replace(/\/[#b]?[A-G][#b]?$/, '');
+  const frets = GUITAR_FRETBOARDS[key];
+  if (!frets) return '';
+  const w = 18;
+  const h = 16;
+  const sx = w / 5;
+  const sy = h / 4;
+  const out: string[] = [
+    `<g class="jp-fret" transform="translate(${x.toFixed(1)},${y.toFixed(1)})">`,
+    `<line x1="0" y1="0" x2="${w}" y2="0" stroke="#111827" stroke-width="1.4"/>`,
+  ];
+  for (let s = 0; s < 6; s++) {
+    const lx = (s * sx).toFixed(1);
+    out.push(`<line x1="${lx}" y1="0" x2="${lx}" y2="${h}" stroke="#6b7280" stroke-width="0.6"/>`);
+  }
+  for (let f = 1; f <= 4; f++) {
+    const ly = (f * sy).toFixed(1);
+    out.push(`<line x1="0" y1="${ly}" x2="${w}" y2="${ly}" stroke="#9ca3af" stroke-width="0.5"/>`);
+  }
+  for (let s = 0; s < 6; s++) {
+    const fr = frets[s];
+    const cx = (s * sx).toFixed(1);
+    if (fr < 0) {
+      out.push(`<text x="${cx}" y="-1.5" text-anchor="middle" font-size="4.5" fill="#6b7280">x</text>`);
+    } else if (fr === 0) {
+      out.push(`<circle cx="${cx}" cy="-2.5" r="1.1" fill="none" stroke="#374151" stroke-width="0.6"/>`);
+    } else if (fr <= 4) {
+      const cy = ((fr - 0.5) * sy).toFixed(1);
+      out.push(`<circle cx="${cx}" cy="${cy}" r="1.4" fill="#111827"/>`);
+    }
+  }
+  out.push('</g>');
+  return out.join('');
 }
 
 export interface JianpuResult {
@@ -87,6 +142,7 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
   const mpr = opts.measuresPerRow && opts.measuresPerRow > 0 ? opts.measuresPerRow : 4;
   const showChords = opts.showChords !== false;
   const showLyrics = opts.showLyrics !== false;
+  const showFretboards = Boolean(opts.showFretboards);
 
   const w =
     workIdx >= 0 && workIdx < (doc.works?.length ?? 0)
@@ -187,7 +243,7 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
   const labelW = 58.0;
   const hasAnyRuby = showLyrics && voices.some((v) => (v.notes ?? []).some((n) => Boolean(n.lyricRuby)));
   const staffH = hasAnyRuby ? 66.0 : 56.0;
-  const chordRowH = 18.0;
+  const chordRowH = showFretboards ? 42.0 : 18.0;
   const sysGap = 26.0;
 
   const contentW = pageW - marginL - marginR - labelW;
@@ -202,7 +258,7 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
     pageNo++;
     parts = [
       `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${pageW.toFixed(0)} ${pageH.toFixed(0)}" width="210mm" height="297mm" style="background:#ffffff;font-family:'Noto Sans SC','Microsoft YaHei','PingFang SC',sans-serif">`,
-      `<defs><style>.jp-num{font-family:'JetBrains Mono','Consolas','Noto Sans SC',monospace;font-weight:600;fill:#111827}.jp-lyr{font-size:11px;fill:#1f2937}.jp-ruby{font-size:7.5px;fill:#4b5563;font-family:'Inter','Segoe UI',sans-serif}.jp-orn{font-size:9px;font-weight:700;font-style:italic;fill:#1f2937}.jp-chd{font-family:'Inter','Segoe UI',sans-serif;font-size:10.5px;font-weight:700;fill:#374151}.jp-meta{font-size:12px;fill:#374151}.jp-bar{stroke:#111827;stroke-width:1.1}.jp-ul{stroke:#111827;stroke-width:1.15;stroke-linecap:square}.jp-tie{fill:none;stroke:#111827;stroke-width:1}</style></defs>`,
+      `<defs><style>.jp-num{font-family:'JetBrains Mono','Consolas','Noto Sans SC',monospace;font-weight:600;fill:#111827}.jp-note{cursor:pointer}.jp-note:hover .jp-num{fill:#2563eb}.jp-note.jp-active .jp-num,.jp-note.jp-active circle,.jp-note.jp-active .jp-lyr{fill:#4f46e5 !important;font-weight:700}.jp-lyr{font-size:11px;fill:#1f2937}.jp-ruby{font-size:7.5px;fill:#4b5563;font-family:'Inter','Segoe UI',sans-serif}.jp-orn{font-size:9px;font-weight:700;font-style:italic;fill:#1f2937}.jp-chd{font-family:'Inter','Segoe UI',sans-serif;font-size:10.5px;font-weight:700;fill:#374151}.jp-meta{font-size:12px;fill:#374151}.jp-bar{stroke:#111827;stroke-width:1.1}.jp-ul{stroke:#111827;stroke-width:1.15;stroke-linecap:square}.jp-tie{fill:none;stroke:#111827;stroke-width:1}</style></defs>`,
     ];
     if (pageNo === 1) {
       parts.push(`<text x="${f1(pageW / 2)}" y="72" text-anchor="middle" font-size="24" font-weight="700" fill="#111827">${escXML(w.title || 'Untitled')}</text>`);
@@ -312,7 +368,7 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
     const sysX = marginL + labelW;
     const sysW = colW * nColsInSys;
 
-    parts.push(`<text x="${f1(sysX + 2)}" y="${f1(y + 9)}" font-size="9.5" fill="#6b7280">${mStart + 1}</text>`);
+    parts.push(`<text x="${f1(sysX - 8)}" y="${f1(y + 13)}" text-anchor="end" font-size="9.5" fill="#6b7280">${mStart + 1}</text>`);
 
     let staffBaseY = y + 12;
     if (showChords) {
@@ -320,6 +376,10 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
         if (ch.work !== workIdx || ch.isNone || ch.col < cLo || ch.col >= cHi) continue;
         const cx = sysX + (ch.col - cLo) * colW + 4;
         parts.push(`<text x="${f1(cx)}" y="${f1(y + 13)}" class="jp-chd">${escXML(ch.raw)}</text>`);
+        if (showFretboards) {
+          const fb = renderMiniFretboard(ch.raw, cx, y + 21);
+          if (fb) parts.push(fb);
+        }
       }
       staffBaseY += chordRowH;
     }
@@ -401,6 +461,8 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
           }
         }
 
+        const srcColAttr = typeof nt.srcCol === 'number' && nt.srcCol >= 0 ? nt.srcCol : nt.col;
+        parts.push(`<g class="jp-note" data-line="${v.line}" data-col="${nt.col}" data-end-col="${nt.col + Math.max(1, nt.dur)}" data-src-col="${srcColAttr}" data-voice="${v.index}">`);
         if (accStr !== '') {
           const accOff = isFracGrp ? 6.2 : 7.6;
           parts.push(`<text x="${f1(nx - accOff)}" y="${f1(noteY - 6.2)}" text-anchor="middle" font-size="8" fill="#111827">${accStr}</text>`);
@@ -530,6 +592,7 @@ export function renderJianpuSVG(doc: AstResponse, opts: JianpuOptions = {}): Jia
             parts.push(`<text x="${f1(nx)}" y="${f1(lyrY)}" text-anchor="middle" class="jp-lyr">${escXML(lyr)}</text>`);
           }
         }
+        parts.push('</g>');
       }
 
       for (const gid of tupletOrder) {

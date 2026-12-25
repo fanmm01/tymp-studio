@@ -13,10 +13,13 @@ import {
 } from '../platform/appUpdater';
 import {
   hasNativeApkUpdater,
+  hasNativeWebOtaUpdater,
   nativeCancelApkDownload,
+  nativeDownloadAndApplyWebBundle,
   nativeDownloadAndInstallApk,
   nativeInstallDownloadedApk,
   nativeOpenInstallPermissionSettings,
+  nativeRollbackWebBundle,
   openExternalHttpsUrl,
   subscribeApkDownloadProgress,
   subscribeCapacitorAppStateChange,
@@ -80,6 +83,13 @@ export const CrashRecoveryPanel: React.FC<CrashRecoveryPanelProps> = ({ error, o
   const nativeUpdater = (() => {
     try {
       return hasNativeApkUpdater();
+    } catch {
+      return false;
+    }
+  })();
+  const nativeWebOta = (() => {
+    try {
+      return hasNativeWebOtaUpdater();
     } catch {
       return false;
     }
@@ -347,6 +357,22 @@ export const CrashRecoveryPanel: React.FC<CrashRecoveryPanelProps> = ({ error, o
             >
               {checking ? '检测中…' : '检查更新'}
             </button>
+            {nativeWebOta && (
+              <button
+                type="button"
+                className="btn btn-ghost-border"
+                disabled={downloading}
+                onClick={() => {
+                  setStatusNote('正在恢复 APK 内置前端包并重载…');
+                  void nativeRollbackWebBundle().catch((e) =>
+                    setDownloadErr(e instanceof Error ? e.message : String(e))
+                  );
+                }}
+                style={{ height: 30, padding: '0 10px', fontSize: 12, borderRadius: 6 }}
+              >
+                恢复内置前端包
+              </button>
+            )}
           </div>
         </div>
 
@@ -404,6 +430,37 @@ export const CrashRecoveryPanel: React.FC<CrashRecoveryPanelProps> = ({ error, o
               </pre>
             )}
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+              {nativeWebOta &&
+                result.webBundle?.url &&
+                result.webBundle.sha256 &&
+                (!result.webBundle.minNativeVersionCode ||
+                  (result.currentVersionCode ?? 0) >= result.webBundle.minNativeVersionCode) && (
+                <button
+                  type="button"
+                  className="btn btn-success"
+                  disabled={downloading}
+                  onClick={async () => {
+                    setDownloading(true);
+                    setDownloadErr('');
+                    setStatusNote('正在拉取前端热修复包并校验 SHA-256…');
+                    try {
+                      await nativeDownloadAndApplyWebBundle({
+                        url: result.webBundle!.url,
+                        version: result.webBundle!.version,
+                        expectedSha256: result.webBundle!.sha256,
+                        minNativeVersionCode: result.webBundle!.minNativeVersionCode,
+                      });
+                    } catch (ex) {
+                      setDownloadErr(friendlyDownloadError(ex instanceof Error ? ex.message : String(ex)));
+                    } finally {
+                      setDownloading(false);
+                    }
+                  }}
+                  style={{ height: 34, padding: '0 14px', fontSize: 13, borderRadius: 6 }}
+                >
+                  ⚡ 拉取前端热修复 {result.webBundle.size ? `(${formatBytesCompact(result.webBundle.size)})` : '(~1.5 MB)'}
+                </button>
+              )}
               {nativeUpdater && result.apkUrl ? (
                 <>
                   <button

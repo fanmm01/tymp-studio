@@ -26,9 +26,11 @@ import (
 )
 
 const (
-	DefaultServerHost = "154.8.155.71"
+	DefaultServerHost = "xingxu-fz.fun"
+	LegacyServerHost  = "154.8.155.71"
 	DefaultServerPort = 27865
-	DefaultServerURL  = "http://154.8.155.71:27865"
+	DefaultServerURL  = "https://xingxu-fz.fun"
+	LegacyServerURL   = "http://154.8.155.71:27865"
 	SyncIndexFilename = ".tymp-cloud-sync.json"
 	maxSyncFileBytes  = 64 << 20
 )
@@ -50,7 +52,7 @@ type AuthOptions struct {
 var rePrivateHost = regexp.MustCompile(`^(localhost|127\.|10\.|192\.168\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|172\.(1[6-9]|2\d|3[01])\.)`)
 
 // NormalizeServerURL normalizes user-entered URLs, defaulting bare localhost/private LAN IPs
-// and the default headless host (154.8.155.71) to http:// and other public hosts to https://.
+// and the legacy direct-IP host (154.8.155.71) to http:// and public domains (including xingxu-fz.fun) to https://.
 func NormalizeServerURL(raw string) string {
 	u := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if u == "" {
@@ -60,7 +62,7 @@ func NormalizeServerURL(raw string) string {
 	if !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") {
 		hostPort := strings.SplitN(low, "/", 2)[0]
 		hostOnly := strings.SplitN(hostPort, ":", 2)[0]
-		if hostOnly == DefaultServerHost || rePrivateHost.MatchString(hostOnly) {
+		if hostOnly == LegacyServerHost || rePrivateHost.MatchString(hostOnly) {
 			u = "http://" + u
 		} else {
 			u = "https://" + u
@@ -362,6 +364,14 @@ func (m *Manager) loadConfig() {
 		c.ServerURL = DefaultServerURL
 	} else {
 		c.ServerURL = NormalizeServerURL(c.ServerURL)
+		if strings.EqualFold(c.ServerURL, LegacyServerURL) {
+			c.ServerURL = DefaultServerURL
+			m.mu.Lock()
+			m.cfg = c
+			_ = m.saveConfigLocked()
+			m.mu.Unlock()
+			return
+		}
 	}
 	m.mu.Lock()
 	m.cfg = c
@@ -426,6 +436,37 @@ func loadIndex(wsRoot string) *indexFile {
 	}
 	if idx.Conflicts == nil {
 		idx.Conflicts = make(map[string][]ConflictInfo)
+	}
+	// Transparently carry over legacy direct-IP default scope baselines to the ICP-filed HTTPS domain.
+	legacyPrefix := strings.ToLower(LegacyServerURL)
+	newPrefix := strings.ToLower(DefaultServerURL)
+	for k, recs := range idx.Scopes {
+		if k == legacyPrefix || strings.HasPrefix(k, legacyPrefix+"|") {
+			migratedKey := newPrefix + strings.TrimPrefix(k, legacyPrefix)
+			if _, exists := idx.Scopes[migratedKey]; !exists && len(recs) > 0 {
+				cp := make(map[string]*SyncRecord, len(recs))
+				for p, r := range recs {
+					if r != nil {
+						rc := *r
+						cp[p] = &rc
+					}
+				}
+				idx.Scopes[migratedKey] = cp
+			}
+		}
+	}
+	for k, list := range idx.Conflicts {
+		if k == legacyPrefix || strings.HasPrefix(k, legacyPrefix+"|") {
+			migratedKey := newPrefix + strings.TrimPrefix(k, legacyPrefix)
+			if _, exists := idx.Conflicts[migratedKey]; !exists && len(list) > 0 {
+				cp := make([]ConflictInfo, len(list))
+				for i, ci := range list {
+					ci.ScopeKey = migratedKey
+					cp[i] = ci
+				}
+				idx.Conflicts[migratedKey] = cp
+			}
+		}
 	}
 	idx.Version = 1
 	return idx

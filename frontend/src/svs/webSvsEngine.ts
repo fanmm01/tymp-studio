@@ -2,7 +2,13 @@
  * High-level Web / PWA / iOS client-side SVS controller backed by OPFS + lazy Web Worker ONNX.
  * Zero remote server requests; works identically in Offline, Hybrid, and Remote Direct modes.
  */
-import type { SvsInstallProgress, SvsPhraseNote, SvsStatus, SvsVoicebankInfo } from '../api/types';
+import type {
+  SvsExpressionParams,
+  SvsInstallProgress,
+  SvsPhraseNote,
+  SvsStatus,
+  SvsVoicebankInfo,
+} from '../api/types';
 import {
   curatedSvsPresets,
   MAX_ZIP_EXTRACT_BYTES,
@@ -34,6 +40,7 @@ let workerSeq = 0;
 let loadedWorkerKey = '';
 let renderChain: Promise<unknown> = Promise.resolve();
 let hanziBinCache: ArrayBuffer | null = null;
+let jyutpingBinCache: ArrayBuffer | null = null;
 
 function emitProgress(p: SvsInstallProgress): void {
   currentProgress = p;
@@ -43,6 +50,11 @@ function emitProgress(p: SvsInstallProgress): void {
 function getWorker(): Worker {
   if (!worker) {
     worker = new Worker(new URL('./svsOnnx.worker.ts', import.meta.url), { type: 'module' });
+    worker.addEventListener('message', (ev: MessageEvent<{ cmd?: string }>) => {
+      if (ev.data?.cmd === 'unloaded') {
+        loadedWorkerKey = '';
+      }
+    });
   }
   return worker;
 }
@@ -69,8 +81,17 @@ function callWorker<T>(payload: Record<string, unknown>, transfer: Transferable[
   });
 }
 
-async function computeCacheKey(vbId: string, stamp: string, lang: string, notes: SvsPhraseNote[]): Promise<string> {
-  const raw = `v154|${vbId}|${stamp}|${lang}|${notes.map((n) => `${n.midi},${Math.round(n.startSec * 1000)},${Math.round(n.durSec * 1000)},${n.lyric},${n.ruby || ''}`).join(';')}`;
+async function computeCacheKey(
+  vbId: string,
+  stamp: string,
+  lang: string,
+  notes: SvsPhraseNote[],
+  expression?: SvsExpressionParams
+): Promise<string> {
+  const exprSig = expression
+    ? `${expression.breathiness ?? 0},${expression.tension ?? 0},${expression.gender ?? 0},${expression.velocity ?? 1},${expression.vibratoDepth ?? 1},${expression.autoBreath !== false ? 1 : 0}`
+    : 'def';
+  const raw = `v160|${vbId}|${stamp}|${lang}|${exprSig}|${notes.map((n) => `${n.midi},${Math.round(n.startSec * 1000)},${Math.round(n.durSec * 1000)},${n.lyric},${n.ruby || ''},${n.velocity ?? 88},${n.isGliss ? 1 : 0},${n.breathBefore ? 1 : 0}`).join(';')}`;
   const bytes = new TextEncoder().encode(raw);
   if (typeof crypto !== 'undefined' && crypto.subtle?.digest) {
     const dig = await crypto.subtle.digest('SHA-256', bytes);
@@ -382,6 +403,7 @@ export const webSvsEngine = {
     voicebankId: string;
     lang?: string;
     notes: SvsPhraseNote[];
+    expression?: SvsExpressionParams;
   }): Promise<{ wav: ArrayBuffer; cacheHit: boolean; singer: string }> {
     const task = renderChain.then(async () => {
       validateSvsNotes(req.notes);
@@ -394,9 +416,9 @@ export const webSvsEngine = {
       if (!target.ready) {
         throw new Error(`声库 ${target.name} 未就绪：${target.missingReason || '缺少模型文件'}`);
       }
-      const lang = (req.lang || 'mandarin').trim().toLowerCase();
+      const lang = (req.lang || 'auto').trim().toLowerCase();
       const stamp = `${target.installedAt || ''}|${target.sizeBytes || 0}`;
-      const cacheKey = await computeCacheKey(target.id, stamp, lang, req.notes);
+      const cacheKey = await computeCacheKey(target.id, stamp, lang, req.notes, req.expression);
       const cached = await readOpfsCachedWav(cacheKey);
       if (cached) {
         return { wav: cached, cacheHit: true, singer: target.name };
@@ -408,10 +430,8 @@ export const webSvsEngine = {
       if (!ins.ready) throw new Error(`声库 ${target.name} 缺少模型：${ins.missingReason}`);
 
       const vbKey = `${target.id}|${stamp}`;
-      const needAssets = loadedWorkerKey !== vbKey;
-      let assets: Record<string, unknown> | undefined;
-      const transfer: Transferable[] = [];
-      if (needAssets) {
+      const buildAssetsPayload = async () => {
+        const transfer: Transferable[] = [];
         const acBytes = await readOpfsBytes(dir, ins.acousticRel);
         const vocBytes = await readOpfsBytes(dir, ins.vocoderRel);
         if (!acBytes || !vocBytes) throw new Error('无法从 OPFS 读取 ONNX 模型权重');
@@ -422,6 +442,18 @@ export const webSvsEngine = {
         const acAb: ArrayBuffer = acCopy.buffer;
         const vocAb: ArrayBuffer = vocCopy.buffer;
         transfer.push(acAb, vocAb);
+
+        const loadOptOnnx = async (rel: string): Promise<ArrayBuffer | null> => {
+          if (!rel) return null;
+          const b = await readOpfsBytes(dir, rel);
+          if (!b) return null;
+          const cp = new Uint8Array(b.byteLength);
+          cp.set(b);
+          transfer.push(cp.buffer);
+          return cp.buffer;
+        };
+        // Skip unused dur/pitch models to avoid wasting WASM heap
+        const varianceAb = await loadOptOnnx(ins.varianceRel);
 
         const dec = new TextDecoder('utf-8');
         const phBytes = ins.phonemesRel ? await readOpfsBytes(dir, ins.phonemesRel) : null;
@@ -453,12 +485,25 @@ export const webSvsEngine = {
             /* ignore */
           }
         }
+        if (!jyutpingBinCache) {
+          try {
+            const jr = await fetch('/svs/hanzi_jyutping.bin');
+            if (jr.ok) jyutpingBinCache = await jr.arrayBuffer();
+          } catch {
+            /* ignore */
+          }
+        }
         const hanziCopy = hanziBinCache ? hanziBinCache.slice(0) : null;
         if (hanziCopy) transfer.push(hanziCopy);
+        const jyutpingCopy = jyutpingBinCache ? jyutpingBinCache.slice(0) : null;
+        if (jyutpingCopy) transfer.push(jyutpingCopy);
 
-        assets = {
+        const assets: Record<string, unknown> = {
           acousticBytes: acAb,
           vocoderBytes: vocAb,
+          durBytes: null,
+          pitchBytes: null,
+          varianceBytes: varianceAb,
           phonemesText: phBytes ? dec.decode(phBytes) : '',
           phonemesIsJson: ins.phonemesRel.toLowerCase().endsWith('.json'),
           languagesText: langBytes ? dec.decode(langBytes) : '',
@@ -466,26 +511,46 @@ export const webSvsEngine = {
           dictTxts,
           spkEmbBytes,
           hanziBin: hanziCopy,
+          jyutpingBin: jyutpingCopy,
         };
-      }
+        return { assets, transfer };
+      };
 
-      const res = await callWorker<{ wav: ArrayBuffer }>(
-        {
-          cmd: 'render',
-          vbKey,
-          lang,
-          notes: req.notes,
-          meta: {
-            sampleRate: ins.sampleRate,
-            hopSize: ins.hopSize,
-            acousticMelBase: ins.acousticMelBase,
-            vocoderMelBase: ins.vocoderMelBase,
-            maxDepth: ins.maxDepth,
+      const dispatchRender = async (withAssets: boolean) => {
+        const pack = withAssets ? await buildAssetsPayload() : { assets: undefined, transfer: [] as Transferable[] };
+        return callWorker<{ wav: ArrayBuffer }>(
+          {
+            cmd: 'render',
+            vbKey,
+            lang,
+            notes: req.notes,
+            expression: req.expression,
+            meta: {
+              sampleRate: ins.sampleRate,
+              hopSize: ins.hopSize,
+              acousticMelBase: ins.acousticMelBase,
+              vocoderMelBase: ins.vocoderMelBase,
+              maxDepth: ins.maxDepth,
+            },
+            assets: pack.assets,
           },
-          assets,
-        },
-        transfer
-      );
+          pack.transfer
+        );
+      };
+
+      let res: { wav: ArrayBuffer };
+      const needAssets = loadedWorkerKey !== vbKey;
+      try {
+        res = await dispatchRender(needAssets);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!needAssets && msg.includes('WORKER_NEED_ASSETS')) {
+          loadedWorkerKey = '';
+          res = await dispatchRender(true);
+        } else {
+          throw err;
+        }
+      }
       loadedWorkerKey = vbKey;
       await writeOpfsCachedWav(cacheKey, res.wav);
       return { wav: res.wav, cacheHit: false, singer: target.name };

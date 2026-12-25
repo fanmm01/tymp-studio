@@ -651,7 +651,7 @@ func (s *Store) ListSnapshots(rel string) ([]SnapshotInfo, error) {
 	return out, nil
 }
 
-func (s *Store) RestoreSnapshot(rel, snapID string) (string, error) {
+func (s *Store) ReadSnapshot(rel, snapID string) (string, error) {
 	if _, err := s.SafeFilePath(rel); err != nil {
 		return "", err
 	}
@@ -662,18 +662,50 @@ func (s *Store) RestoreSnapshot(rel, snapID string) (string, error) {
 	if !ok {
 		return "", ErrNotFound
 	}
-	snapPath := filepath.Join(dir, snapID)
-	data, err := os.ReadFile(snapPath)
+	realDir, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "", ErrNotFound
 		}
 		return "", err
 	}
-	if _, err := s.AtomicWrite(rel, string(data), true, "pre-restore"); err != nil {
+	snapPath := filepath.Join(realDir, snapID)
+	realSnap, err := filepath.EvalSymlinks(snapPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", ErrNotFound
+		}
+		return "", err
+	}
+	if filepath.Dir(realSnap) != realDir {
+		return "", ErrPathEscape
+	}
+	fi, err := os.Stat(realSnap)
+	if err != nil {
+		return "", err
+	}
+	if fi.Size() > 32<<20 {
+		return "", errors.New("snapshot exceeds 32 MiB limit")
+	}
+	data, err := os.ReadFile(realSnap)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", ErrNotFound
+		}
 		return "", err
 	}
 	return string(data), nil
+}
+
+func (s *Store) RestoreSnapshot(rel, snapID string) (string, error) {
+	content, err := s.ReadSnapshot(rel, snapID)
+	if err != nil {
+		return "", err
+	}
+	if _, err := s.AtomicWrite(rel, content, true, "pre-restore"); err != nil {
+		return "", err
+	}
+	return content, nil
 }
 
 func (s *Store) DeleteFile(rel string) error {

@@ -47,6 +47,8 @@ const STARTER_DEMO_CONTENT = [
 ].join('\n');
 
 export const DEFAULT_SYNC_SCOPE = 'local';
+const NEW_DEFAULT_SCOPE_PREFIX = 'node:srv-default|https://xingxu-fz.fun';
+const LEGACY_DEFAULT_SCOPE_PREFIX = 'node:srv-default|http://154.8.155.71:27865';
 
 /**
  * Builds a deterministic, filesystem-safe scope key isolating local caches,
@@ -335,10 +337,162 @@ async function mirrorOpfsDelete(relPath: string): Promise<void> {
 
 export class LocalWorkspaceStore {
   private seededScopes = new Set<string>();
+  private migratedScopes = new Set<string>();
+  private migrationPromises = new Map<string, Promise<void>>();
   private activeScope = DEFAULT_SYNC_SCOPE;
   private kvLock: Promise<void> = Promise.resolve();
   private safWorkspace: { treeUri: string; displayName: string } | null = null;
   private safInitialized = false;
+
+  /**
+   * One-time idempotent scope carryover when the default official server migrated from
+   * `http://154.8.155.71:27865` to `https://xingxu-fz.fun`. Preserves offline edits,
+   * snapshots, sync indices, and pending outbox queues without overwriting newer records.
+   */
+  public async migrateLegacyDefaultScopeIfNeeded(scopeKey?: string): Promise<void> {
+    const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
+    if (!scope.startsWith(NEW_DEFAULT_SCOPE_PREFIX)) return;
+    if (this.migratedScopes.has(scope)) return;
+    const inflight = this.migrationPromises.get(scope);
+    if (inflight) return inflight;
+
+    const legacyScope = LEGACY_DEFAULT_SCOPE_PREFIX + scope.slice(NEW_DEFAULT_SCOPE_PREFIX.length);
+    const task = (async () => {
+      const markerKey = `scope_migrated_v1::${scope}`;
+      const done = await this.getKV<string>(markerKey, '');
+      if (done === '1') {
+        this.migratedScopes.add(scope);
+        return;
+      }
+
+      const legacyPrefix = `@scope/${legacyScope}/`;
+      const newPrefix = `@scope/${scope}/`;
+
+      // 1. Migrate cached files & snapshots (IDB or in-memory test store)
+      const db = await openIDB();
+      if (!db) {
+        const legacyFileKeys = [...memFiles.keys()].filter((k) => k.startsWith(legacyPrefix));
+        for (const oldKey of legacyFileKeys) {
+          const rel = oldKey.slice(legacyPrefix.length);
+          const newKey = newPrefix + rel;
+          const rec = memFiles.get(oldKey);
+          if (rec && !memFiles.has(newKey)) {
+            memFiles.set(newKey, { ...rec, path: newKey });
+          }
+          memFiles.delete(oldKey);
+        }
+        const legacySnapKeys = [...memSnaps.keys()].filter((k) => k.startsWith(legacyPrefix));
+        for (const oldKey of legacySnapKeys) {
+          const rel = oldKey.slice(legacyPrefix.length);
+          const newKey = newPrefix + rel;
+          const items = memSnaps.get(oldKey);
+          if (items && !memSnaps.has(newKey)) {
+            memSnaps.set(newKey, items.slice());
+          }
+          memSnaps.delete(oldKey);
+        }
+      } else {
+        try {
+          await new Promise<void>((resolve) => {
+            const tx = db.transaction([IDB_FILES, IDB_SNAPS], 'readwrite');
+            const fStore = tx.objectStore(IDB_FILES);
+            const sStore = tx.objectStore(IDB_SNAPS);
+            const fReq = fStore.getAll();
+            fReq.onsuccess = () => {
+              const allFiles = (fReq.result as StoredFile[]) ?? [];
+              const existingNew = new Set(allFiles.filter((f) => f.path.startsWith(newPrefix)).map((f) => f.path));
+              for (const f of allFiles) {
+                if (!f.path.startsWith(legacyPrefix)) continue;
+                const newKey = newPrefix + f.path.slice(legacyPrefix.length);
+                if (!existingNew.has(newKey)) {
+                  fStore.put({ ...f, path: newKey });
+                }
+                fStore.delete(f.path);
+              }
+            };
+            const sReq = sStore.getAll();
+            sReq.onsuccess = () => {
+              const allSnaps = (sReq.result as Array<{ filePath: string; items?: StoredSnapshot[] }>) ?? [];
+              const existingNew = new Set(allSnaps.filter((s) => s.filePath.startsWith(newPrefix)).map((s) => s.filePath));
+              for (const s of allSnaps) {
+                if (!s.filePath.startsWith(legacyPrefix)) continue;
+                const newKey = newPrefix + s.filePath.slice(legacyPrefix.length);
+                if (!existingNew.has(newKey)) {
+                  sStore.put({ filePath: newKey, items: s.items ?? [] });
+                }
+                sStore.delete(s.filePath);
+              }
+            };
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+            tx.onabort = () => resolve();
+          });
+        } finally {
+          db.close();
+        }
+      }
+
+      // 2. Migrate sync_index_v2, sync_outbox_v2, and sync_meta_outbox_v2 atomically under KV lock
+      await this.runWithKvLock(async () => {
+        const oldIdxKey = this.syncIndexKey(legacyScope);
+        const newIdxKey = this.syncIndexKey(scope);
+        const oldIdx = await this.getKV<Record<string, SyncFileRecord>>(oldIdxKey, {});
+        if (Object.keys(oldIdx).length > 0) {
+          const newIdx = await this.getKV<Record<string, SyncFileRecord>>(newIdxKey, {});
+          for (const [p, rec] of Object.entries(oldIdx)) {
+            if (!newIdx[p]) {
+              newIdx[p] = { ...rec, scopeKey: scope };
+            }
+          }
+          await this.setKV(newIdxKey, newIdx);
+          await this.setKV(oldIdxKey, {});
+        }
+
+        const oldOutKey = this.outboxKey(legacyScope);
+        const newOutKey = this.outboxKey(scope);
+        const oldOut = await this.getKV<SyncOutboxItem[]>(oldOutKey, []);
+        if (oldOut.length > 0) {
+          const newOut = await this.getKV<SyncOutboxItem[]>(newOutKey, []);
+          const seen = new Set(newOut.map((x) => x.path));
+          for (const item of oldOut) {
+            if (!seen.has(item.path)) {
+              newOut.push({ ...item, scopeKey: scope });
+              seen.add(item.path);
+            }
+          }
+          await this.setKV(newOutKey, newOut);
+          await this.setKV(oldOutKey, []);
+        }
+
+        const oldMetaKey = this.metaOutboxKey(legacyScope);
+        const newMetaKey = this.metaOutboxKey(scope);
+        const oldMeta = await this.getKV<SyncMetaOutboxItem[]>(oldMetaKey, []);
+        if (oldMeta.length > 0) {
+          const newMeta = await this.getKV<SyncMetaOutboxItem[]>(newMetaKey, []);
+          const seen = new Set(newMeta.map((x) => x.path));
+          for (const item of oldMeta) {
+            if (!seen.has(item.path)) {
+              newMeta.push({ ...item, scopeKey: scope });
+              seen.add(item.path);
+            }
+          }
+          await this.setKV(newMetaKey, newMeta);
+          await this.setKV(oldMetaKey, []);
+        }
+
+        await this.setKV(markerKey, '1');
+      });
+
+      this.migratedScopes.add(scope);
+    })();
+
+    this.migrationPromises.set(scope, task);
+    try {
+      await task;
+    } finally {
+      this.migrationPromises.delete(scope);
+    }
+  }
 
   public async initSafWorkspace(): Promise<{ treeUri: string; displayName: string } | null> {
     if (!canUseAndroidSafWorkspace()) {
@@ -394,6 +548,9 @@ export class LocalWorkspaceStore {
 
   public setActiveScope(scopeKey: string): void {
     this.activeScope = (scopeKey || '').trim() || DEFAULT_SYNC_SCOPE;
+    if (this.activeScope.startsWith(NEW_DEFAULT_SCOPE_PREFIX)) {
+      void this.migrateLegacyDefaultScopeIfNeeded(this.activeScope);
+    }
   }
 
   public getActiveScope(): string {
@@ -406,6 +563,8 @@ export class LocalWorkspaceStore {
     memSnaps.clear();
     memKv.clear();
     this.seededScopes.clear();
+    this.migratedScopes.clear();
+    this.migrationPromises.clear();
     this.activeScope = DEFAULT_SYNC_SCOPE;
     this.safWorkspace = null;
     this.safInitialized = false;
@@ -427,6 +586,7 @@ export class LocalWorkspaceStore {
 
   private async listAllRaw(scopeKey?: string): Promise<StoredFile[]> {
     const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
+    await this.migrateLegacyDefaultScopeIfNeeded(scope);
     const db = await openIDB();
     let raw: StoredFile[];
     if (!db) {
@@ -465,9 +625,13 @@ export class LocalWorkspaceStore {
         const fp = normalizeRelPath(f.path);
         if (prefix && !fp.startsWith(prefix)) continue;
         const rest = prefix ? fp.slice(prefix.length) : fp;
-        if (!rest || rest.includes('/')) continue;
+        if (!rest) continue;
+        // When browsing a specific subdirectory, list its direct children;
+        // when listing the workspace root (dir === ''), emit nested files recursively
+        // to match Go `Store.ListFiles("")` so the sidebar folder tree shows all nested scores.
+        if (normDir && rest.includes('/')) continue;
         entries.push({
-          name: f.name,
+          name: f.name || rest.split('/').pop() || rest,
           path: fp,
           isDir: Boolean(f.isDir),
           size: Number(f.size) || 0,
@@ -475,7 +639,7 @@ export class LocalWorkspaceStore {
           isScore: Boolean(f.isScore),
         });
       }
-      entries.sort((a, b) => (a.isDir !== b.isDir ? (a.isDir ? -1 : 1) : a.name.localeCompare(b.name)));
+      entries.sort((a, b) => (a.isDir !== b.isDir ? (a.isDir ? -1 : 1) : a.path.localeCompare(b.path)));
       return entries;
     }
     await this.ensureSeeded(scope);
@@ -503,6 +667,19 @@ export class LocalWorkspaceStore {
             isScore: false,
           });
         }
+        // Root listing (`dir === ''`) also emits nested files recursively for LeftSidebar tree grouping.
+        if (!normDir) {
+          const base = rest.slice(rest.lastIndexOf('/') + 1);
+          const low = base.toLowerCase();
+          entries.push({
+            name: base,
+            path: f.path,
+            isDir: false,
+            size: f.size,
+            modTime: f.modTime,
+            isScore: low.endsWith('.tymp') || low.endsWith('.txt'),
+          });
+        }
       } else {
         const low = rest.toLowerCase();
         entries.push({
@@ -515,12 +692,13 @@ export class LocalWorkspaceStore {
         });
       }
     }
-    entries.sort((a, b) => (a.isDir !== b.isDir ? (a.isDir ? -1 : 1) : a.name.localeCompare(b.name)));
+    entries.sort((a, b) => (a.isDir !== b.isDir ? (a.isDir ? -1 : 1) : a.path.localeCompare(b.path)));
     return entries;
   }
 
   public async readFile(path: string, scopeKey?: string): Promise<StoredFile | null> {
     const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
+    await this.migrateLegacyDefaultScopeIfNeeded(scope);
     const norm = normalizeRelPath(path);
     const saf = await this.ensureSafReady(scope);
     if (saf) {
@@ -571,6 +749,7 @@ export class LocalWorkspaceStore {
     expectedSha256?: string
   ): Promise<{ sha256: string; size: number; modTime: string }> {
     const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
+    await this.migrateLegacyDefaultScopeIfNeeded(scope);
     const norm = normalizeRelPath(path);
     const skey = storageKeyFor(scope, norm);
     const conflict = (currentSha256: string) => Object.assign(new Error('本地文件已被其他标签页修改'), {
@@ -639,6 +818,7 @@ export class LocalWorkspaceStore {
 
   public async deleteFile(path: string, scopeKey?: string): Promise<void> {
     const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
+    await this.migrateLegacyDefaultScopeIfNeeded(scope);
     const norm = normalizeRelPath(path);
     const saf = await this.ensureSafReady(scope);
     if (saf) {
@@ -725,6 +905,7 @@ export class LocalWorkspaceStore {
 
   private async getRawSnapshots(filePath: string, scopeKey?: string): Promise<StoredSnapshot[]> {
     const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
+    await this.migrateLegacyDefaultScopeIfNeeded(scope);
     const norm = normalizeRelPath(filePath);
     const skey = storageKeyFor(scope, norm);
     const db = await openIDB();
@@ -746,6 +927,15 @@ export class LocalWorkspaceStore {
     const saf = await this.ensureSafReady(scope);
     const raw = await this.getRawSnapshots(filePath, this.snapScopeFor(scope, saf));
     return raw.map(({ id, path, created, size, reason }) => ({ id, path, created, size, reason }));
+  }
+
+  public async readSnapshot(filePath: string, snapId: string, scopeKey?: string): Promise<{ content: string }> {
+    const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
+    const saf = await this.ensureSafReady(scope);
+    const raw = await this.getRawSnapshots(filePath, this.snapScopeFor(scope, saf));
+    const hit = raw.find((s) => s.id === snapId);
+    if (!hit) throw new Error(`未找到历史快照 ${snapId}`);
+    return { content: hit.content };
   }
 
   public async restoreSnapshot(filePath: string, snapId: string, scopeKey?: string): Promise<{ content: string; sha256: string }> {
@@ -808,11 +998,13 @@ export class LocalWorkspaceStore {
   }
 
   public async getSyncIndex(scopeKey?: string): Promise<Record<string, SyncFileRecord>> {
+    await this.migrateLegacyDefaultScopeIfNeeded(scopeKey);
     return this.getKV<Record<string, SyncFileRecord>>(this.syncIndexKey(scopeKey), {});
   }
 
   public async setSyncRecord(rec: SyncFileRecord, scopeKey?: string): Promise<void> {
     const scope = (scopeKey || rec.scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
+    await this.migrateLegacyDefaultScopeIfNeeded(scope);
     await this.runWithKvLock(async () => {
       const k = this.syncIndexKey(scope);
       const idx = await this.getKV<Record<string, SyncFileRecord>>(k, {});
@@ -830,6 +1022,7 @@ export class LocalWorkspaceStore {
 
   public async deleteSyncRecord(path: string, scopeKey?: string): Promise<void> {
     const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
+    await this.migrateLegacyDefaultScopeIfNeeded(scope);
     await this.runWithKvLock(async () => {
       const k = this.syncIndexKey(scope);
       const idx = await this.getKV<Record<string, SyncFileRecord>>(k, {});
@@ -839,6 +1032,7 @@ export class LocalWorkspaceStore {
   }
 
   public async getOutbox(scopeKey?: string): Promise<SyncOutboxItem[]> {
+    await this.migrateLegacyDefaultScopeIfNeeded(scopeKey);
     const raw = await this.getKV<SyncOutboxItem[]>(this.outboxKey(scopeKey), []);
     return raw.slice();
   }
@@ -862,6 +1056,7 @@ export class LocalWorkspaceStore {
     scopeKey?: string
   ): Promise<SyncOutboxItem | null> {
     const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
+    await this.migrateLegacyDefaultScopeIfNeeded(scope);
     const norm = normalizeRelPath(item.path);
     const op: SyncOutboxOp = item.op ?? 'save';
     const computedSha = item.localSha256 ?? (op === 'delete' ? '' : await sha256Hex(item.content));
@@ -1001,6 +1196,7 @@ export class LocalWorkspaceStore {
 
   // ---- Scoped sidecar metadata (.tympproj.json) outbox ----
   public async getMetaOutbox(scopeKey?: string): Promise<SyncMetaOutboxItem[]> {
+    await this.migrateLegacyDefaultScopeIfNeeded(scopeKey);
     const raw = await this.getKV<SyncMetaOutboxItem[]>(this.metaOutboxKey(scopeKey), []);
     return raw.slice();
   }
@@ -1016,6 +1212,7 @@ export class LocalWorkspaceStore {
     scopeKey?: string
   ): Promise<SyncMetaOutboxItem> {
     const scope = (scopeKey || this.activeScope || DEFAULT_SYNC_SCOPE).trim() || DEFAULT_SYNC_SCOPE;
+    await this.migrateLegacyDefaultScopeIfNeeded(scope);
     const norm = normalizeRelPath(item.path);
     const metaSha = item.metaSha256 ?? (await sha256Hex(JSON.stringify(item.meta, null, 2)));
     return this.runWithKvLock(async () => {

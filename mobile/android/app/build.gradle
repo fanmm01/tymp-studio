@@ -7,8 +7,8 @@ android {
         applicationId "studio.tymp.mobile"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 17
-        versionName "1.5.4"
+        versionCode 18
+        versionName "1.6.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             def abiProp = project.findProperty("tympAbis") ?: "arm64-v8a"

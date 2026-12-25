@@ -20,6 +20,7 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -133,40 +134,123 @@ public class TympAppUpdaterPlugin extends Plugin {
                 if (!updatesDir.exists() && !updatesDir.mkdirs()) {
                     throw new IOException("cannot create updates cache directory");
                 }
-                cleanupOldUpdates(updatesDir);
+                partFile = new File(updatesDir, finalFileName + ".part");
+                File metaFile = new File(updatesDir, finalFileName + ".part.meta");
+                cleanupOldUpdatesExcept(updatesDir, partFile.getName(), metaFile.getName());
 
-                emitProgress("connecting", 0, -1, 0);
-                conn = openFollowedRequest(urlStr, "application/vnd.android.package-archive, application/octet-stream, */*", true);
+                // Read persisted .part.meta (url|expectedSha256|validator) to avoid splicing mismatched APK binaries
+                String savedValidator = "";
+                long existingBytes = 0L;
+                if (partFile.isFile() && partFile.length() > 0 && partFile.length() < MAX_APK_BYTES) {
+                    String[] metaParts = readPartMeta(metaFile);
+                    boolean sameSource = metaParts != null
+                        && urlStr.equals(metaParts[0])
+                        && expectedSha256.equalsIgnoreCase(metaParts[1]);
+                    if (sameSource) {
+                        existingBytes = partFile.length();
+                        savedValidator = metaParts[2];
+                    } else {
+                        //noinspection ResultOfMethodCallIgnored
+                        partFile.delete();
+                        //noinspection ResultOfMethodCallIgnored
+                        metaFile.delete();
+                    }
+                }
+
+                emitProgress("connecting", existingBytes, -1, 0);
+                conn = openFollowedRequest(urlStr, "application/vnd.android.package-archive, application/octet-stream, */*", true, existingBytes, savedValidator);
                 activeDownloadConn = conn;
                 if (cancelRequested.get()) {
                     throw new IOException("ERR_CANCELLED: download cancelled by user");
                 }
                 int status = conn.getResponseCode();
-                if (status < 200 || status >= 300) {
-                    throw new IOException("ERR_HTTP_" + status + ": server returned HTTP " + status);
+                if (status == 416 && existingBytes > 0) {
+                    conn.disconnect();
+                    //noinspection ResultOfMethodCallIgnored
+                    partFile.delete();
+                    //noinspection ResultOfMethodCallIgnored
+                    metaFile.delete();
+                    existingBytes = 0L;
+                    conn = openFollowedRequest(urlStr, "application/vnd.android.package-archive, application/octet-stream, */*", true, 0L, "");
+                    activeDownloadConn = conn;
+                    status = conn.getResponseCode();
+                }
+                validateApkHttpResponse(conn, status);
+
+                boolean resumed = (status == HttpURLConnection.HTTP_PARTIAL && existingBytes > 0
+                    && isMatchingContentRange(conn.getHeaderField("Content-Range"), existingBytes));
+                if (status == HttpURLConnection.HTTP_PARTIAL && !resumed) {
+                    // Proxy returned misaligned Content-Range -> restart cleanly from byte 0
+                    conn.disconnect();
+                    //noinspection ResultOfMethodCallIgnored
+                    partFile.delete();
+                    //noinspection ResultOfMethodCallIgnored
+                    metaFile.delete();
+                    existingBytes = 0L;
+                    conn = openFollowedRequest(urlStr, "application/vnd.android.package-archive, application/octet-stream, */*", true, 0L, "");
+                    activeDownloadConn = conn;
+                    status = conn.getResponseCode();
+                    validateApkHttpResponse(conn, status);
                 }
 
-                String contentType = conn.getContentType() != null
-                    ? conn.getContentType().toLowerCase(Locale.ROOT)
-                    : "";
-                if (contentType.contains("text/html") || contentType.contains("application/xhtml")) {
-                    throw new IOException("ERR_HTML_RESPONSE: download URL returned HTML page instead of APK (Gitee attachment may require browser download)");
+                // Persist validator (ETag or Last-Modified) for safe If-Range resume on future retries
+                String validator = conn.getHeaderField("ETag");
+                if (validator == null || validator.trim().isEmpty()) {
+                    validator = conn.getHeaderField("Last-Modified");
                 }
+                writePartMeta(metaFile, urlStr, expectedSha256, validator != null ? validator.trim() : "");
 
-                long contentLength = conn.getContentLengthLong();
+                long respLen = conn.getContentLengthLong();
+                long contentLength = respLen > 0 ? (resumed ? existingBytes + respLen : respLen) : -1L;
                 if (contentLength > MAX_APK_BYTES) {
                     throw new IOException("ERR_TOO_LARGE: APK exceeds 150 MiB safety limit");
                 }
 
-                partFile = new File(updatesDir, finalFileName + ".part");
                 MessageDigest digest = MessageDigest.getInstance("SHA-256");
                 byte[] headerMagic = new byte[4];
                 int magicCollected = 0;
                 long downloaded = 0;
                 long lastEmitMs = 0;
 
+                if (resumed) {
+                    try (InputStream prevIn = new BufferedInputStream(new FileInputStream(partFile))) {
+                        byte[] pbuf = new byte[16 * 1024];
+                        int pn;
+                        while ((pn = prevIn.read(pbuf)) >= 0) {
+                            if (pn == 0) continue;
+                            if (magicCollected < 4) {
+                                int take = Math.min(4 - magicCollected, pn);
+                                System.arraycopy(pbuf, 0, headerMagic, magicCollected, take);
+                                magicCollected += take;
+                            }
+                            digest.update(pbuf, 0, pn);
+                            downloaded += pn;
+                        }
+                    }
+                    if (magicCollected < 4 || !isZipMagic(headerMagic)) {
+                        resumed = false;
+                        downloaded = 0;
+                        magicCollected = 0;
+                        digest.reset();
+                        conn.disconnect();
+                        //noinspection ResultOfMethodCallIgnored
+                        partFile.delete();
+                        //noinspection ResultOfMethodCallIgnored
+                        metaFile.delete();
+                        conn = openFollowedRequest(urlStr, "application/vnd.android.package-archive, application/octet-stream, */*", true, 0L, "");
+                        activeDownloadConn = conn;
+                        int retryStatus = conn.getResponseCode();
+                        validateApkHttpResponse(conn, retryStatus);
+                        respLen = conn.getContentLengthLong();
+                        contentLength = respLen > 0 ? respLen : -1L;
+                        if (contentLength > MAX_APK_BYTES) {
+                            throw new IOException("ERR_TOO_LARGE: APK exceeds 150 MiB safety limit");
+                        }
+                    }
+                }
+
                 try (InputStream rawIn = new BufferedInputStream(conn.getInputStream());
-                     FileOutputStream fos = new FileOutputStream(partFile)) {
+                     FileOutputStream fos = new FileOutputStream(partFile, resumed)) {
                     byte[] buf = new byte[16 * 1024];
                     int n;
                     while ((n = rawIn.read(buf)) >= 0) {
@@ -218,6 +302,8 @@ public class TympAppUpdaterPlugin extends Plugin {
                 if (!partFile.renameTo(targetApk)) {
                     throw new IOException("cannot finalize downloaded APK");
                 }
+                //noinspection ResultOfMethodCallIgnored
+                metaFile.delete();
                 partFile = null;
                 pendingApkName = finalFileName;
 
@@ -243,13 +329,180 @@ public class TympAppUpdaterPlugin extends Plugin {
                 ret.put("status", "installer_launched");
                 call.resolve(ret);
             } catch (Exception ex) {
-                if (partFile != null && partFile.exists()) {
+                // Keep .part file on network/cancel interruption for Range resume; delete on corruption/SHA/size errors
+                String errMsg = ex.getMessage() != null ? ex.getMessage() : "download failed";
+                boolean corrupt = errMsg.contains("ERR_SHA256_MISMATCH")
+                    || errMsg.contains("ERR_NOT_APK")
+                    || errMsg.contains("ERR_HTML_RESPONSE")
+                    || errMsg.contains("ERR_TOO_LARGE");
+                if (corrupt && partFile != null && partFile.exists()) {
                     //noinspection ResultOfMethodCallIgnored
                     partFile.delete();
+                    File mf = new File(partFile.getPath() + ".meta");
+                    //noinspection ResultOfMethodCallIgnored
+                    mf.delete();
                 }
                 emitProgress("error", 0, -1, 0);
-                call.reject(ex.getMessage() != null ? ex.getMessage() : "download failed", ex);
+                call.reject(errMsg, ex);
             } finally {
+                activeDownloadConn = null;
+                if (conn != null) conn.disconnect();
+                downloadInFlight.set(false);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void getActiveBundleInfo(PluginCall call) {
+        WebOtaManager.BundleState st = WebOtaManager.getState(getContext());
+        JSObject ret = new JSObject();
+        ret.put("isOtaActive", st.isOtaActive);
+        ret.put("activeVersion", st.activeVersion);
+        ret.put("activePath", st.activePath);
+        ret.put("confirmed", st.confirmed);
+        ret.put("autoRolledBack", st.autoRolledBack);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void confirmBundleHealthy(PluginCall call) {
+        WebOtaManager.confirmHealthy(getContext());
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void rollbackWebBundle(PluginCall call) {
+        WebOtaManager.clearActiveOtaPreferences(getContext(), false);
+        File otaRoot = new File(getContext().getFilesDir(), "web_ota");
+        WebOtaManager.deleteRecursive(otaRoot);
+        if (getBridge() != null && getActivity() != null) {
+            getActivity().runOnUiThread(() -> {
+                try {
+                    getBridge().setServerAssetPath("public");
+                } catch (Exception ignored) {
+                    if (getBridge().getWebView() != null) {
+                        getBridge().getWebView().reload();
+                    }
+                }
+            });
+        }
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void downloadAndApplyWebBundle(PluginCall call) {
+        final String urlStr = call.getString("url", "");
+        final String rawVersion = call.getString("version", "ota");
+        final String expectedSha256 = normalizeHexSha256(call.getString("expectedSha256", ""));
+        final long minNativeCode = call.getInt("minNativeVersionCode", 0);
+
+        if (!isAllowedDownloadUrl(urlStr)) {
+            call.reject("ERR_UNTRUSTED_URL: Web OTA URL must use official server, Gitee, or GitHub");
+            return;
+        }
+        if (expectedSha256.isEmpty()) {
+            call.reject("ERR_OTA_SHA256_REQUIRED: Web OTA bundle requires expectedSha256");
+            return;
+        }
+        long currentNativeCode = 0;
+        try {
+            PackageInfo pi = getContext().getPackageManager().getPackageInfo(getContext().getPackageName(), 0);
+            currentNativeCode = PackageInfoCompat.getLongVersionCode(pi);
+        } catch (Exception ignored) {}
+        if (minNativeCode > 0 && currentNativeCode < minNativeCode) {
+            call.reject("ERR_MIN_NATIVE_VERSION: requires APK versionCode >= " + minNativeCode + " (current " + currentNativeCode + ")");
+            return;
+        }
+        if (!downloadInFlight.compareAndSet(false, true)) {
+            call.reject("ERR_BUSY: another update download is already in progress");
+            return;
+        }
+        cancelRequested.set(false);
+        final long nativeCodeFinal = currentNativeCode;
+        final String safeVer = sanitizeFileToken(rawVersion);
+
+        downloadExecutor.execute(() -> {
+            HttpURLConnection conn = null;
+            File tmpZip = null;
+            try {
+                File otaRoot = new File(getContext().getFilesDir(), "web_ota");
+                if (!otaRoot.exists() && !otaRoot.mkdirs()) {
+                    throw new IOException("cannot create web_ota directory");
+                }
+                tmpZip = new File(getContext().getCacheDir(), "web-ota-" + safeVer + ".zip");
+                emitProgress("connecting", 0, -1, 0);
+                conn = openFollowedRequest(urlStr, "application/zip, application/octet-stream, */*", true, 0L);
+                activeDownloadConn = conn;
+                int status = conn.getResponseCode();
+                if (status < 200 || status >= 300) {
+                    throw new IOException("ERR_HTTP_" + status + ": server returned HTTP " + status);
+                }
+                long total = conn.getContentLengthLong();
+                if (total > WebOtaManager.MAX_OTA_EXTRACT_BYTES) {
+                    throw new IOException("ERR_OTA_TOO_LARGE: zip exceeds 32 MiB");
+                }
+                MessageDigest md = MessageDigest.getInstance("SHA-256");
+                long downloaded = 0;
+                long lastEmit = 0;
+                try (InputStream in = new BufferedInputStream(conn.getInputStream());
+                     FileOutputStream fos = new FileOutputStream(tmpZip)) {
+                    byte[] buf = new byte[16 * 1024];
+                    int n;
+                    while ((n = in.read(buf)) >= 0) {
+                        if (cancelRequested.get()) throw new IOException("ERR_CANCELLED: download cancelled");
+                        if (n == 0) continue;
+                        downloaded += n;
+                        if (downloaded > WebOtaManager.MAX_OTA_EXTRACT_BYTES) {
+                            throw new IOException("ERR_OTA_TOO_LARGE: zip exceeds 32 MiB");
+                        }
+                        fos.write(buf, 0, n);
+                        md.update(buf, 0, n);
+                        long now = System.currentTimeMillis();
+                        if (now - lastEmit >= 100) {
+                            lastEmit = now;
+                            int pct = total > 0 ? (int) Math.min(95, (downloaded * 95L) / total) : -1;
+                            emitProgress("downloading", downloaded, total, pct);
+                        }
+                    }
+                    fos.flush();
+                }
+
+                emitProgress("verifying", downloaded, downloaded, 96);
+                String actualSha = toHex(md.digest());
+                if (!expectedSha256.equalsIgnoreCase(actualSha)) {
+                    throw new IOException("ERR_SHA256_MISMATCH: expected " + expectedSha256 + " got " + actualSha);
+                }
+
+                File targetDir = new File(otaRoot, "v_" + safeVer + "_" + System.currentTimeMillis());
+                int fileCount = WebOtaManager.extractWebOtaZipSafe(tmpZip, targetDir);
+                WebOtaManager.markPendingOta(getContext(), rawVersion, targetDir, nativeCodeFinal);
+                WebOtaManager.cleanupOldOtaDirs(otaRoot, targetDir);
+
+                emitProgress("ready", downloaded, downloaded, 100);
+                JSObject ret = new JSObject();
+                ret.put("ok", true);
+                ret.put("version", rawVersion);
+                ret.put("files", fileCount);
+                ret.put("sha256", actualSha);
+                ret.put("path", targetDir.getAbsolutePath());
+                call.resolve(ret);
+
+                if (getBridge() != null && getActivity() != null) {
+                    final String pathToApply = targetDir.getAbsolutePath();
+                    getActivity().runOnUiThread(() -> getBridge().setServerBasePath(pathToApply));
+                }
+            } catch (Exception ex) {
+                emitProgress("error", 0, -1, 0);
+                call.reject(ex.getMessage() != null ? ex.getMessage() : "web OTA failed", ex);
+            } finally {
+                if (tmpZip != null && tmpZip.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tmpZip.delete();
+                }
                 activeDownloadConn = null;
                 if (conn != null) conn.disconnect();
                 downloadInFlight.set(false);
@@ -365,6 +618,14 @@ public class TympAppUpdaterPlugin extends Plugin {
     }
 
     private HttpURLConnection openFollowedRequest(String startUrl, String acceptHeader, boolean forApkDownload) throws IOException {
+        return openFollowedRequest(startUrl, acceptHeader, forApkDownload, 0L, "");
+    }
+
+    private HttpURLConnection openFollowedRequest(String startUrl, String acceptHeader, boolean forApkDownload, long rangeStartByte) throws IOException {
+        return openFollowedRequest(startUrl, acceptHeader, forApkDownload, rangeStartByte, "");
+    }
+
+    private HttpURLConnection openFollowedRequest(String startUrl, String acceptHeader, boolean forApkDownload, long rangeStartByte, String ifRangeValidator) throws IOException {
         String current = startUrl;
         boolean startedHttps = isHttpsUrl(startUrl);
         for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
@@ -387,6 +648,12 @@ public class TympAppUpdaterPlugin extends Plugin {
             conn.setRequestMethod("GET");
             conn.setRequestProperty("Accept", acceptHeader);
             conn.setRequestProperty("User-Agent", buildUserAgent());
+            if (rangeStartByte > 0) {
+                conn.setRequestProperty("Range", "bytes=" + rangeStartByte + "-");
+                if (ifRangeValidator != null && !ifRangeValidator.isEmpty()) {
+                    conn.setRequestProperty("If-Range", ifRangeValidator);
+                }
+            }
             int code = conn.getResponseCode();
             if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                 String loc = conn.getHeaderField("Location");
@@ -436,11 +703,61 @@ public class TympAppUpdaterPlugin extends Plugin {
         }
     }
 
-    private static void cleanupOldUpdates(File updatesDir) {
+    private void validateApkHttpResponse(HttpURLConnection conn, int status) throws IOException {
+        if (cancelRequested.get()) {
+            throw new IOException("ERR_CANCELLED: download cancelled by user");
+        }
+        if (status < 200 || status >= 300) {
+            throw new IOException("ERR_HTTP_" + status + ": server returned HTTP " + status);
+        }
+        String contentType = conn.getContentType() != null
+            ? conn.getContentType().toLowerCase(Locale.ROOT)
+            : "";
+        if (contentType.contains("text/html") || contentType.contains("application/xhtml")) {
+            throw new IOException("ERR_HTML_RESPONSE: download URL returned HTML page instead of APK (Gitee attachment may require browser download)");
+        }
+    }
+
+    static boolean isMatchingContentRange(String header, long expectedStart) {
+        if (header == null || expectedStart <= 0) return false;
+        String h = header.trim().toLowerCase(Locale.ROOT);
+        if (!h.startsWith("bytes ")) return false;
+        String rest = h.substring(6).trim();
+        int dash = rest.indexOf('-');
+        if (dash <= 0) return false;
+        try {
+            long start = Long.parseLong(rest.substring(0, dash).trim());
+            return start == expectedStart;
+        } catch (NumberFormatException ignored) {
+            return false;
+        }
+    }
+
+    private static String[] readPartMeta(File metaFile) {
+        if (metaFile == null || !metaFile.isFile()) return null;
+        try (InputStream in = new BufferedInputStream(new FileInputStream(metaFile))) {
+            byte[] b = readBounded(in, 4096);
+            String txt = new String(b, StandardCharsets.UTF_8);
+            String[] lines = txt.split("\n", -1);
+            if (lines.length >= 3) {
+                return new String[]{lines[0].trim(), lines[1].trim(), lines[2].trim()};
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private static void writePartMeta(File metaFile, String url, String sha, String validator) {
+        try (FileOutputStream fos = new FileOutputStream(metaFile)) {
+            String body = (url != null ? url : "") + "\n" + (sha != null ? sha : "") + "\n" + (validator != null ? validator : "") + "\n";
+            fos.write(body.getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) {}
+    }
+
+    private static void cleanupOldUpdatesExcept(File updatesDir, String keepPartName, String keepMetaName) {
         File[] files = updatesDir.listFiles();
         if (files == null) return;
         for (File f : files) {
-            if (f.isFile()) {
+            if (f.isFile() && !f.getName().equals(keepPartName) && !f.getName().equals(keepMetaName)) {
                 //noinspection ResultOfMethodCallIgnored
                 f.delete();
             }

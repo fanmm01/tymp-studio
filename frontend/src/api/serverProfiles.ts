@@ -9,11 +9,13 @@ import { isCapacitorNative, secureGet, secureRemove, secureSet } from '../platfo
 
 export type EngineMode = 'hybrid' | 'remote' | 'offline';
 
-export const DEFAULT_SERVER_HOST = '154.8.155.71';
+export const DEFAULT_SERVER_HOST = 'xingxu-fz.fun';
+export const LEGACY_DEFAULT_SERVER_HOST = '154.8.155.71';
 export const DEFAULT_SERVER_PORT = 27865;
 export const DEFAULT_WEB_SERVER_PORT = 27880;
 export const DEFAULT_SERVER_PROFILE_ID = 'srv-default';
-export const DEFAULT_SERVER_URL = `http://${DEFAULT_SERVER_HOST}:${DEFAULT_SERVER_PORT}`;
+export const DEFAULT_SERVER_URL = `https://${DEFAULT_SERVER_HOST}`;
+export const LEGACY_DEFAULT_SERVER_URL = `http://${LEGACY_DEFAULT_SERVER_HOST}:${DEFAULT_SERVER_PORT}`;
 export const DEFAULT_SERVER_NAME = `默认服务端 (${DEFAULT_SERVER_HOST})`;
 
 export function createDefaultServerProfile(): ServerProfile {
@@ -139,12 +141,36 @@ export function loadEngineSettings(): EngineSettings {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return fallback;
     const p = JSON.parse(raw) as Partial<EngineSettings>;
-    return {
+    let migrated = false;
+    const rawProfiles = Array.isArray(p.profiles) ? p.profiles : fallback.profiles;
+    const profiles = rawProfiles.map((prof) => {
+      if (
+        prof &&
+        prof.id === DEFAULT_SERVER_PROFILE_ID &&
+        normalizeServerUrl(prof.url || '').toLowerCase() === LEGACY_DEFAULT_SERVER_URL
+      ) {
+        migrated = true;
+        return {
+          ...prof,
+          url: DEFAULT_SERVER_URL,
+          name:
+            !prof.name || prof.name === `默认服务端 (${LEGACY_DEFAULT_SERVER_HOST})`
+              ? DEFAULT_SERVER_NAME
+              : prof.name,
+        };
+      }
+      return prof;
+    });
+    const resolved: EngineSettings = {
       mode: p.mode === 'hybrid' || p.mode === 'remote' || p.mode === 'offline' ? p.mode : fallback.mode,
       activeServerId: typeof p.activeServerId === 'string' ? p.activeServerId : null,
       useWasmAccelInRemote: Boolean(p.useWasmAccelInRemote),
-      profiles: Array.isArray(p.profiles) ? p.profiles : fallback.profiles,
+      profiles,
     };
+    if (migrated) {
+      saveEngineSettings(resolved);
+    }
+    return resolved;
   } catch {
     return fallback;
   }
@@ -162,10 +188,10 @@ export function normalizeServerUrl(raw: string): string {
   if (!u) return '';
   if (!/^https?:\/\//i.test(u)) {
     const hostOnly = u.split('/')[0].split(':')[0].toLowerCase();
-    const isPrivateOrDefaultHttp =
-      hostOnly === DEFAULT_SERVER_HOST ||
+    const isPrivateOrLegacyHttp =
+      hostOnly === LEGACY_DEFAULT_SERVER_HOST ||
       /^(localhost|127\.|10\.|192\.168\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(u);
-    u = (isPrivateOrDefaultHttp ? 'http://' : 'https://') + u;
+    u = (isPrivateOrLegacyHttp ? 'http://' : 'https://') + u;
   }
   return u;
 }

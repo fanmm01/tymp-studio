@@ -15,13 +15,18 @@ import {
 } from '../platform/appUpdater';
 import {
   hasNativeApkUpdater,
+  hasNativeWebOtaUpdater,
   nativeCancelApkDownload,
+  nativeDownloadAndApplyWebBundle,
   nativeDownloadAndInstallApk,
+  nativeGetActiveBundleInfo,
   nativeInstallDownloadedApk,
   nativeOpenInstallPermissionSettings,
+  nativeRollbackWebBundle,
   openExternalHttpsUrl,
   subscribeApkDownloadProgress,
   subscribeCapacitorAppStateChange,
+  type ActiveWebBundleInfo,
   type ApkDownloadProgress,
 } from '../platform/mobileBridge';
 import { useStudioStore } from '../store/studioStore';
@@ -56,9 +61,53 @@ export const AppUpdateModal: React.FC<{ onClose: () => void }> = ({ onClose }) =
   const [needPermission, setNeedPermission] = useState(false);
   const [pendingApkFile, setPendingApkFile] = useState<string | null>(null);
   const [verifiedSha, setVerifiedSha] = useState<{ sha256: string; verified: boolean } | null>(null);
+  const [otaInfo, setOtaInfo] = useState<ActiveWebBundleInfo | null>(null);
   const openedPermSettingsRef = useRef(false);
 
   const nativeUpdater = hasNativeApkUpdater();
+  const nativeWebOta = hasNativeWebOtaUpdater();
+
+  useEffect(() => {
+    if (!nativeWebOta) return;
+    void nativeGetActiveBundleInfo().then(setOtaInfo);
+  }, [nativeWebOta]);
+
+  const canApplyWebOta = Boolean(
+    nativeWebOta &&
+      result?.webBundle?.url &&
+      result.webBundle.sha256 &&
+      (!result.webBundle.minNativeVersionCode ||
+        (result.currentVersionCode ?? 0) >= result.webBundle.minNativeVersionCode)
+  );
+
+  const handleApplyWebOta = async () => {
+    if (!result?.webBundle) return;
+    setDownloading(true);
+    setDownloadErr('');
+    setProgress({ phase: 'connecting', downloaded: 0, total: result.webBundle.size ?? -1, percent: 0 });
+    try {
+      await nativeDownloadAndApplyWebBundle({
+        url: result.webBundle.url,
+        version: result.webBundle.version,
+        expectedSha256: result.webBundle.sha256,
+        minNativeVersionCode: result.webBundle.minNativeVersionCode,
+      });
+      showToast(`前端热更新 v${result.webBundle.version} 已校验并正在重载界面…`, 'success');
+    } catch (ex) {
+      setDownloadErr(friendlyDownloadError(ex instanceof Error ? ex.message : String(ex)));
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  const handleRollbackOta = async () => {
+    try {
+      await nativeRollbackWebBundle();
+      showToast('已回滚至 APK 内置前端包，正在重载…', 'info');
+    } catch (ex) {
+      showToast(`回滚失败: ${ex instanceof Error ? ex.message : String(ex)}`, 'danger');
+    }
+  };
 
   // Trigger initial check when opened with no cached result
   useEffect(() => {
@@ -182,7 +231,7 @@ export const AppUpdateModal: React.FC<{ onClose: () => void }> = ({ onClose }) =
   const currentVer = result?.currentVersion || APP_BUNDLE_VERSION;
   const sourceLabel =
     result?.source === 'server'
-      ? '官方服务器 (154.8.155.71:27865)'
+      ? '官方服务器 (xingxu-fz.fun)'
       : result?.source === 'github'
         ? result.fallbackUsed
           ? 'GitHub（自动回退）'
@@ -261,7 +310,7 @@ export const AppUpdateModal: React.FC<{ onClose: () => void }> = ({ onClose }) =
               style={{ flex: 1, minWidth: 180, fontSize: 12 }}
             >
               <option value="server-first">官方服务器优先（自动回退 Gitee / GitHub）</option>
-              <option value="server-only">仅官方服务器（154.8.155.71:27865）</option>
+              <option value="server-only">仅官方服务器（https://xingxu-fz.fun）</option>
               <option value="gitee-first">Gitee 优先（不可达自动回退 GitHub）</option>
               <option value="gitee-only">仅 Gitee 源</option>
               <option value="github-only">仅 GitHub 源</option>
@@ -554,6 +603,27 @@ export const AppUpdateModal: React.FC<{ onClose: () => void }> = ({ onClose }) =
             </button>
           )}
           <div style={{ flex: 1 }} />
+          {otaInfo?.isOtaActive && !downloading && (
+            <button
+              type="button"
+              className="btn btn-ghost-border"
+              onClick={() => void handleRollbackOta()}
+              title={`当前运行 OTA 热更新 v${otaInfo.activeVersion}，点击可一键恢复内置前端包`}
+            >
+              恢复内置前端
+            </button>
+          )}
+          {result?.status === 'update-available' && canApplyWebOta && !downloading && (
+            <button
+              type="button"
+              className="btn btn-success"
+              onClick={() => void handleApplyWebOta()}
+              data-testid="update-web-ota-btn"
+              title="仅下载 ~1.5 MB 前端热更新包，SHA-256 验签后免重装 APK 立即生效"
+            >
+              ⚡ 极速热更新 {result.webBundle?.size ? `(${formatBytesCompact(result.webBundle.size)})` : '(~1.5 MB)'}
+            </button>
+          )}
           {result?.status === 'update-available' && (
             <button
               type="button"

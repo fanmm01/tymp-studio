@@ -34,6 +34,8 @@ function tympSwPrecachePlugin(): Plugin {
           }
           const rel = path.relative(outDir, full).replace(/\\/g, '/');
           if (rel === 'sw.js' || rel.endsWith('.map')) continue;
+          // Exclude lazy-loaded OSMD 5-line staff chunk from mandatory initial SW precache
+          if (rel.includes('osmd')) continue;
           if (
             rel === 'index.html' ||
             rel === 'manifest.webmanifest' ||
@@ -72,6 +74,7 @@ function tympSwPrecachePlugin(): Plugin {
 function tympOrtWasmPlugin(): Plugin {
   let rootDir = '';
   let outDir = 'dist';
+  let isBuild = false;
   const needed = ['ort-wasm-simd-threaded.mjs', 'ort-wasm-simd-threaded.wasm'];
   const srcDir = () => path.resolve(rootDir, 'node_modules/onnxruntime-web/dist');
 
@@ -80,6 +83,7 @@ function tympOrtWasmPlugin(): Plugin {
     configResolved(cfg) {
       rootDir = cfg.root;
       outDir = path.resolve(cfg.root, cfg.build.outDir);
+      isBuild = cfg.command === 'build';
     },
     configureServer(server) {
       server.middlewares.use('/ort-wasm', (req, res, next) => {
@@ -92,6 +96,7 @@ function tympOrtWasmPlugin(): Plugin {
       });
     },
     closeBundle() {
+      if (!isBuild) return;
       const sDir = srcDir();
       if (!fs.existsSync(sDir)) return;
       const dstDir = path.join(outDir, 'ort-wasm');
@@ -125,5 +130,15 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     sourcemap: false,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('opensheetmusicdisplay') || id.includes('vexflow')) {
+            return 'osmd';
+          }
+          return undefined;
+        },
+      },
+    },
   },
 });

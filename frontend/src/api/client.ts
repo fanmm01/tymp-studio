@@ -428,14 +428,16 @@ export const api = {
     opts?: { workspaceRoot?: string; keepalive?: boolean }
   ) => activeBackend().saveMeta(path, meta, opts),
   listSnapshots: (path: string) => activeBackend().listSnapshots(path),
+  readSnapshot: (path: string, snapId: string) => activeBackend().readSnapshot(path, snapId),
   restoreSnapshot: (path: string, snapId: string) => activeBackend().restoreSnapshot(path, snapId),
 
   parseAST: (content: string, noLyrics = false) => activeBackend().parseAST(content, noLyrics),
   runTool: (content: string, subcmd: string, args: string[] = []) => activeBackend().runTool(content, subcmd, args),
   renderJianpu: (
     content: string,
-    options: { workIdx?: number; voiceIndices?: number[]; measuresPerRow?: number; showChords?: boolean; showLyrics?: boolean }
+    options: { workIdx?: number; voiceIndices?: number[]; measuresPerRow?: number; showChords?: boolean; showLyrics?: boolean; showFretboards?: boolean }
   ) => activeBackend().renderJianpu(content, options),
+  exportMusicXMLText: (content: string, workIdx = 0) => activeBackend().exportMusicXMLText(content, workIdx),
 
   exportToWorkspace: (srcPath: string, content: string, request: Record<string, unknown>) =>
     activeBackend().exportToWorkspace(srcPath, content, request),
@@ -953,6 +955,7 @@ export const svsApi = {
     voicebankId: string;
     lang?: string;
     notes: SvsPhraseNote[];
+    expression?: import('./types').SvsExpressionParams;
   }): Promise<{ wav: ArrayBuffer; cacheHit: boolean; singer: string }> {
     const native = getNativeAndroidSvsPlugin();
     if (native) {

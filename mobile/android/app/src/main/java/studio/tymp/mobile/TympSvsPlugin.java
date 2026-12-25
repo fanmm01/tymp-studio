@@ -60,6 +60,7 @@ public class TympSvsPlugin extends Plugin {
     private File cacheDir;
     private SvsOnnxEngine engine;
     private SvsPhonemizer.HanziTable hanziTable;
+    private SvsPhonemizer.HanziTable jyutpingTable;
     private JSObject lastProgress;
     private ComponentCallbacks2 memoryCallback;
 
@@ -80,7 +81,12 @@ public class TympSvsPlugin extends Plugin {
         } catch (Throwable ignored) {
             hanziTable = null;
         }
-        engine = new SvsOnnxEngine(cacheDir, SvsOnnxEngine.DEFAULT_MAX_CACHE_BYTES, hanziTable);
+        try (InputStream is = ctx.getAssets().open("public/svs/hanzi_jyutping.bin")) {
+            jyutpingTable = SvsPhonemizer.HanziTable.parse(is);
+        } catch (Throwable ignored) {
+            jyutpingTable = null;
+        }
+        engine = new SvsOnnxEngine(cacheDir, SvsOnnxEngine.DEFAULT_MAX_CACHE_BYTES, hanziTable, jyutpingTable);
 
         memoryCallback = new ComponentCallbacks2() {
             @Override
@@ -504,7 +510,18 @@ public class TympSvsPlugin extends Plugin {
     @PluginMethod
     public void renderPhrase(PluginCall call) {
         final String wantId = call.getString("voicebankId", "").trim();
-        final String lang = call.getString("lang", "mandarin");
+        final String lang = call.getString("lang", "auto");
+        final JSObject rawExpr = call.getObject("expression");
+        final SvsOnnxEngine.ExpressionParams exprParams = rawExpr != null
+            ? new SvsOnnxEngine.ExpressionParams(
+                rawExpr.optDouble("breathiness", 0.0),
+                rawExpr.optDouble("tension", 0.0),
+                rawExpr.optDouble("gender", 0.0),
+                rawExpr.optDouble("velocity", 1.0),
+                rawExpr.optDouble("vibratoDepth", 1.0),
+                rawExpr.optBoolean("autoBreath", true)
+            )
+            : SvsOnnxEngine.ExpressionParams.defaults();
         final JSArray rawNotes = call.getArray("notes");
         if (rawNotes == null || rawNotes.length() == 0) {
             call.reject("乐句音符为空");
@@ -519,7 +536,10 @@ public class TympSvsPlugin extends Plugin {
                     o.optDouble("startSec", 0.0),
                     o.optDouble("durSec", 0.25),
                     o.optString("lyric", ""),
-                    o.optString("ruby", "")
+                    o.optString("ruby", ""),
+                    o.optInt("velocity", 88),
+                    o.optBoolean("isGliss", false),
+                    o.optBoolean("breathBefore", false)
                 ));
             }
         } catch (Exception ex) {
@@ -551,7 +571,8 @@ public class TympSvsPlugin extends Plugin {
                     stamp,
                     target.name,
                     lang,
-                    notes
+                    notes,
+                    exprParams
                 );
                 JSObject ret = new JSObject();
                 ret.put("filePath", res.filePath);

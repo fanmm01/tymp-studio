@@ -991,6 +991,15 @@ export class HybridSyncBackend implements StudioBackend {
     return this.local.listSnapshots(path, ctx.scopeKey);
   }
 
+  public async readSnapshot(path: string, snapId: string) {
+    const ctx = await this.pinContext();
+    try {
+      return await this.local.readSnapshot(path, snapId, ctx.scopeKey);
+    } catch {
+      return ctx.remote.readSnapshot(path, snapId);
+    }
+  }
+
   public async restoreSnapshot(path: string, snapId: string) {
     const ctx = await this.pinContext();
     const localSnaps = await this.local.listSnapshots(path, ctx.scopeKey);
@@ -1037,6 +1046,14 @@ export class HybridSyncBackend implements StudioBackend {
       return this.local.exportDownload(srcPath, content, request, fallbackName);
     }
     return this.remote.exportDownload(srcPath, content, request, fallbackName);
+  }
+
+  public async exportMusicXMLText(content: string, workIdx = 0): Promise<string> {
+    try {
+      return await this.local.exportMusicXMLText(content, workIdx);
+    } catch {
+      return this.remote.exportMusicXMLText(content, workIdx);
+    }
   }
 
   public async importUpload(file: File, targetPath = '', parts = '') {

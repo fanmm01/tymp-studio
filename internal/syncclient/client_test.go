@@ -48,8 +48,11 @@ func startRemoteServer(t *testing.T, inviteTok string) (*app.Service, *httptest.
 }
 
 func TestNormalizeServerURLAndRemoteCloudRouteHidden(t *testing.T) {
+	if got := syncclient.NormalizeServerURL("xingxu-fz.fun/"); got != "https://xingxu-fz.fun" {
+		t.Fatalf("expected https for default domain, got %q", got)
+	}
 	if got := syncclient.NormalizeServerURL("154.8.155.71:27865/"); got != "http://154.8.155.71:27865" {
-		t.Fatalf("expected http for default host, got %q", got)
+		t.Fatalf("expected http for legacy IP host, got %q", got)
 	}
 	if got := syncclient.NormalizeServerURL("192.168.1.9:27865"); got != "http://192.168.1.9:27865" {
 		t.Fatalf("expected http for LAN IP, got %q", got)

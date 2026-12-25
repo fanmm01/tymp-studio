@@ -30,6 +30,9 @@ export interface WebInspectedVoicebank {
   rootRel: string;
   acousticRel: string;
   vocoderRel: string;
+  durRel: string;
+  pitchRel: string;
+  varianceRel: string;
   phonemesRel: string;
   languagesRel: string;
   dictRels: string[];
@@ -218,6 +221,17 @@ export async function inspectOpfsVoicebank(vbDir: FileSystemDirectoryHandle): Pr
       })?.rel ?? '';
   }
 
+  const findAuxOnnx = (keywords: string[]): string =>
+    files.find((f) => {
+      const low = f.rel.toLowerCase();
+      if (!low.endsWith('.onnx')) return false;
+      if (f.rel === acousticRel || f.rel === vocoderRel) return false;
+      return keywords.some((kw) => low.includes(kw));
+    })?.rel ?? '';
+  const durRel = findAuxOnnx(['dur.onnx', 'dsdur', '/dur', '_dur']);
+  const pitchRel = findAuxOnnx(['pitch.onnx', 'dspitch', '/pitch', '_pitch']);
+  const varianceRel = findAuxOnnx(['variance.onnx', 'dsvariance', '/variance', '_variance']);
+
   const phCfg = String(rootCfg.phonemes || '').trim();
   const phCands = [
     phCfg ? joinRel(rootRel, phCfg) : '',
@@ -273,6 +287,9 @@ export async function inspectOpfsVoicebank(vbDir: FileSystemDirectoryHandle): Pr
     rootRel,
     acousticRel,
     vocoderRel,
+    durRel,
+    pitchRel,
+    varianceRel,
     phonemesRel,
     languagesRel,
     dictRels,

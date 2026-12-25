@@ -29,18 +29,31 @@ const (
 
 var ErrInvalidRenderRequest = errors.New("invalid SVS render request")
 
+type ExpressionParams struct {
+	Breathiness  float64  `json:"breathiness,omitempty"`
+	Tension      float64  `json:"tension,omitempty"`
+	Gender       float64  `json:"gender,omitempty"`
+	Velocity     *float64 `json:"velocity,omitempty"`
+	VibratoDepth *float64 `json:"vibratoDepth,omitempty"`
+	AutoBreath   *bool    `json:"autoBreath,omitempty"`
+}
+
 type PhraseNote struct {
-	Midi     int     `json:"midi"`
-	StartSec float64 `json:"startSec"`
-	DurSec   float64 `json:"durSec"`
-	Lyric    string  `json:"lyric"`
-	Ruby     string  `json:"ruby,omitempty"`
+	Midi         int     `json:"midi"`
+	StartSec     float64 `json:"startSec"`
+	DurSec       float64 `json:"durSec"`
+	Lyric        string  `json:"lyric"`
+	Ruby         string  `json:"ruby,omitempty"`
+	Velocity     int     `json:"velocity,omitempty"`
+	IsGliss      bool    `json:"isGliss,omitempty"`
+	BreathBefore bool    `json:"breathBefore,omitempty"`
 }
 
 type RenderRequest struct {
-	VoicebankID string       `json:"voicebankId"`
-	Lang        string       `json:"lang"`
-	Notes       []PhraseNote `json:"notes"`
+	VoicebankID string            `json:"voicebankId"`
+	Lang        string            `json:"lang"`
+	Notes       []PhraseNote      `json:"notes"`
+	Expression  *ExpressionParams `json:"expression,omitempty"`
 }
 
 type InstallProgress struct {
@@ -499,10 +512,10 @@ func (m *Manager) RenderPhrase(ctx context.Context, req RenderRequest) (wav []by
 	}
 	lang := strings.TrimSpace(req.Lang)
 	if lang == "" {
-		lang = "mandarin"
+		lang = "auto"
 	}
 	vbStamp := fmt.Sprintf("%s|%d", vb.InstalledAt, vb.SizeBytes)
-	key := CacheKeyForRequest(vb.ID, vbStamp, lang, req.Notes)
+	key := CacheKeyForRequestWithExpr(vb.ID, vbStamp, lang, req.Notes, req.Expression)
 	if hit, ok := m.cache.Get(key); ok {
 		return hit, true, vb.Name, nil
 	}
@@ -515,20 +528,24 @@ func (m *Manager) RenderPhrase(ctx context.Context, req RenderRequest) (wav []by
 		return nil, false, "", fmt.Errorf("声库 %q 当前不可用或已被移除", req.VoicebankID)
 	}
 	vbStamp = fmt.Sprintf("%s|%d", vb.InstalledAt, vb.SizeBytes)
-	key = CacheKeyForRequest(vb.ID, vbStamp, lang, req.Notes)
+	key = CacheKeyForRequestWithExpr(vb.ID, vbStamp, lang, req.Notes, req.Expression)
 	if hit, ok := m.cache.Get(key); ok {
 		return hit, true, vb.Name, nil
 	}
 	outWav := m.cache.PathForKey(key)
 	rctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	resp, err := m.callWorkerLocked(rctx, map[string]any{
+	payload := map[string]any{
 		"cmd":          "render_phrase",
 		"voicebankDir": vb.InstallDir,
 		"outWav":       outWav,
 		"lang":         lang,
 		"notes":        req.Notes,
-	})
+	}
+	if req.Expression != nil {
+		payload["expression"] = req.Expression
+	}
+	resp, err := m.callWorkerLocked(rctx, payload)
 	if err != nil {
 		return nil, false, vb.Name, err
 	}
@@ -801,7 +818,7 @@ func downloadZipOnce(
 	if err != nil {
 		return 0, 0, err
 	}
-	req.Header.Set("User-Agent", "TympStudio-SVS/1.5.4")
+	req.Header.Set("User-Agent", "TympStudio-SVS/1.6.0")
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, 0, err

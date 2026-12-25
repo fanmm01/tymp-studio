@@ -1,13 +1,18 @@
 /**
- * Android APK automatic update checker & release resolver.
- * Default strategy: official self-hosted server primary (http://154.8.155.71:27865/api/v1/releases/latest
- * while xingxu-fz.fun is undergoing ICP filing review),
- * silently falling back to Gitee (fan-yixu/tymp-studio) and then GitHub (fanmm01/tymp-studio).
+ * Android APK & Web OTA automatic update checker & release resolver.
+ * Default strategy: official self-hosted HTTPS domain primary (https://xingxu-fz.fun/api/v1/releases/latest),
+ * with emergency direct-IP fallback (http://154.8.155.71:27865) on DNS issues,
+ * then silently falling back to Gitee (fan-yixu/tymp-studio) and GitHub (fanmm01/tymp-studio).
  */
 import pkg from '../../package.json';
-import { getNativeAppInfo, isCapacitorNative, nativeFetchReleaseText } from './mobileBridge';
+import {
+  getNativeAppInfo,
+  isCapacitorNative,
+  nativeFetchReleaseText,
+  nativeGetActiveBundleInfo,
+} from './mobileBridge';
 
-export const APP_BUNDLE_VERSION: string = (pkg as { version?: string }).version || '1.5.4';
+export const APP_BUNDLE_VERSION: string = (pkg as { version?: string }).version || '1.6.0';
 
 export type UpdateSourcePolicy =
   | 'server-first'
@@ -32,6 +37,14 @@ export interface ReleaseAssetInfo {
   sha256?: string | null;
 }
 
+export interface WebBundleUpdateInfo {
+  version: string;
+  url: string;
+  sha256: string;
+  size: number | null;
+  minNativeVersionCode: number;
+}
+
 export interface UpdateCheckResult {
   status: 'update-available' | 'up-to-date' | 'no-release' | 'error';
   currentVersion: string;
@@ -47,6 +60,7 @@ export interface UpdateCheckResult {
   apkName: string | null;
   apkSize: number | null;
   expectedSha256: string | null;
+  webBundle?: WebBundleUpdateInfo | null;
   releasePageUrl: string;
   errorMessage: string | null;
   checkedAt: number;
@@ -56,8 +70,8 @@ const PREFS_KEY = 'tymp_apk_update_prefs_v1';
 const CURRENT_POLICY_VERSION = 2;
 export const AUTO_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000; // 12 hours
 
-export const DEFAULT_UPDATE_SERVER_URL = 'http://154.8.155.71:27865';
-export const DEFAULT_UPDATE_SERVER_FALLBACK_URL = 'https://xingxu-fz.fun';
+export const DEFAULT_UPDATE_SERVER_URL = 'https://xingxu-fz.fun';
+export const DEFAULT_UPDATE_SERVER_FALLBACK_URL = 'http://154.8.155.71:27865';
 export const GITEE_OWNER = 'fan-yixu';
 export const GITEE_REPO_CANDIDATES = ['tymp-studio', 'tymp-studio.git'] as const;
 export const GITHUB_OWNER = 'fanmm01';
@@ -300,6 +314,14 @@ interface RawReleaseRecord {
   published_at?: string;
   prerelease?: boolean;
   draft?: boolean;
+  webBundle?: {
+    version?: string;
+    name?: string;
+    url?: string;
+    sha256?: string;
+    size?: number;
+    minNativeVersionCode?: number;
+  };
   assets?: Array<{
     name?: string;
     browser_download_url?: string;
@@ -317,6 +339,7 @@ interface ParsedSourceRelease {
   publishedAt: string | null;
   releasePageUrl: string;
   assets: ReleaseAssetInfo[];
+  webBundle?: WebBundleUpdateInfo | null;
 }
 
 function resolveMaybeRelativeUrl(rawUrl: string, baseUrl?: string): string {
@@ -327,19 +350,27 @@ function resolveMaybeRelativeUrl(rawUrl: string, baseUrl?: string): string {
     if (trimmed.startsWith('/')) {
       return `${cleanBase}${trimmed}`;
     }
-    // If querying via direct IP while the domain is under ICP review, keep release asset downloads on the IP origin.
-    if (cleanBase === DEFAULT_UPDATE_SERVER_URL) {
-      try {
-        const parsed = new URL(trimmed);
-        if (
-          parsed.hostname.toLowerCase() === 'xingxu-fz.fun' &&
-          parsed.pathname.startsWith('/api/v1/releases/')
-        ) {
-          return `${cleanBase}${parsed.pathname}${parsed.search}`;
-        }
-      } catch {
-        // fall through
+    // Keep asset downloads aligned with the origin that served /api/v1/releases/latest:
+    // - Primary HTTPS domain upgrades any legacy IP release asset URL to https://xingxu-fz.fun
+    // - Emergency IP fallback rewrites domain release asset URLs onto the IP origin
+    try {
+      const parsed = new URL(trimmed);
+      if (
+        cleanBase === DEFAULT_UPDATE_SERVER_URL &&
+        parsed.hostname === '154.8.155.71' &&
+        parsed.pathname.startsWith('/api/v1/releases/')
+      ) {
+        return `${cleanBase}${parsed.pathname}${parsed.search}`;
       }
+      if (
+        cleanBase === DEFAULT_UPDATE_SERVER_FALLBACK_URL &&
+        parsed.hostname.toLowerCase() === 'xingxu-fz.fun' &&
+        parsed.pathname.startsWith('/api/v1/releases/')
+      ) {
+        return `${cleanBase}${parsed.pathname}${parsed.search}`;
+      }
+    } catch {
+      // fall through
     }
   }
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
@@ -369,9 +400,8 @@ function buildServerReleaseCandidates(customServerUrls?: string[]): string[] {
   if (customServerUrls && customServerUrls.length > 0) {
     return customServerUrls.map((u) => u.trim().replace(/\/+$/, '')).filter(Boolean);
   }
-  // Connect to official update server via direct IP while xingxu-fz.fun undergoes ICP filing review.
-  // Android native uses HttpURLConnection (no mixed-content block).
-  return [DEFAULT_UPDATE_SERVER_URL];
+  // Primary: official ICP-filed HTTPS domain; fallback: legacy direct IP on DNS disruption.
+  return [DEFAULT_UPDATE_SERVER_URL, DEFAULT_UPDATE_SERVER_FALLBACK_URL];
 }
 
 async function fetchLatestFromServer(
@@ -396,11 +426,21 @@ async function fetchLatestFromServer(
           const giteeTagUrl = `https://gitee.com/${GITEE_OWNER}/${GITEE_REPO_CANDIDATES[0]}/releases/tag/${encodeURIComponent(tag)}`;
           const fallbackHtmlUrl = base.startsWith('https://') ? `${base}/` : giteeTagUrl;
           const rawHtmlUrl = typeof rec.html_url === 'string' ? rec.html_url.trim() : '';
-          const isPendingDomainUrl = /^https?:\/\/xingxu-fz\.fun(?:\/|$)/i.test(rawHtmlUrl);
-          const htmlUrl =
-            rawHtmlUrl && isSafeReleaseDownloadUrl(rawHtmlUrl) && !(base === DEFAULT_UPDATE_SERVER_URL && isPendingDomainUrl)
-              ? rawHtmlUrl
-              : fallbackHtmlUrl;
+          const htmlUrl = rawHtmlUrl && isSafeReleaseDownloadUrl(rawHtmlUrl) ? rawHtmlUrl : fallbackHtmlUrl;
+          let parsedWebBundle: WebBundleUpdateInfo | null = null;
+          if (rec.webBundle && typeof rec.webBundle.url === 'string' && typeof rec.webBundle.sha256 === 'string') {
+            const wbUrl = resolveMaybeRelativeUrl(rec.webBundle.url, base);
+            const wbSha = rec.webBundle.sha256.trim().toLowerCase();
+            if (isSafeReleaseDownloadUrl(wbUrl) && /^[0-9a-f]{64}$/.test(wbSha)) {
+              parsedWebBundle = {
+                version: normalizeVersionTag(rec.webBundle.version || tag),
+                url: wbUrl,
+                sha256: wbSha,
+                size: typeof rec.webBundle.size === 'number' && Number.isFinite(rec.webBundle.size) ? rec.webBundle.size : null,
+                minNativeVersionCode: typeof rec.webBundle.minNativeVersionCode === 'number' ? rec.webBundle.minNativeVersionCode : 0,
+              };
+            }
+          }
           return {
             release: {
               source: 'server',
@@ -411,6 +451,7 @@ async function fetchLatestFromServer(
               publishedAt: rec.published_at || rec.created_at || null,
               releasePageUrl: htmlUrl,
               assets: normalizeAssets(rec.assets, base),
+              webBundle: parsedWebBundle,
             },
             noRelease: false,
             error: null,
@@ -574,10 +615,18 @@ export async function checkForAppUpdate(opts?: {
   let currentVersion = opts?.currentVersion ?? APP_BUNDLE_VERSION;
   let currentVersionCode = opts?.currentVersionCode ?? null;
   if (!opts?.currentVersion) {
-    const nativeInfo = await getNativeAppInfo();
-    if (nativeInfo?.versionName) {
-      currentVersion = nativeInfo.versionName;
+    const [nativeInfo, otaInfo] = await Promise.all([
+      getNativeAppInfo().catch(() => null),
+      nativeGetActiveBundleInfo().catch(() => null),
+    ]);
+    if (nativeInfo) {
       currentVersionCode = nativeInfo.versionCode;
+      if (nativeInfo.versionName && compareSemver(nativeInfo.versionName, currentVersion) > 0) {
+        currentVersion = nativeInfo.versionName;
+      }
+    }
+    if (otaInfo?.isOtaActive && otaInfo.activeVersion && compareSemver(otaInfo.activeVersion, currentVersion) > 0) {
+      currentVersion = otaInfo.activeVersion;
     }
   }
 
@@ -695,6 +744,23 @@ export async function checkForAppUpdate(opts?: {
   const apkAsset = pickPreferredApkAsset(resolved.assets);
   const expectedSha256 = newer ? await resolveExpectedSha256(resolved, apkAsset, fetchText) : null;
 
+  let webBundle: WebBundleUpdateInfo | null = resolved.webBundle ?? null;
+  if (!webBundle && newer) {
+    const otaAsset = resolved.assets.find((a) => /web-ota\.zip$/i.test(a.name));
+    if (otaAsset && isSafeReleaseDownloadUrl(otaAsset.downloadUrl)) {
+      const otaSha = otaAsset.sha256 || (await resolveExpectedSha256(resolved, otaAsset, fetchText));
+      if (otaSha && /^[0-9a-f]{64}$/.test(otaSha)) {
+        webBundle = {
+          version: resolved.version,
+          url: otaAsset.downloadUrl,
+          sha256: otaSha,
+          size: otaAsset.size,
+          minNativeVersionCode: 0,
+        };
+      }
+    }
+  }
+
   return {
     status: newer ? 'update-available' : 'up-to-date',
     currentVersion,
@@ -710,6 +776,7 @@ export async function checkForAppUpdate(opts?: {
     apkName: apkAsset?.name ?? null,
     apkSize: apkAsset?.size ?? null,
     expectedSha256,
+    webBundle,
     releasePageUrl: resolved.releasePageUrl,
     errorMessage: null,
     checkedAt,

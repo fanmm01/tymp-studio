@@ -188,6 +188,10 @@ func (s *Session) ListTools() []map[string]any {
 			"content": propStr("待校验的完整 .tymp 文本（与 path 二选一，优先使用 content）"),
 			"path":    propStr("待校验的工作区相对路径（自动读取未保存草稿）"),
 		}, nil),
+		toolDef("tymp_audit_score", "乐理与演唱性自检工具（只读）：自动检查人声/器乐音域越界、超 8 秒无换气长乐句、人声超八度大跳及 C99 诊断，返回结构化问题与修改建议", map[string]any{
+			"path":    propStr("工作区相对路径（自动优先读取未保存草稿）"),
+			"content": propStr("可选：直接审校传入的 .tymp 原文"),
+		}, nil),
 	}
 	if s.canPropose {
 		tools = append(tools,
@@ -723,6 +727,29 @@ func (s *Session) CallTool(name string, args map[string]any) (string, bool) {
 			}
 		}
 		b, _ := json.MarshalIndent(res, "", "  ")
+		return string(b), false
+
+	case "tymp_audit_score":
+		content := str("content")
+		source := "inline"
+		if !hasKey("content") || (content == "" && strings.TrimSpace(str("path")) != "") {
+			rel := strings.TrimSpace(str("path"))
+			if rel == "" {
+				return "tymp_audit_score 需要提供 path 或 content 参数", true
+			}
+			loaded, err := s.readScore(ctx, rel)
+			if err != nil {
+				return err.Error(), true
+			}
+			content = loaded.Text
+			source = loaded.Source
+		}
+		raw, err := s.eng.ParseAST(ctx, content, false)
+		if err != nil {
+			return fmt.Sprintf("C core AST parse failed: %v", err), true
+		}
+		report := runScoreTheoryAudit(raw, source)
+		b, _ := json.MarshalIndent(report, "", "  ")
 		return string(b), false
 
 	case "tymp_propose_patch":

@@ -296,6 +296,10 @@ export class LocalWasmBackend implements StudioBackend {
     return localWorkspace.listSnapshots(path, scopeKey);
   }
 
+  public async readSnapshot(path: string, snapId: string, scopeKey?: string) {
+    return localWorkspace.readSnapshot(path, snapId, scopeKey);
+  }
+
   public async restoreSnapshot(path: string, snapId: string, scopeKey?: string): Promise<FileReadResult> {
     const r = await localWorkspace.restoreSnapshot(path, snapId, scopeKey);
     const meta = await localWorkspace.readMeta(path, scopeKey);
@@ -378,6 +382,7 @@ export class LocalWasmBackend implements StudioBackend {
               measuresPerRow: Number(jpOpts.measuresPerRow) || 4,
               showChords: jpOpts.showChords !== false,
               showLyrics: jpOpts.showLyrics !== false,
+              showFretboards: Boolean(jpOpts.showFretboards),
               voiceIndices: Array.isArray(jpOpts.voiceIndices) ? (jpOpts.voiceIndices as number[]) : undefined,
             });
             zipEntries[entryName] = enc.encode(jp.html);
@@ -452,6 +457,7 @@ export class LocalWasmBackend implements StudioBackend {
           measuresPerRow: Number(jpOpts.measuresPerRow) || 4,
           showChords: jpOpts.showChords !== false,
           showLyrics: jpOpts.showLyrics !== false,
+          showFretboards: Boolean(jpOpts.showFretboards),
           voiceIndices: Array.isArray(jpOpts.voiceIndices) ? (jpOpts.voiceIndices as number[]) : undefined,
         });
         return {
@@ -492,6 +498,11 @@ export class LocalWasmBackend implements StudioBackend {
   public async exportDownload(srcPath: string, content: string, request: Record<string, unknown>, fallbackName: string) {
     const res = await this.buildOfflineExportBytes(srcPath, content, request, fallbackName);
     return exportNativeFile(res.filename, res.bytes, res.mime);
+  }
+
+  public async exportMusicXMLText(content: string, workIdx = 0): Promise<string> {
+    const bytes = await wasmCore.exportMusicXML(content, { workIdx });
+    return new TextDecoder('utf-8').decode(bytes);
   }
 
   public async importUpload(file: File, targetPath = '', parts = '', scopeKey?: string) {

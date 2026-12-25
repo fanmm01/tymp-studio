@@ -22,6 +22,7 @@ import type {
   AstResponse,
   AuthStatus,
   AuxMode,
+  ChordAccompMode,
   DesktopCloudAiStatus,
   DesktopCloudStatus,
   EditMode,
@@ -33,7 +34,10 @@ import type {
   PermissionMode,
   PitchMode,
   ProjectMeta,
+  ReverbPreset,
   SparseLyricDraft,
+  SvsExpressionParams,
+  SvsLanguage,
   SystemInfo,
   TurnRecord,
   WorkspaceEntry,
@@ -64,6 +68,8 @@ import {
   updateSessionById,
 } from '../editor/aiSessionManager';
 import { audioEngine } from '../audio/AudioEngine';
+import { loadByokLocalConfig, runDirectByokTurn } from '../ai/directLlmClient';
+import { computeHunkMergedText, extractDiffHunks } from '../editor/hunkDiff';
 import {
   applyThemeToDocument,
   getPresetMeta,
@@ -134,7 +140,10 @@ export type ModalKind =
   | 'theme'
   | 'settings'
   | 'app-update'
-  | 'vocal-synth';
+  | 'vocal-synth'
+  | 'snapshots'
+  | 'transpose'
+  | 'byok-ai';
 
 export interface UnsavedPromptState {
   actionLabel: string;
@@ -234,9 +243,15 @@ interface StudioState {
   loopEnabled: boolean;
   loopRange: [number, number];
   metronome: boolean;
+  countIn: boolean;
+  cantoneseToneLint: boolean;
+  showVirtualPiano: boolean;
+  findBarMode: null | 'find' | 'replace' | 'goto';
   abSource: 'A' | 'B';
 
   // AI state
+  byokEnabled: boolean;
+  byokRevision: number;
   aiSource: AiSource;
   aiSourceExplicit: boolean;
   desktopCloudStatus: DesktopCloudStatus | null;
@@ -345,7 +360,17 @@ interface StudioState {
   setClipboardBundle: (b: VoiceClipboardBundle | null) => void;
   updateLyricDrafts: (drafts: SparseLyricDraft[]) => void;
   updateMixerChannel: (voiceIdx: number, patch: Partial<MixerChannel>) => void;
-  updateVoiceVocalConfig: (voiceIdx: number, engine: 'instrument' | 'diffsinger' | 'formant', singerId?: string) => void;
+  updateVoiceVocalConfig: (
+    voiceIdx: number,
+    engine: 'instrument' | 'diffsinger' | 'formant',
+    singerId?: string,
+    lang?: SvsLanguage
+  ) => void;
+  updateVocalExpression: (patch: Partial<SvsExpressionParams>) => void;
+  updateAudioExtras: (opts: { reverbPreset?: ReverbPreset; chordAccompMode?: ChordAccompMode; countIn?: boolean }) => void;
+  toggleCantoneseToneLint: () => void;
+  toggleVirtualPiano: () => void;
+  setFindBarMode: (mode: null | 'find' | 'replace' | 'goto') => void;
   setLeftTab: (t: LeftTab) => void;
   toggleLeft: () => void;
   setBottomTab: (t: BottomTab) => void;
@@ -385,7 +410,9 @@ interface StudioState {
   renameAiSession: (sessionId: string, title: string) => void;
   deleteAiSession: (sessionId: string) => void;
   clearAllAiSessions: (scope?: AiSource | 'all') => void;
+  setByokEnabled: (enabled: boolean) => void;
   acceptProposal: (id: string) => Promise<void>;
+  acceptProposalPartial: (id: string, acceptedHunkIds: string[]) => Promise<void>;
   rejectProposal: (id: string) => Promise<void>;
   rollbackTurn: (turnId: string) => Promise<void>;
   openAiArtifact: (artifact: AiArtifactInfo) => Promise<void>;
@@ -400,6 +427,7 @@ interface StudioState {
 let parseTimer: ReturnType<typeof setTimeout> | null = null;
 let parseSeq = 0;
 let docGeneration = 0;
+let byokAbortController: AbortController | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 let inFlight: Promise<boolean> | null = null;
 let approving = false;
@@ -858,8 +886,14 @@ export const useStudioStore = create<StudioState>((set, get) => {
     loopEnabled: false,
     loopRange: [0, 32],
     metronome: false,
+    countIn: false,
+    cantoneseToneLint: false,
+    showVirtualPiano: false,
+    findBarMode: null,
     abSource: 'A',
 
+    byokEnabled: loadByokLocalConfig().enabled,
+    byokRevision: 0,
     aiSource: initialDesktopAiSource.source,
     aiSourceExplicit: initialDesktopAiSource.explicit,
     desktopCloudStatus: null,
@@ -1223,7 +1257,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
       cancelPendingParse();
       audioEngine.stop(false);
       audioEngine.setMixer({});
-      audioEngine.setVocalConfig?.({}, {}, []);
+      audioEngine.setVocalConfig?.({}, {}, [], {}, {});
+      audioEngine.setMixExtras?.({ reverbPreset: 'off', chordAccompMode: 'off' });
       set({
         filePath: '',
         fileDisplayPath: '',
@@ -1316,8 +1351,15 @@ export const useStudioStore = create<StudioState>((set, get) => {
       audioEngine.setVocalConfig?.(
         meta.vocalEngineByVoice ?? {},
         meta.vocalSingerByVoice ?? {},
-        meta.lyricPronunciations ?? []
+        meta.lyricPronunciations ?? [],
+        meta.vocalLangByVoice ?? {},
+        meta.vocalExpression ?? {}
       );
+      audioEngine.setMixExtras?.({
+        reverbPreset: meta.reverbPreset ?? 'off',
+        chordAccompMode: meta.chordAccompMode ?? 'off',
+        countIn: get().countIn,
+      });
       // Restore any remote-mode unsaved draft stashed during an automatic expired-session logout
       let restoredContent = res.content;
       let restoredDirty = false;
@@ -2177,17 +2219,58 @@ export const useStudioStore = create<StudioState>((set, get) => {
       persistMetaDebounced(get().filePath, meta);
     },
 
-    updateVoiceVocalConfig: (voiceIdx, engine, singerId) => {
+    updateVoiceVocalConfig: (voiceIdx, engine, singerId, lang) => {
       const key = String(voiceIdx);
       const prevEng = get().meta.vocalEngineByVoice ?? {};
       const prevSng = get().meta.vocalSingerByVoice ?? {};
+      const prevLang = get().meta.vocalLangByVoice ?? {};
       const nextEng = { ...prevEng, [key]: engine };
       const nextSng = singerId ? { ...prevSng, [key]: singerId } : prevSng;
-      const meta = { ...get().meta, vocalEngineByVoice: nextEng, vocalSingerByVoice: nextSng };
-      audioEngine.setVocalConfig?.(nextEng, nextSng);
+      const nextLang = lang ? { ...prevLang, [key]: lang } : prevLang;
+      const meta = {
+        ...get().meta,
+        vocalEngineByVoice: nextEng,
+        vocalSingerByVoice: nextSng,
+        vocalLangByVoice: nextLang,
+      };
+      audioEngine.setVocalConfig?.(nextEng, nextSng, undefined, nextLang, meta.vocalExpression);
       set({ meta });
       persistMetaDebounced(get().filePath, meta);
     },
+
+    updateVocalExpression: (patch) => {
+      const prev = get().meta.vocalExpression ?? {};
+      const nextExpr: SvsExpressionParams = { ...prev, ...patch };
+      const meta = { ...get().meta, vocalExpression: nextExpr };
+      audioEngine.setVocalConfig?.(
+        meta.vocalEngineByVoice ?? {},
+        meta.vocalSingerByVoice ?? {},
+        undefined,
+        meta.vocalLangByVoice ?? {},
+        nextExpr
+      );
+      set({ meta });
+      persistMetaDebounced(get().filePath, meta);
+    },
+
+    updateAudioExtras: (opts) => {
+      const patchMeta: Partial<ProjectMeta> = {};
+      if (opts.reverbPreset !== undefined) patchMeta.reverbPreset = opts.reverbPreset;
+      if (opts.chordAccompMode !== undefined) patchMeta.chordAccompMode = opts.chordAccompMode;
+      const nextMeta = Object.keys(patchMeta).length > 0 ? { ...get().meta, ...patchMeta } : get().meta;
+      audioEngine.setMixExtras?.(opts);
+      set((s) => ({
+        meta: nextMeta,
+        countIn: opts.countIn !== undefined ? opts.countIn : s.countIn,
+      }));
+      if (Object.keys(patchMeta).length > 0) {
+        persistMetaDebounced(get().filePath, nextMeta);
+      }
+    },
+
+    toggleCantoneseToneLint: () => set((s) => ({ cantoneseToneLint: !s.cantoneseToneLint })),
+    toggleVirtualPiano: () => set((s) => ({ showVirtualPiano: !s.showVirtualPiano })),
+    setFindBarMode: (findBarMode) => set({ findBarMode }),
 
     setLeftTab: (leftTab) => set({ leftTab, showLeft: true }),
     toggleLeft: () => set((s) => ({ showLeft: !s.showLeft })),
@@ -2823,35 +2906,40 @@ export const useStudioStore = create<StudioState>((set, get) => {
       );
     },
 
+    setByokEnabled: (byokEnabled) => set((s) => ({ byokEnabled, byokRevision: s.byokRevision + 1 })),
+
     sendAiPrompt: async (prompt, selectionNote) => {
       const st = get();
       if (!prompt.trim()) return;
-      const useDesktopCloud = isWailsDesktop() && st.aiSource === 'cloud';
+      const byokCfg = loadByokLocalConfig();
+      const useByok = st.byokEnabled && byokCfg.enabled;
+      const useDesktopCloud = !useByok && isWailsDesktop() && st.aiSource === 'cloud';
       const activeSource: AiSource = useDesktopCloud ? 'cloud' : 'local';
 
-      if (useDesktopCloud) {
-        if (!st.desktopCloudStatus?.connected) {
-          st.showToast('使用云端 agy 前请先登录云端账号', 'warn');
-          return;
-        }
-        if (st.desktopCloudStatus.aiAccess === false || st.cloudAiStatus?.aiAccess === false) {
-          st.showToast('云端 AI 辅助编曲需先输入邀请码解锁', 'warn');
-          return;
-        }
-        if (st.cloudAiStatus && !st.cloudAiStatus.status.hasAgy) {
-          st.showToast('云端服务器未检测到可用的 agy CLI', 'warn');
-          return;
-        }
-      } else if (isWailsDesktop()) {
-        // Desktop local agy: zero login / zero invite code required, strictly gated on local agy detection!
-        if (!st.system?.ai.hasAgy) {
-          st.showToast('未检测到本机 agy CLI，请先安装本机 agy 或切换至「云端 agy」', 'warn');
-          return;
-        }
-      } else {
-        if (st.auth?.authEnabled && st.auth.aiAccess === false) {
-          st.showToast('AI 辅助编曲需先输入邀请码解锁', 'warn');
-          return;
+      if (!useByok) {
+        if (useDesktopCloud) {
+          if (!st.desktopCloudStatus?.connected) {
+            st.showToast('使用云端 agy 前请先登录云端账号', 'warn');
+            return;
+          }
+          if (st.desktopCloudStatus.aiAccess === false || st.cloudAiStatus?.aiAccess === false) {
+            st.showToast('云端 AI 辅助编曲需先输入邀请码解锁', 'warn');
+            return;
+          }
+          if (st.cloudAiStatus && !st.cloudAiStatus.status.hasAgy) {
+            st.showToast('云端服务器未检测到可用的 agy CLI', 'warn');
+            return;
+          }
+        } else if (isWailsDesktop()) {
+          if (!st.system?.ai.hasAgy) {
+            st.showToast('未检测到本机 agy CLI，可安装本机 agy、切换「云端 agy」或启用「自带 Key (BYOK)」', 'warn');
+            return;
+          }
+        } else {
+          if (st.auth?.authEnabled && st.auth.aiAccess === false) {
+            st.showToast('AI 辅助编曲需先输入邀请码解锁，或点击「自带 Key」直连自有模型', 'warn');
+            return;
+          }
         }
       }
 
@@ -2918,6 +3006,142 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
       const sendTag = { filePath: targetFilePath, sessionId: targetSessionId!, source: activeSource };
       pendingAiSend = sendTag;
+      if (useByok) {
+        const reqGen = docGeneration;
+        const turnId = `byok-turn-${Date.now()}`;
+        const aiMsgId = `a-byok-${Date.now()}`;
+        const ac = new AbortController();
+        if (byokAbortController) {
+          try { byokAbortController.abort(); } catch { /* ignore */ }
+        }
+        byokAbortController = ac;
+        const pendingAiMsg: ChatMessage = {
+          id: aiMsgId,
+          role: 'ai',
+          turnId,
+          requestedModel: byokCfg.model,
+          text: '',
+          thoughts: [],
+          tools: ['tymp_audit_score'],
+          pending: true,
+          timestamp: new Date().toISOString(),
+        };
+        const withPending = updateSessionById(get().aiSessions, targetSessionId!, (sess) => ({
+          ...sess,
+          updatedAt: new Date().toISOString(),
+          messages: [...sess.messages, pendingAiMsg],
+        }));
+        set({
+          activeTurnId: turnId,
+          activeTurnSource: 'local',
+          activeTurnSessionId: targetSessionId,
+          activeTurnFilePath: targetFilePath,
+          aiSessions: withPending,
+          messages: withPending.find((x) => x.id === targetSessionId)?.messages ?? get().messages,
+        });
+        try {
+          const hist = activeAfterUser.messages
+            .slice(-7, -1)
+            .filter((m) => !m.pending && m.text.trim())
+            .map((m) => ({
+              role: (m.role === 'ai' ? 'assistant' : 'user') as 'user' | 'assistant',
+              content: m.text,
+            }));
+          const res = await runDirectByokTurn({
+            cfg: byokCfg,
+            filePath: targetFilePath,
+            currentText: st.content,
+            currentAst: st.ast,
+            prompt,
+            selectionNote,
+            history: hist,
+            signal: ac.signal,
+          });
+          if (byokAbortController === ac) byokAbortController = null;
+          let metaToPersist: ProjectMeta | null = null;
+          set((cur) => {
+            const clearingTurn = cur.activeTurnId === turnId
+              ? {
+                  activeTurnId: null,
+                  activeTurnSource: null,
+                  activeTurnSessionId: null,
+                  activeTurnFilePath: null,
+                }
+              : {};
+            // Guard against cross-file corruption if user switched scores while BYOK request was in flight
+            if (docGeneration !== reqGen || cur.filePath !== targetFilePath) {
+              return clearingTurn;
+            }
+            const doneSessions = updateSessionById(cur.aiSessions, targetSessionId!, (sess) => ({
+              ...sess,
+              lastModel: res.model,
+              updatedAt: new Date().toISOString(),
+              messages: sess.messages.map((m) =>
+                m.id === aiMsgId
+                  ? {
+                      ...m,
+                      model: res.model,
+                      text: res.replyText,
+                      tools: res.proposal ? ['tymp_audit_score', 'tymp_propose_patch'] : ['tymp_audit_score'],
+                      pending: false,
+                    }
+                  : m
+              ),
+            }));
+            const metaDone = applySessionsToMeta(cur.meta, doneSessions, cur.activeLocalAiSessionId, cur.activeCloudAiSessionId);
+            metaToPersist = metaDone;
+            const viewingOwner = cur.activeAiSessionId === targetSessionId;
+            return {
+              ...clearingTurn,
+              aiSessions: doneSessions,
+              messages: viewingOwner
+                ? (doneSessions.find((x) => x.id === targetSessionId)?.messages ?? cur.messages)
+                : cur.messages,
+              meta: metaDone,
+              proposals: res.proposal ? [res.proposal, ...cur.proposals] : cur.proposals,
+              activeDiffProposalId: res.proposal ? res.proposal.id : cur.activeDiffProposalId,
+            };
+          });
+          if (metaToPersist) {
+            persistMetaDebounced(targetFilePath, metaToPersist);
+          }
+        } catch (err) {
+          if (byokAbortController === ac) byokAbortController = null;
+          const aborted = ac.signal.aborted;
+          const msg = aborted ? '已手动终止本次 BYOK AI 执行' : (err instanceof Error ? err.message : String(err));
+          set((cur) => {
+            const clearingTurn = cur.activeTurnId === turnId
+              ? {
+                  activeTurnId: null,
+                  activeTurnSource: null,
+                  activeTurnSessionId: null,
+                  activeTurnFilePath: null,
+                }
+              : {};
+            if (docGeneration !== reqGen || cur.filePath !== targetFilePath) {
+              return clearingTurn;
+            }
+            const errSessions = updateSessionById(cur.aiSessions, targetSessionId!, (sess) => ({
+              ...sess,
+              messages: sess.messages.map((m) => (m.id === aiMsgId ? { ...m, error: msg, pending: false } : m)),
+            }));
+            const viewingOwner = cur.activeAiSessionId === targetSessionId;
+            return {
+              ...clearingTurn,
+              aiSessions: errSessions,
+              messages: viewingOwner
+                ? (errSessions.find((x) => x.id === targetSessionId)?.messages ?? cur.messages)
+                : cur.messages,
+            };
+          });
+          if (!aborted) {
+            get().showToast(`BYOK AI 调用失败: ${msg}`, 'danger');
+          }
+        } finally {
+          if (pendingAiSend === sendTag) pendingAiSend = null;
+        }
+        return;
+      }
       try {
         const effectiveModelForEffort = st.aiModel || st.aiDefaultModel || '';
         const chatPayload = {
@@ -3046,6 +3270,57 @@ export const useStudioStore = create<StudioState>((set, get) => {
       const st = get();
       const tid = st.activeTurnId;
       if (!tid) return;
+      if (tid.startsWith('byok-turn-')) {
+        if (byokAbortController) {
+          try { byokAbortController.abort(); } catch { /* ignore */ }
+          byokAbortController = null;
+        }
+        const ownerSessId = st.activeTurnSessionId ?? st.activeAiSessionId;
+        const ownerFile = st.activeTurnFilePath;
+        const nowIso = new Date().toISOString();
+        set((s) => {
+          let nextSessions = s.aiSessions;
+          let nextMessages = s.messages;
+          let nextMeta = s.meta;
+          if (
+            (!ownerFile || ownerFile === s.filePath) &&
+            ownerSessId &&
+            s.aiSessions.some((x) => x.id === ownerSessId)
+          ) {
+            nextSessions = updateSessionById(s.aiSessions, ownerSessId, (sess) => ({
+              ...sess,
+              updatedAt: nowIso,
+              messages: sess.messages.map((m) =>
+                m.role === 'ai' && m.turnId === tid && m.pending
+                  ? { ...m, pending: false, error: m.error || '已手动终止本次 BYOK AI 执行' }
+                  : m
+              ),
+            }));
+            const own = nextSessions.find((x) => x.id === ownerSessId);
+            if (ownerSessId === s.activeAiSessionId && own) {
+              nextMessages = own.messages;
+            }
+            nextMeta = applySessionsToMeta(
+              s.meta,
+              nextSessions,
+              s.activeLocalAiSessionId,
+              s.activeCloudAiSessionId
+            );
+            persistMetaImmediate(s.filePath, nextMeta);
+          }
+          return {
+            aiSessions: nextSessions,
+            messages: nextMessages,
+            meta: nextMeta,
+            activeTurnId: null,
+            activeTurnSource: null,
+            activeTurnSessionId: null,
+            activeTurnFilePath: null,
+          };
+        });
+        get().showToast('已终止本次 BYOK AI 请求', 'warn');
+        return;
+      }
       const useDesktopCloud = isWailsDesktop() && (st.activeTurnSource ?? st.aiSource) === 'cloud';
       try {
         if (useDesktopCloud) await desktopCloud.aiKill(tid);
@@ -3322,6 +3597,34 @@ export const useStudioStore = create<StudioState>((set, get) => {
       const reqEditVer = editVersion;
       const reqContent = before.content;
       if (approving || inFlight) return;
+      if (targetProp && targetProp.id.startsWith('byok-')) {
+        if (targetProp.filePath !== before.filePath) {
+          get().showToast('该 BYOK 补丁属于其他乐谱文件，请切回对应文件后再审批', 'warn');
+          return;
+        }
+        cancelPendingParse();
+        editVersion++;
+        parsedContent = targetProp.proposedText;
+        const entry: AppliedUndo = {
+          label: `BYOK 补丁: ${targetProp.explanation.slice(0, 24)}`,
+          beforeText: before.content,
+          afterText: targetProp.proposedText,
+          prevCaret: before.caret,
+          nextCaret: before.caret,
+        };
+        set((s) => ({
+          content: targetProp.proposedText,
+          dirty: true,
+          undoStack: [...s.undoStack.slice(-199), entry],
+          redoStack: [],
+          ast: targetProp.previewAst ?? s.ast,
+          activeDiffProposalId: s.activeDiffProposalId === id ? null : s.activeDiffProposalId,
+          proposals: s.proposals.map((x) => (x.id === id ? { ...x, status: 'accepted' } : x)),
+        }));
+        scheduleSave(get());
+        get().showToast('已接受 BYOK AI 补丁并写入 Undo 栈', 'success');
+        return;
+      }
       approving = true;
       try {
         const p = useDesktopCloud
@@ -3390,9 +3693,92 @@ export const useStudioStore = create<StudioState>((set, get) => {
       }
     },
 
+    acceptProposalPartial: async (id, acceptedHunkIds) => {
+      const before = get();
+      const targetProp = before.proposals.find((x) => x.id === id);
+      if (!targetProp) return;
+      if (targetProp.filePath !== before.filePath) {
+        get().showToast('该 AI 补丁属于其他乐谱文件，请切回对应文件后再执行局部审批', 'warn');
+        return;
+      }
+      if (before.dirty) {
+        get().showToast('当前谱面有未保存的人工编辑，请先保存或撤销后再审批该 AI 补丁', 'warn');
+        return;
+      }
+      const hunks = extractDiffHunks(targetProp.originalText, targetProp.proposedText);
+      const idSet = new Set(acceptedHunkIds);
+      if (idSet.size === 0) {
+        get().showToast('请至少勾选 1 个改动块', 'warn');
+        return;
+      }
+      if (idSet.size === hunks.length) {
+        await get().acceptProposal(id);
+        return;
+      }
+      if (approving || inFlight) return;
+      const reqGen = docGeneration;
+      const reqEditVer = editVersion;
+      const reqContent = before.content;
+      const merged = computeHunkMergedText(targetProp.originalText, hunks, idSet);
+      approving = true;
+      try {
+        const parsedAst = await api.parseAST(merged);
+        const cur = get();
+        if (
+          docGeneration !== reqGen ||
+          cur.filePath !== targetProp.filePath ||
+          editVersion !== reqEditVer ||
+          cur.content !== reqContent
+        ) {
+          get().showToast('局部审批校验期间文档已变更，已取消应用以避免覆盖最新编辑', 'warn');
+          return;
+        }
+        cancelPendingParse();
+        editVersion++;
+        parsedContent = merged;
+        const entry: AppliedUndo = {
+          label: `AI 局部采纳 (${idSet.size}/${hunks.length} 块)`,
+          beforeText: cur.content,
+          afterText: merged,
+          prevCaret: cur.caret,
+          nextCaret: cur.caret,
+        };
+        set((s) => ({
+          content: merged,
+          dirty: true,
+          undoStack: [...s.undoStack.slice(-199), entry],
+          redoStack: [],
+          ast: parsedAst,
+          activeDiffProposalId: s.activeDiffProposalId === id ? null : s.activeDiffProposalId,
+          proposals: s.proposals.map((x) => (x.id === id ? { ...x, status: 'accepted' } : x)),
+        }));
+        // Clean up superseded server-side pending proposal quietly if non-BYOK
+        if (!id.startsWith('byok-')) {
+          const useCloud = isWailsDesktop() && (targetProp.source ?? before.aiSource) === 'cloud';
+          void (useCloud ? desktopCloud.aiRejectProposal(id) : api.aiRejectProposal(id)).catch(() => {});
+        }
+        get().showToast(`已局部采纳 ${idSet.size}/${hunks.length} 处改动并写入 Undo 栈`, 'success');
+      } catch (e) {
+        get().showToast(`局部合并校验失败: ${e instanceof Error ? e.message : String(e)}`, 'danger');
+      } finally {
+        if (docGeneration === reqGen) {
+          approving = false;
+          scheduleSave(get());
+        }
+      }
+    },
+
     rejectProposal: async (id) => {
       const before = get();
       const targetProp = before.proposals.find((x) => x.id === id);
+      if (targetProp?.id.startsWith('byok-')) {
+        set((s) => ({
+          proposals: s.proposals.map((x) => (x.id === id ? { ...x, status: 'rejected' } : x)),
+          activeDiffProposalId: s.activeDiffProposalId === id ? null : s.activeDiffProposalId,
+        }));
+        get().showToast('已拒绝 BYOK 补丁', 'info');
+        return;
+      }
       const useDesktopCloud = isWailsDesktop() && (targetProp?.source ?? before.aiSource) === 'cloud';
       try {
         if (useDesktopCloud) await desktopCloud.aiRejectProposal(id);

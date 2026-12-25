@@ -430,6 +430,12 @@ export class RemoteDirectBackend implements StudioBackend {
     );
   }
 
+  public readSnapshot(path: string, snapId: string) {
+    return this.reqJSON<{ content: string }>(
+      `/api/v1/file/snapshot-content?path=${encodeURIComponent(path)}&snapId=${encodeURIComponent(snapId)}`
+    );
+  }
+
   public restoreSnapshot(path: string, snapId: string) {
     return this.reqJSON<FileReadResult>('/api/v1/file/restore', {
       method: 'POST',
@@ -461,12 +467,30 @@ export class RemoteDirectBackend implements StudioBackend {
 
   public renderJianpu(
     content: string,
-    options: { workIdx?: number; voiceIndices?: number[]; measuresPerRow?: number; showChords?: boolean; showLyrics?: boolean }
+    options: { workIdx?: number; voiceIndices?: number[]; measuresPerRow?: number; showChords?: boolean; showLyrics?: boolean; showFretboards?: boolean }
   ) {
     return this.reqJSON<{ pages: string[]; html: string }>('/api/v1/jianpu', {
       method: 'POST',
       body: JSON.stringify({ content, options }),
     });
+  }
+
+  public async exportMusicXMLText(content: string, workIdx = 0): Promise<string> {
+    if (wasmCore.isSupported()) {
+      try {
+        const bytes = await wasmCore.exportMusicXML(content, { workIdx });
+        return new TextDecoder('utf-8').decode(bytes);
+      } catch {
+        /* fall back to server */
+      }
+    }
+    const res = await this.rawFetch('/api/v1/export', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ srcPath: 'score.tymp', content, download: true, request: { format: 'musicxml', workIdx } }),
+    });
+    if (!res.ok) throw new Error(`MusicXML HTTP ${res.status}`);
+    return res.text();
   }
 
   public exportToWorkspace(srcPath: string, content: string, request: Record<string, unknown>) {

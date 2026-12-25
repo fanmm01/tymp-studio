@@ -66,6 +66,7 @@ func formatTempoHeader(seg AstTimeSeg) string {
 
 type AstVoice struct {
 	Index      int       `json:"index"`
+	Line       int       `json:"line"`
 	ID         string    `json:"id"`
 	NameEn     string    `json:"nameEn"`
 	NameZh     string    `json:"nameZh"`
@@ -245,6 +246,53 @@ type Options struct {
 	MeasuresPerRow int   `json:"measuresPerRow"`         // default 4
 	ShowChords     bool  `json:"showChords"`
 	ShowLyrics     bool  `json:"showLyrics"`
+	ShowFretboards bool  `json:"showFretboards,omitempty"`
+}
+
+var goGuitarFretboards = map[string][6]int{
+	"C": {-1, 3, 2, 0, 1, 0}, "G": {3, 2, 0, 0, 0, 3}, "D": {-1, -1, 0, 2, 3, 2},
+	"A": {-1, 0, 2, 2, 2, 0}, "E": {0, 2, 2, 1, 0, 0}, "F": {1, 3, 3, 2, 1, 1},
+	"Am": {-1, 0, 2, 2, 1, 0}, "Em": {0, 2, 2, 0, 0, 0}, "Dm": {-1, -1, 0, 2, 3, 1},
+	"Bm": {-1, 2, 4, 4, 3, 2}, "G7": {3, 2, 0, 0, 0, 1}, "C7": {-1, 3, 2, 3, 1, 0},
+	"D7": {-1, -1, 0, 2, 1, 2}, "A7": {-1, 0, 2, 0, 2, 0}, "E7": {0, 2, 0, 1, 0, 0},
+}
+
+func renderGoMiniFretboard(raw string, x, y float64) string {
+	key := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(key, '/'); idx > 0 {
+		key = key[:idx]
+	}
+	frets, ok := goGuitarFretboards[key]
+	if !ok {
+		return ""
+	}
+	const w, h = 18.0, 16.0
+	sx, sy := w/5.0, h/4.0
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf(`<g class="jp-fret" transform="translate(%.1f,%.1f)">`, x, y))
+	b.WriteString(fmt.Sprintf(`<line x1="0" y1="0" x2="%.0f" y2="0" stroke="#111827" stroke-width="1.4"/>`, w))
+	for s := 0; s < 6; s++ {
+		lx := float64(s) * sx
+		b.WriteString(fmt.Sprintf(`<line x1="%.1f" y1="0" x2="%.1f" y2="%.0f" stroke="#6b7280" stroke-width="0.6"/>`, lx, lx, h))
+	}
+	for f := 1; f <= 4; f++ {
+		ly := float64(f) * sy
+		b.WriteString(fmt.Sprintf(`<line x1="0" y1="%.1f" x2="%.0f" y2="%.1f" stroke="#9ca3af" stroke-width="0.5"/>`, ly, w, ly))
+	}
+	for s := 0; s < 6; s++ {
+		fr := frets[s]
+		cx := float64(s) * sx
+		if fr < 0 {
+			b.WriteString(fmt.Sprintf(`<text x="%.1f" y="-1.5" text-anchor="middle" font-size="4.5" fill="#6b7280">x</text>`, cx))
+		} else if fr == 0 {
+			b.WriteString(fmt.Sprintf(`<circle cx="%.1f" cy="-2.5" r="1.1" fill="none" stroke="#374151" stroke-width="0.6"/>`, cx))
+		} else if fr <= 4 {
+			cy := (float64(fr) - 0.5) * sy
+			b.WriteString(fmt.Sprintf(`<circle cx="%.1f" cy="%.1f" r="1.4" fill="#111827"/>`, cx, cy))
+		}
+	}
+	b.WriteString(`</g>`)
+	return b.String()
 }
 
 type Result struct {
@@ -417,9 +465,12 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 		marginTop = 44.0
 		marginBot = 46.0
 		labelW    = 58.0
-		chordRowH = 18.0
 		sysGap    = 26.0
 	)
+	chordRowH := 18.0
+	if opts.ShowFretboards {
+		chordRowH = 42.0
+	}
 	hasAnyRuby := false
 	if opts.ShowLyrics {
 		for _, v := range voices {
@@ -453,7 +504,7 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 		pageNo++
 		cur.Reset()
 		cur.WriteString(fmt.Sprintf(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %.0f %.0f" width="210mm" height="297mm" style="background:#ffffff;font-family:'Noto Sans SC','Microsoft YaHei','PingFang SC',sans-serif">`, pageW, pageH))
-		cur.WriteString(`<defs><style>.jp-num{font-family:'JetBrains Mono','Consolas','Noto Sans SC',monospace;font-weight:600;fill:#111827}.jp-lyr{font-size:11px;fill:#1f2937}.jp-chd{font-family:'Inter','Segoe UI',sans-serif;font-size:10.5px;font-weight:700;fill:#374151}.jp-meta{font-size:12px;fill:#374151}.jp-bar{stroke:#111827;stroke-width:1.1}.jp-ul{stroke:#111827;stroke-width:1.15;stroke-linecap:square}.jp-tie{fill:none;stroke:#111827;stroke-width:1}</style></defs>`)
+		cur.WriteString(`<defs><style>.jp-num{font-family:'JetBrains Mono','Consolas','Noto Sans SC',monospace;font-weight:600;fill:#111827}.jp-note{cursor:pointer}.jp-note:hover .jp-num{fill:#2563eb}.jp-note.jp-active .jp-num,.jp-note.jp-active circle,.jp-note.jp-active .jp-lyr{fill:#4f46e5 !important;font-weight:700}.jp-lyr{font-size:11px;fill:#1f2937}.jp-chd{font-family:'Inter','Segoe UI',sans-serif;font-size:10.5px;font-weight:700;fill:#374151}.jp-meta{font-size:12px;fill:#374151}.jp-bar{stroke:#111827;stroke-width:1.1}.jp-ul{stroke:#111827;stroke-width:1.15;stroke-linecap:square}.jp-tie{fill:none;stroke:#111827;stroke-width:1}</style></defs>`)
 		if pageNo == 1 {
 			cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="72" text-anchor="middle" font-size="24" font-weight="700" fill="#111827">%s</text>`, pageW/2, escXML(w.Title)))
 			if strings.TrimSpace(w.Author) != "" {
@@ -569,9 +620,9 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 		sysX := marginL + labelW
 		sysW := colW * float64(nColsInSys)
 
-		// Measure number tag
-		cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" font-size="9.5" fill="#6b7280">%d</text>`,
-			sysX+2, y+9, mStart+1))
+		// Measure number tag (placed cleanly at left gutter above voice labels to avoid colliding with beat-1 chords)
+		cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="end" font-size="9.5" fill="#6b7280">%d</text>`,
+			sysX-8, y+13, mStart+1))
 
 		// Chords strip
 		staffBaseY := y + 12
@@ -582,6 +633,11 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 				}
 				cx := sysX + float64(ch.Col-cLo)*colW + 4
 				cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" class="jp-chd">%s</text>`, cx, y+13, escXML(ch.Raw)))
+				if opts.ShowFretboards {
+					if fb := renderGoMiniFretboard(ch.Raw, cx, y+21); fb != "" {
+						cur.WriteString(fb)
+					}
+				}
 			}
 			staffBaseY += chordRowH
 		}
@@ -725,6 +781,16 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 					}
 				}
 
+				srcColAttr := nt.Col
+				if nt.SrcCol >= 0 && (nt.SrcCol > 0 || nt.Col == 0) {
+					srcColAttr = nt.SrcCol
+				}
+				durSpan := nt.Dur
+				if durSpan < 1 {
+					durSpan = 1
+				}
+				cur.WriteString(fmt.Sprintf(`<g class="jp-note" data-line="%d" data-col="%d" data-end-col="%d" data-src-col="%d" data-voice="%d">`,
+					v.Line, nt.Col, nt.Col+durSpan, srcColAttr, v.Index))
 				if accStr != "" {
 					accOff := 7.6
 					if isFracGrp {
@@ -951,6 +1017,7 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 							nx, lyrY, escXML(lyr)))
 					}
 				}
+				cur.WriteString(`</g>`)
 			}
 
 			// Draw engraved tuplet brackets with centered numeral

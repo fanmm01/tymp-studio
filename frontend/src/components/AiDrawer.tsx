@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -34,6 +34,8 @@ import {
   formatRelativeSessionTime,
   formatSessionAsMarkdown,
 } from '../editor/aiSessionManager';
+import { extractDiffHunks } from '../editor/hunkDiff';
+import { loadByokLocalConfig } from '../ai/directLlmClient';
 import { selectionSummary } from '../editor/selectionModel';
 import { modelHasEffortSuffix, useStudioStore } from '../store/studioStore';
 import { MarkdownView } from './MarkdownView';
@@ -75,6 +77,8 @@ const PERM_META: Record<PermissionMode, { label: string; tag: string; badgeClass
 export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
   const rightTab = useStudioStore((s) => s.rightTab);
   const setRightTab = useStudioStore((s) => s.setRightTab);
+  const byokEnabled = useStudioStore((s) => s.byokEnabled);
+  const byokRevision = useStudioStore((s) => s.byokRevision);
   const system = useStudioStore((s) => s.system);
   const auth = useStudioStore((s) => s.auth);
   const aiSource = useStudioStore((s) => s.aiSource);
@@ -120,6 +124,7 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
   const clearAllAiSessions = useStudioStore((s) => s.clearAllAiSessions);
   const showToast = useStudioStore((s) => s.showToast);
   const acceptProposal = useStudioStore((s) => s.acceptProposal);
+  const acceptProposalPartial = useStudioStore((s) => s.acceptProposalPartial);
   const rejectProposal = useStudioStore((s) => s.rejectProposal);
   const rollbackTurn = useStudioStore((s) => s.rollbackTurn);
   const setActiveDiffProposal = useStudioStore((s) => s.setActiveDiffProposal);
@@ -144,7 +149,25 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
+  const [expandedHunkPropId, setExpandedHunkPropId] = useState<string | null>(null);
+  const [hunkSelectionByProp, setHunkSelectionByProp] = useState<Record<string, Record<string, boolean>>>({});
   const scrollRef = useRef<HTMLDivElement>(null);
+
+  const byokCfg = useMemo(
+    () => (byokEnabled ? loadByokLocalConfig() : null),
+    [byokEnabled, byokRevision]
+  );
+  const isUsingByok = Boolean(byokEnabled && byokCfg?.enabled);
+
+  const pendingHunksByPropId = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof extractDiffHunks>>();
+    for (const p of proposals) {
+      if (p.status === 'pending') {
+        map.set(p.id, extractDiffHunks(p.originalText, p.proposedText));
+      }
+    }
+    return map;
+  }, [proposals]);
 
   const isDesktop = isWailsDesktop();
   const useDesktopCloud = isDesktop && aiSource === 'cloud';
@@ -171,11 +194,12 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
     : (auth?.username || 'user');
   const isOfflineMode = !isDesktop && engineController.getMode() === 'offline';
   const sendBlocked =
-    isOfflineMode ||
-    aiNeedsCloudLogin ||
-    aiLockedByInvite ||
-    (isDesktop && !useDesktopCloud && !localHasAgy) ||
-    (useDesktopCloud && cloudConnected && cloudAiAccess && cloudAiStatus !== null && !cloudHasAgy);
+    !isUsingByok &&
+    (isOfflineMode ||
+      aiNeedsCloudLogin ||
+      aiLockedByInvite ||
+      (isDesktop && !useDesktopCloud && !localHasAgy) ||
+      (useDesktopCloud && cloudConnected && cloudAiAccess && cloudAiStatus !== null && !cloudHasAgy));
 
   const selLabel = selectionSummary(selections, ast);
   useEffect(() => {
@@ -296,12 +320,27 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
       <div className="tab-strip" style={{ justifyContent: 'space-between', padding: '0 10px', gap: 6 }}>
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 700, fontSize: 12, minWidth: 0, overflow: 'hidden', whiteSpace: 'nowrap' }}>
           <Sparkles size={13} color="var(--accent)" style={{ flexShrink: 0 }} />
-          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>Antigravity AI 编曲</span>
-          <span className={`badge ${pm.badgeClass}`} style={{ flexShrink: 0 }}>{pm.tag}</span>
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+            {isUsingByok ? `BYOK · ${byokCfg?.model || '多模型'}` : 'Antigravity AI 编曲'}
+          </span>
+          <span className={`badge ${isUsingByok ? 'badge-success' : pm.badgeClass}`} style={{ flexShrink: 0 }}>
+            {isUsingByok ? 'BYOK' : pm.tag}
+          </span>
         </span>
-        <button className="btn btn-icon btn-sm" style={{ flexShrink: 0 }} onClick={() => setRightTab(null)} title="隐藏 AI 面板">
-          <X size={13} />
-        </button>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+          <button
+            type="button"
+            className={`btn btn-sm ${isUsingByok ? 'btn-active' : 'btn-ghost-border'}`}
+            style={{ height: 22, fontSize: 10.5, padding: '0 6px' }}
+            onClick={() => setModal('byok-ai')}
+            title="配置自带 API Key (OpenAI / DeepSeek / Gemini / Claude / 本地 Ollama)"
+          >
+            <KeyRound size={11} /> 自带 Key
+          </button>
+          <button className="btn btn-icon btn-sm" style={{ flexShrink: 0 }} onClick={() => setRightTab(null)} title="隐藏 AI 面板">
+            <X size={13} />
+          </button>
+        </div>
       </div>
 
       {/* Desktop Local / Cloud agy Source Switcher */}
@@ -934,7 +973,7 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
         )}
 
         {/* Missing agy notice (local desktop / cloud desktop / web server) */}
-        {!aiNeedsCloudLogin && !aiLockedByInvite && !effectiveHasAgy && (!useDesktopCloud || !cloudAiLoading) && (
+        {!isUsingByok && !aiNeedsCloudLogin && !aiLockedByInvite && !effectiveHasAgy && (!useDesktopCloud || !cloudAiLoading) && (
           <div style={{ fontSize: 10.5, color: 'var(--warn)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, lineHeight: 1.35, flexWrap: 'wrap' }}>
             <span style={{ flex: 1, minWidth: 140 }}>
               {isOfflineMode ? (
@@ -1005,45 +1044,99 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
 
       {/* Scrollable Chat + Patch Proposals + Full-Access Turn Cards */}
       <div ref={scrollRef} className="panel-scroll">
-        {/* Pending Patch Proposals (Tier 2: patch-review) */}
-        {proposals.filter((p) => p.status === 'pending').map((p) => (
-          <div
-            key={p.id}
-            style={{
-              border: `1.5px solid ${activeDiffProposalId === p.id ? 'var(--success)' : 'var(--accent)'}`,
-              background: 'var(--bg-panel-alt)',
-              borderRadius: 9,
-              padding: 9,
-              marginBottom: 10,
-            }}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-              <span className="badge badge-accent">待审批补丁 (REVIEW)</span>
-              <button
-                className="btn btn-sm"
-                style={{ height: 20, fontSize: 10 }}
-                onClick={() => setActiveDiffProposal(activeDiffProposalId === p.id ? null : p.id)}
-              >
-                {activeDiffProposalId === p.id ? '隐藏高亮' : '画布对比'}
-              </button>
+        {/* Pending Patch Proposals (Tier 2: patch-review + Hunk-Level Partial Diff Approval) */}
+        {proposals.filter((p) => p.status === 'pending').map((p) => {
+          const hunks = pendingHunksByPropId.get(p.id) ?? [];
+          const isHunkOpen = expandedHunkPropId === p.id;
+          const selMap = hunkSelectionByProp[p.id] ?? {};
+          const checkedIds = hunks
+            .filter((h) => selMap[h.id] !== false)
+            .map((h) => h.id);
+          return (
+            <div
+              key={p.id}
+              style={{
+                border: `1.5px solid ${activeDiffProposalId === p.id ? 'var(--success)' : 'var(--accent)'}`,
+                background: 'var(--bg-panel-alt)',
+                borderRadius: 9,
+                padding: 9,
+                marginBottom: 10,
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                <span className="badge badge-accent">待审批补丁 (REVIEW)</span>
+                <div style={{ display: 'flex', gap: 4 }}>
+                  {hunks.length > 1 && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost-border"
+                      style={{ height: 20, fontSize: 10 }}
+                      onClick={() => setExpandedHunkPropId(isHunkOpen ? null : p.id)}
+                    >
+                      {isHunkOpen ? '收起分块' : `分块审批 (${hunks.length})`}
+                    </button>
+                  )}
+                  <button
+                    className="btn btn-sm"
+                    style={{ height: 20, fontSize: 10 }}
+                    onClick={() => setActiveDiffProposal(activeDiffProposalId === p.id ? null : p.id)}
+                  >
+                    {activeDiffProposalId === p.id ? '隐藏高亮' : '画布对比'}
+                  </button>
+                </div>
+              </div>
+              <div style={{ fontSize: 12, marginBottom: 8 }}>{p.explanation || 'AI 提议修改乐谱'}</div>
+              {isHunkOpen && hunks.length > 1 && (
+                <div style={{ display: 'grid', gap: 4, marginBottom: 8, padding: 6, borderRadius: 6, background: 'var(--bg-input)', maxHeight: 160, overflowY: 'auto' }}>
+                  {hunks.map((h) => {
+                    const checked = selMap[h.id] !== false;
+                    return (
+                      <label key={h.id} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) =>
+                            setHunkSelectionByProp((prev) => ({
+                              ...prev,
+                              [p.id]: { ...(prev[p.id] ?? {}), [h.id]: e.target.checked },
+                            }))
+                          }
+                        />
+                        <span style={{ fontFamily: 'var(--font-mono)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {h.label} (-{h.origLines.length}/+{h.propLines.length})
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+              <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                <button className="btn btn-sm btn-ghost-border" onClick={() => auditionDiff('A', p.originalAst, p.previewAst)}>
+                  <Play size={11} /> 原版 A
+                </button>
+                <button className="btn btn-sm btn-ghost-border" onClick={() => auditionDiff('B', p.originalAst, p.previewAst)}>
+                  <Play size={11} /> AI 版 B
+                </button>
+                {isHunkOpen && hunks.length > 1 && checkedIds.length > 0 && checkedIds.length < hunks.length ? (
+                  <button
+                    className="btn btn-sm btn-success"
+                    style={{ marginLeft: 'auto' }}
+                    onClick={() => void acceptProposalPartial(p.id, checkedIds)}
+                  >
+                    <Check size={11} /> 仅采纳 {checkedIds.length}/{hunks.length} 块
+                  </button>
+                ) : (
+                  <button className="btn btn-sm btn-success" style={{ marginLeft: 'auto' }} onClick={() => void acceptProposal(p.id)}>
+                    <Check size={11} /> 接受
+                  </button>
+                )}
+                <button className="btn btn-sm btn-danger" onClick={() => void rejectProposal(p.id)}>
+                  <X size={11} /> 拒绝
+                </button>
+              </div>
             </div>
-            <div style={{ fontSize: 12, marginBottom: 8 }}>{p.explanation || 'AI 提议修改乐谱'}</div>
-            <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-              <button className="btn btn-sm btn-ghost-border" onClick={() => auditionDiff('A', p.originalAst, p.previewAst)}>
-                <Play size={11} /> 原版 A
-              </button>
-              <button className="btn btn-sm btn-ghost-border" onClick={() => auditionDiff('B', p.originalAst, p.previewAst)}>
-                <Play size={11} /> AI 版 B
-              </button>
-              <button className="btn btn-sm btn-success" style={{ marginLeft: 'auto' }} onClick={() => void acceptProposal(p.id)}>
-                <Check size={11} /> 接受
-              </button>
-              <button className="btn btn-sm btn-danger" onClick={() => void rejectProposal(p.id)}>
-                <X size={11} /> 拒绝
-              </button>
-            </div>
-          </div>
-        ))}
+          );
+        })}
 
         {/* Applied Turns (Tier 3/4: workspace-auto / host-unrestricted) */}
         {turns.filter((t) => t.changed).slice(0, 5).map((t) => (
@@ -1246,7 +1339,7 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
       </div>
 
       {/* Desktop Cloud Login Gate */}
-      {aiNeedsCloudLogin && (
+      {!isUsingByok && aiNeedsCloudLogin && (
         <div
           data-testid="desktop-cloud-ai-login-gate"
           style={{
@@ -1291,7 +1384,7 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
       )}
 
       {/* Invite-Code Unlock Gate for Registered Accounts Without AI Permission */}
-      {aiLockedByInvite && (
+      {!isUsingByok && aiLockedByInvite && (
         <form
           onSubmit={(e) => void handleRedeemInvite(e)}
           style={{
@@ -1388,17 +1481,19 @@ export const AiDrawer: React.FC<{ width?: number }> = ({ width }) => {
           rows={3}
           disabled={sendBlocked}
           placeholder={
-            aiNeedsCloudLogin
-              ? '请先登录云端账号后再使用云端 agy…'
-              : aiLockedByInvite
-                ? '请先在上方输入邀请码解锁 AI 辅助编曲…'
-                : isDesktop && !useDesktopCloud && !localHasAgy
-                  ? '未检测到本机 agy CLI（请安装本机 agy 或切换至云端 agy）…'
-                  : useDesktopCloud && cloudAiStatus !== null && !cloudHasAgy
-                    ? '云端服务端未检测到 agy CLI…'
-                    : isOfflineMode
-                      ? '离线模式下不可用 AI，请切换在线模式…'
-                      : `输入编曲指令${isDesktop ? (useDesktopCloud ? '（云端 agy）' : '（本机 agy）') : ''}… (Ctrl+Enter 发送)`
+            isUsingByok
+              ? `输入编曲指令（BYOK · ${byokCfg?.model || '多模型'}）… (Ctrl+Enter 发送)`
+              : aiNeedsCloudLogin
+                ? '请先登录云端账号后再使用云端 agy…'
+                : aiLockedByInvite
+                  ? '请先在上方输入邀请码解锁 AI 辅助编曲…'
+                  : isDesktop && !useDesktopCloud && !localHasAgy
+                    ? '未检测到本机 agy CLI（请安装本机 agy 或切换至云端 agy）…'
+                    : useDesktopCloud && cloudAiStatus !== null && !cloudHasAgy
+                      ? '云端服务端未检测到 agy CLI…'
+                      : isOfflineMode
+                        ? '离线模式下不可用 AI，请切换在线模式…'
+                        : `输入编曲指令${isDesktop ? (useDesktopCloud ? '（云端 agy）' : '（本机 agy）') : ''}… (Ctrl+Enter 发送)`
           }
           value={input}
           onChange={(e) => setInput(e.target.value)}

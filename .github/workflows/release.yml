@@ -1,0 +1,51 @@
+name: Release Build & Publish
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    name: Build Cross-Platform Server, Web PWA & Web OTA
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build Frontend & Web OTA Bundle
+        working-directory: frontend
+        run: |
+          npm ci
+          npx tsc --noEmit --noUncheckedSideEffectImports
+          npx vitest run
+          npm run build
+          mkdir -p ../release_out
+          (cd dist && zip -r ../../release_out/tymp-studio-${GITHUB_REF_NAME}-web.zip .)
+          (cd dist && zip -r ../../release_out/tymp-studio-${GITHUB_REF_NAME}-web-ota.zip . -x 'ort-wasm/*' '*.map')
+
+      - name: Cross-Compile Headless tymp-server Binaries
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o release_out/tymp-server-${GITHUB_REF_NAME}-linux-amd64 ./cmd/tymp-server
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o release_out/tymp-server-${GITHUB_REF_NAME}-linux-arm64 ./cmd/tymp-server
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o release_out/tymp-server-${GITHUB_REF_NAME}-windows-amd64.exe ./cmd/tymp-server
+
+      - name: Generate SHA-256 Checksums
+        working-directory: release_out
+        run: sha256sum * > SHA256SUMS-${GITHUB_REF_NAME}.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release_out/*

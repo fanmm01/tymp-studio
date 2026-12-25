@@ -16,6 +16,7 @@ import json
 import math
 import os
 import re
+import struct
 import sys
 import tempfile
 import traceback
@@ -80,7 +81,218 @@ LANG_PREFIX_MAP = {
     "jp": ("ja", "jp", "jpn"),
     "english": ("en", "eng"),
     "en": ("en", "eng"),
+    "korean": ("ko", "kor", "kr"),
+    "ko": ("ko", "kor", "kr"),
 }
+
+_JYUTPING_BIN_CACHE: Optional[Tuple[List[str], List[int]]] = None
+
+
+def _load_jyutping_bin() -> Optional[Tuple[List[str], List[int]]]:
+    global _JYUTPING_BIN_CACHE
+    if _JYUTPING_BIN_CACHE is not None:
+        return _JYUTPING_BIN_CACHE
+    base = Path(__file__).resolve().parent
+    cands = [
+        base / "hanzi_jyutping.bin",
+        base.parent / "frontend" / "public" / "svs" / "hanzi_jyutping.bin",
+        base.parent / "frontend" / "dist" / "svs" / "hanzi_jyutping.bin",
+    ]
+    cand = next((p for p in cands if p.is_file()), None)
+    if cand is None:
+        return None
+    try:
+        raw = cand.read_bytes()
+        if len(raw) < 10 or raw[:4] != b"TYJP":
+            return None
+        n_syl, pool_len = struct.unpack_from("<HI", raw, 4)
+        idx_base = 10 + pool_len
+        if len(raw) < idx_base + 20992 * 2:
+            return None
+        pool = raw[10 : 10 + pool_len].decode("utf-8", errors="ignore").split("\0")[:n_syl]
+        indices = list(struct.unpack_from("<20992H", raw, idx_base))
+        _JYUTPING_BIN_CACHE = (pool, indices)
+        return _JYUTPING_BIN_CACHE
+    except Exception:
+        return None
+
+
+def lookup_cantonese_char(ch: str) -> str:
+    cp = ord(ch)
+    if 0x4E00 <= cp < 0xA000:
+        tbl = _load_jyutping_bin()
+        if tbl is not None:
+            pool, indices = tbl
+            idx = indices[cp - 0x4E00]
+            if idx < len(pool):
+                return pool[idx]
+    return ""
+
+
+_YUE_ONSETS = ("ng", "gw", "kw", "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "h", "z", "c", "s", "j", "w")
+_JA_DIGRAPHS = {
+    "きゃ": ["ky", "a"], "きゅ": ["ky", "u"], "きょ": ["ky", "o"],
+    "しゃ": ["sh", "a"], "しゅ": ["sh", "u"], "しょ": ["sh", "o"], "しぇ": ["sh", "e"],
+    "ちゃ": ["ch", "a"], "ちゅ": ["ch", "u"], "ちょ": ["ch", "o"], "ちぇ": ["ch", "e"],
+    "にゃ": ["ny", "a"], "にゅ": ["ny", "u"], "にょ": ["ny", "o"],
+    "ひゃ": ["hy", "a"], "ひゅ": ["hy", "u"], "ひょ": ["hy", "o"],
+    "みゃ": ["my", "a"], "みゅ": ["my", "u"], "みょ": ["my", "o"],
+    "りゃ": ["ry", "a"], "りゅ": ["ry", "u"], "りょ": ["ry", "o"],
+    "ぎゃ": ["gy", "a"], "ぎゅ": ["gy", "u"], "ぎょ": ["gy", "o"],
+    "じゃ": ["j", "a"], "じゅ": ["j", "u"], "じょ": ["j", "o"], "じぇ": ["j", "e"],
+    "びゃ": ["by", "a"], "びゅ": ["by", "u"], "びょ": ["by", "o"],
+    "ぴゃ": ["py", "a"], "ぴゅ": ["py", "u"], "ぴょ": ["py", "o"],
+    "ふぁ": ["f", "a"], "ふぃ": ["f", "i"], "ふぇ": ["f", "e"], "ふぉ": ["f", "o"],
+    "てぃ": ["t", "i"], "でぃ": ["d", "i"],
+}
+_JA_SINGLE = {
+    "あ": ["a"], "い": ["i"], "う": ["u"], "え": ["e"], "お": ["o"],
+    "か": ["k", "a"], "き": ["k", "i"], "く": ["k", "u"], "け": ["k", "e"], "こ": ["k", "o"],
+    "さ": ["s", "a"], "し": ["sh", "i"], "す": ["s", "u"], "せ": ["s", "e"], "そ": ["s", "o"],
+    "た": ["t", "a"], "ち": ["ch", "i"], "つ": ["ts", "u"], "て": ["t", "e"], "と": ["t", "o"],
+    "な": ["n", "a"], "に": ["n", "i"], "ぬ": ["n", "u"], "ね": ["n", "e"], "の": ["n", "o"],
+    "は": ["h", "a"], "ひ": ["h", "i"], "ふ": ["f", "u"], "へ": ["h", "e"], "ほ": ["h", "o"],
+    "ま": ["m", "a"], "み": ["m", "i"], "む": ["m", "u"], "め": ["m", "e"], "も": ["m", "o"],
+    "や": ["y", "a"], "ゆ": ["y", "u"], "よ": ["y", "o"],
+    "ら": ["r", "a"], "り": ["r", "i"], "る": ["r", "u"], "れ": ["r", "e"], "ろ": ["r", "o"],
+    "わ": ["w", "a"], "を": ["o"], "ん": ["N"], "っ": ["cl"],
+    "が": ["g", "a"], "ぎ": ["g", "i"], "ぐ": ["g", "u"], "げ": ["g", "e"], "ご": ["g", "o"],
+    "ざ": ["z", "a"], "じ": ["j", "i"], "ず": ["z", "u"], "ぜ": ["z", "e"], "ぞ": ["z", "o"],
+    "だ": ["d", "a"], "ぢ": ["j", "i"], "づ": ["z", "u"], "で": ["d", "e"], "ど": ["d", "o"],
+    "ば": ["b", "a"], "び": ["b", "i"], "ぶ": ["b", "u"], "べ": ["b", "e"], "ぼ": ["b", "o"],
+    "ぱ": ["p", "a"], "ぴ": ["p", "i"], "ぷ": ["p", "u"], "ぺ": ["p", "e"], "ぽ": ["p", "o"],
+}
+_KO_ONSETS = ["g", "kk", "n", "d", "tt", "r", "m", "b", "pp", "s", "ss", "", "j", "jj", "ch", "k", "t", "p", "h"]
+_KO_VOWELS = ["a", "ae", "ya", "yae", "eo", "e", "yeo", "ye", "o", "wa", "wae", "oe", "yo", "u", "wo", "we", "wi", "yu", "eu", "ui", "i"]
+_KO_CODAS = ["", "k", "k", "k", "n", "n", "n", "t", "l", "l", "l", "l", "l", "l", "l", "l", "m", "p", "p", "t", "t", "ng", "t", "t", "k", "t", "p", "t"]
+_EN_LEX = {
+    "a": ["ah"], "i": ["ay"], "the": ["dh", "ah"], "to": ["t", "uw"], "you": ["y", "uw"],
+    "me": ["m", "iy"], "my": ["m", "ay"], "we": ["w", "iy"], "love": ["l", "ah", "v"],
+    "heart": ["hh", "aa", "r", "t"], "night": ["n", "ay", "t"], "light": ["l", "ay", "t"],
+    "sky": ["s", "k", "ay"], "fly": ["f", "l", "ay"], "dream": ["d", "r", "iy", "m"],
+    "rain": ["r", "ey", "n"], "wind": ["w", "ih", "n", "d"], "star": ["s", "t", "aa", "r"],
+    "world": ["w", "er", "l", "d"], "song": ["s", "ao", "ng"], "sing": ["s", "ih", "ng"],
+    "home": ["hh", "ow", "m"], "stay": ["s", "t", "ey"], "away": ["ah", "w", "ey"],
+    "time": ["t", "ay", "m"], "eyes": ["ay", "z"], "fire": ["f", "ay", "er"],
+    "free": ["f", "r", "iy"], "forever": ["f", "er", "eh", "v", "er"],
+}
+
+
+def _detect_lang(lyric: str, ruby: str, req_lang: str, default_hanzi: str = "mandarin") -> str:
+    rb = (ruby or "").strip()
+    if ":" in rb:
+        pref = rb.split(":", 1)[0].strip().lower()
+        if pref and pref != "p":
+            return {"zh": "mandarin", "cmn": "mandarin", "yue": "cantonese", "ja": "japanese", "jp": "japanese", "en": "english", "ko": "korean"}.get(pref, pref)
+    rl = (req_lang or "auto").strip().lower()
+    if rl not in ("", "auto"):
+        return {"zh": "mandarin", "cmn": "mandarin", "yue": "cantonese", "ja": "japanese", "jp": "japanese", "en": "english", "ko": "korean"}.get(rl, rl)
+    sample = rb or (lyric or "").strip()
+    if any("\u3040" <= c <= "\u30ff" for c in sample):
+        return "japanese"
+    if any("\uac00" <= c <= "\ud7af" for c in sample):
+        return "korean"
+    if any("\u4e00" <= c <= "\u9fff" for c in sample):
+        return default_hanzi
+    if re.match(r"^[A-Za-z][A-Za-z'\-]*$", sample):
+        return "english"
+    return default_hanzi
+
+
+def split_cantonese_phones(jp: str) -> List[str]:
+    s = re.sub(r"[^a-z]", "", re.sub(r"[1-6]", "", (jp or "").strip().lower()))
+    if not s:
+        return ["a"]
+    if s in ("m", "ng"):
+        return [s]
+    for on in _YUE_ONSETS:
+        if s.startswith(on) and len(s) > len(on):
+            return [on, s[len(on):]]
+    return [s]
+
+
+def japanese_to_phones(raw: str) -> List[str]:
+    hira = "".join(chr(ord(c) - 0x60) if 0x30A1 <= ord(c) <= 0x30F6 else c for c in (raw or "").strip())
+    if any("\u3040" <= c <= "\u309f" or c == "ー" for c in hira):
+        out: List[str] = []
+        i = 0
+        while i < len(hira):
+            if i + 1 < len(hira) and hira[i : i + 2] in _JA_DIGRAPHS:
+                out.extend(_JA_DIGRAPHS[hira[i : i + 2]])
+                i += 2
+                continue
+            ch = hira[i]
+            if ch == "ー":
+                for p in reversed(out):
+                    if p in ("a", "i", "u", "e", "o"):
+                        out.append(p)
+                        break
+            elif ch in _JA_SINGLE:
+                out.extend(_JA_SINGLE[ch])
+            i += 1
+        return out or ["a"]
+    low = re.sub(r"[^a-z]", "", hira.lower())
+    if not low:
+        return ["a"]
+    if low == "n":
+        return ["N"]
+    # Romaji Japanese tokenizer (matches TS multiLangPhonemizer.ts)
+    out_r: List[str] = []
+    i = 0
+    onsets = ("sh", "ch", "ts", "ky", "gy", "ny", "hy", "by", "py", "my", "ry", "k", "g", "s", "z", "t", "d", "n", "h", "b", "p", "m", "y", "r", "w", "f", "j")
+    while i < len(low):
+        rest = low[i:]
+        if rest[0] in "aiueo":
+            out_r.append(rest[0]); i += 1; continue
+        if rest[0] == "n" and (i + 1 == len(low) or low[i + 1] not in "aiueoy"):
+            out_r.append("N"); i += 1; continue
+        matched = False
+        for on in onsets:
+            if rest.startswith(on):
+                out_r.append(on); i += len(on); matched = True; break
+        if not matched:
+            i += 1
+    return out_r or ["a"]
+
+
+def english_to_phones(raw: str) -> List[str]:
+    bare = re.sub(r"[^a-z]", "", (raw or "").strip().lower())
+    if not bare:
+        return ["aa"]
+    if bare in _EN_LEX:
+        return list(_EN_LEX[bare])
+    out: List[str] = []
+    i = 0
+    vmap = {"a": "ae", "e": "eh", "i": "ih", "o": "aa", "u": "ah", "b": "b", "c": "k", "d": "d", "f": "f", "g": "g", "h": "hh", "j": "jh", "k": "k", "l": "l", "m": "m", "n": "n", "p": "p", "q": "k", "r": "r", "s": "s", "t": "t", "v": "v", "w": "w", "x": "k", "y": "iy", "z": "z"}
+    while i < len(bare):
+        rest = bare[i:]
+        if rest.startswith("ch"): out.append("ch"); i += 2; continue
+        if rest.startswith("sh"): out.append("sh"); i += 2; continue
+        if rest.startswith("th"): out.append("th"); i += 2; continue
+        if rest.startswith("ng"): out.append("ng"); i += 2; continue
+        if rest.startswith(("ee", "ea")): out.append("iy"); i += 2; continue
+        if rest.startswith("oo"): out.append("uw"); i += 2; continue
+        if rest.startswith(("ou", "ow")): out.append("aw"); i += 2; continue
+        if bare[i] == "y" and i == 0: out.append("y"); i += 1; continue
+        if bare[i] == "e" and i == len(bare) - 1 and len(out) >= 2: i += 1; continue
+        if bare[i] in vmap: out.append(vmap[bare[i]])
+        i += 1
+    return out or ["aa"]
+
+
+def korean_to_phones(raw: str) -> List[str]:
+    out: List[str] = []
+    for ch in (raw or "").strip():
+        cp = ord(ch)
+        if 0xAC00 <= cp <= 0xD7A3:
+            idx = cp - 0xAC00
+            on = _KO_ONSETS[idx // 588]
+            vw = _KO_VOWELS[(idx % 588) // 28]
+            cd = _KO_CODAS[idx % 28]
+            if on: out.append(on)
+            out.append(vw)
+            if cd: out.append(cd)
+    return out or ["a"]
 
 
 def normalize_pinyin_syllable(raw: str) -> str:
@@ -476,22 +688,28 @@ class VoicebankRuntime:
 
     def note_to_phones(self, lyric: str, ruby: str, lang: str) -> Tuple[List[str], str]:
         rb = (ruby or "").strip()
-        eff_lang = (lang or "mandarin").strip().lower()
+        default_hanzi = "cantonese" if ("yue" in self.lang_to_id and "zh" not in self.lang_to_id and "cmn" not in self.lang_to_id) else "mandarin"
+        eff_lang = _detect_lang(lyric, rb, lang, default_hanzi)
         if rb.startswith("p:"):
             toks = rb[2:].strip().split()
             if toks:
                 return toks, eff_lang
         if rb:
-            if ":" in rb:
-                pref, rb_body = rb.split(":", 1)
-                pref = pref.strip().lower()
-                if pref:
-                    eff_lang = pref
-            else:
-                rb_body = rb
+            rb_body = rb.split(":", 1)[1] if ":" in rb else rb
             low_body = rb_body.strip().lower()
             if low_body in self.word_dict:
                 return self.word_dict[low_body], eff_lang
+            if eff_lang == "cantonese":
+                no_tone = re.sub(r"[1-6]", "", low_body)
+                if no_tone in self.word_dict:
+                    return self.word_dict[no_tone], eff_lang
+                return split_cantonese_phones(rb_body), eff_lang
+            if eff_lang == "japanese":
+                return japanese_to_phones(rb_body), eff_lang
+            if eff_lang == "english":
+                return english_to_phones(rb_body), eff_lang
+            if eff_lang == "korean":
+                return korean_to_phones(rb_body), eff_lang
             norm = normalize_pinyin_syllable(rb_body)
             if norm in self.word_dict:
                 return self.word_dict[norm], eff_lang
@@ -503,6 +721,24 @@ class VoicebankRuntime:
         low = clean.lower()
         if low in self.word_dict:
             return self.word_dict[low], eff_lang
+        if eff_lang == "japanese":
+            return japanese_to_phones(clean), eff_lang
+        if eff_lang == "english":
+            return english_to_phones(clean), eff_lang
+        if eff_lang == "korean":
+            return korean_to_phones(clean), eff_lang
+        if eff_lang == "cantonese":
+            for ch in clean:
+                if "\u4e00" <= ch <= "\u9fff":
+                    jp = lookup_cantonese_char(ch)
+                    if jp:
+                        nt = re.sub(r"[1-6]$", "", jp)
+                        if jp in self.word_dict:
+                            return self.word_dict[jp], eff_lang
+                        if nt in self.word_dict:
+                            return self.word_dict[nt], eff_lang
+                        return split_cantonese_phones(jp), eff_lang
+            return split_cantonese_phones(low), eff_lang
         if lazy_pinyin is not None and any("\u4e00" <= ch <= "\u9fff" for ch in clean):
             pinyins = lazy_pinyin(clean, style=Style.NORMAL, errors="ignore")
             if pinyins:
@@ -540,12 +776,20 @@ class VoicebankRuntime:
         durs[nuc_idx] = n_frames - non_nuc
         return durs
 
-    def render_phrase(self, notes: List[Dict[str, Any]], lang: str, out_wav: Path) -> Dict[str, Any]:
+    def render_phrase(self, notes: List[Dict[str, Any]], lang: str, out_wav: Path, expression: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         assert np is not None
         if not notes:
             raise ValueError("empty phrase notes")
         if len(notes) > MAX_PHRASE_NOTES:
             raise ValueError(f"too many notes ({len(notes)} > {MAX_PHRASE_NOTES})")
+
+        expr = expression or {}
+        breath_bias = max(-1.0, min(1.0, float(expr.get("breathiness", 0.0) or 0.0)))
+        tension_bias = max(-1.0, min(1.0, float(expr.get("tension", 0.0) or 0.0)))
+        gender_bias = max(-1.0, min(1.0, float(expr.get("gender", 0.0) or 0.0)))
+        vel_scale = max(0.5, min(1.5, float(expr.get("velocity", 1.0) or 1.0)))
+        vib_scale = max(0.0, min(2.0, float(expr.get("vibratoDepth", 1.0) if expr.get("vibratoDepth") is not None else 1.0)))
+        auto_breath = expr.get("autoBreath") is not False
 
         clean_notes: List[Dict[str, Any]] = []
         for n in notes:
@@ -558,7 +802,16 @@ class VoicebankRuntime:
                 raise ValueError(f"midi pitch out of range: {midi}")
             if s_raw < 0.0 or d_raw <= 0.0 or d_raw > MAX_NOTE_DUR_SEC:
                 raise ValueError(f"note timing out of bounds: start={s_raw}, dur={d_raw}")
-            clean_notes.append({"midi": midi, "startSec": s_raw, "durSec": d_raw, "lyric": str(n.get("lyric", "")), "ruby": str(n.get("ruby", ""))})
+            clean_notes.append({
+                "midi": midi,
+                "startSec": s_raw,
+                "durSec": d_raw,
+                "lyric": str(n.get("lyric", "")),
+                "ruby": str(n.get("ruby", "")),
+                "velocity": float(n.get("velocity", 88) or 88),
+                "isGliss": bool(n.get("isGliss", False)),
+                "breathBefore": bool(n.get("breathBefore", False)),
+            })
 
         frame_sec = self.hop_size / float(self.sample_rate)
         t0 = min(n["startSec"] for n in clean_notes)
@@ -582,12 +835,17 @@ class VoicebankRuntime:
             return 440.0 * (2.0 ** ((m - 69.0) / 12.0))
 
         sp_id, sp_lang = self.lookup_phoneme("SP", lang)
+        ap_id, ap_lang = self.lookup_phoneme("AP", lang)
+        has_distinct_ap = auto_breath and ap_id != sp_id
         cursor_frame = 0
         last_vowel_id, last_vowel_lang = self.lookup_phoneme("a", lang)
+        energy_curve = np.full((total_frames,), -12.0, dtype=np.float32)
+        breath_curve = np.full((total_frames,), -30.0 + breath_bias * 14.0, dtype=np.float32)
+        tension_curve = np.full((total_frames,), tension_bias * 0.45, dtype=np.float32)
 
         # Monophonic deduplication for simultaneous onsets (take highest pitch if chord occurs on vocal track)
         ordered = sorted(clean_notes, key=lambda x: (x["startSec"], -x["midi"]))
-        for n in ordered:
+        for idx_n, n in enumerate(ordered):
             if cursor_frame >= total_frames:
                 break
             s_sec = n["startSec"] - t0 + pad_pre
@@ -600,19 +858,38 @@ class VoicebankRuntime:
             if f_end <= f_start or f_start >= total_frames:
                 continue
             if f_start > cursor_frame:
-                tokens_list.append(sp_id)
-                langs_list.append(sp_lang)
-                durs_list.append(f_start - cursor_frame)
+                gap_fr = f_start - cursor_frame
+                want_ap = has_distinct_ap and gap_fr >= 2 and (n["breathBefore"] or gap_fr * frame_sec >= 0.35)
+                ap_fr = min(gap_fr, min(int(round(0.16 / frame_sec)), max(1, int(gap_fr * 0.55)))) if want_ap else 0
+                sp_fr = gap_fr - ap_fr
+                if sp_fr > 0:
+                    tokens_list.append(sp_id)
+                    langs_list.append(sp_lang)
+                    durs_list.append(sp_fr)
+                if ap_fr > 0:
+                    tokens_list.append(ap_id)
+                    langs_list.append(ap_lang)
+                    durs_list.append(ap_fr)
 
             hz = midi_to_hz(n["midi"])
             n_frames = f_end - f_start
             t_arr = np.arange(n_frames, dtype=np.float32) * frame_sec
-            if d_sec >= 0.32 and n_frames > 1:
+            if d_sec >= 0.30 and n_frames > 1 and vib_scale > 0.0:
                 env = np.clip((t_arr - 0.12) / 0.18, 0.0, 1.0)
-                vib = 1.0 + 0.0085 * env * np.sin(2.0 * math.pi * 5.4 * t_arr)
+                vib = 1.0 + 0.0085 * vib_scale * env * np.sin(2.0 * math.pi * 5.4 * t_arr)
                 f0[f_start:f_end] = hz * vib
             else:
                 f0[f_start:f_end] = hz
+            if n["isGliss"] and idx_n + 1 < len(ordered) and n_frames > 3:
+                nxt_hz = midi_to_hz(ordered[idx_n + 1]["midi"])
+                g0 = int(n_frames * 0.45)
+                u = np.linspace(0.0, 1.0, n_frames - g0, dtype=np.float32)
+                sm = u * u * (3.0 - 2.0 * u)
+                f0[f_start + g0 : f_end] = hz * np.power(nxt_hz / max(1.0, hz), sm)
+            norm_vel = max(0.25, min(1.25, n["velocity"] / 96.0))
+            energy_curve[f_start:f_end] = -12.0 + (norm_vel - 0.9) * 14.0
+            breath_curve[f_start:f_end] = -30.0 + breath_bias * 14.0 + (1.0 - norm_vel) * 6.0
+            tension_curve[f_start:f_end] = tension_bias * 0.45 + (norm_vel - 0.9) * 0.25
 
             phones, eff_lang = self.note_to_phones(n["lyric"], n["ruby"], lang)
             if not phones:
@@ -678,14 +955,18 @@ class VoicebankRuntime:
                 else:
                     ac_inputs[name] = _make_scalar_or_1d(inp, min(1.0, max_depth), default_int=False)
             elif name == "velocity":
-                ac_inputs[name] = np.ones((1, total_frames), dtype=np.float32)
+                ac_inputs[name] = np.full((1, total_frames), vel_scale, dtype=np.float32)
             elif name == "breathiness":
-                ac_inputs[name] = np.full((1, total_frames), -30.0, dtype=np.float32)
+                ac_inputs[name] = breath_curve[None, :].astype(np.float32)
             elif name == "energy":
-                ac_inputs[name] = np.full((1, total_frames), -12.0, dtype=np.float32)
+                ac_inputs[name] = energy_curve[None, :].astype(np.float32)
             elif name == "voicing":
                 ac_inputs[name] = np.full((1, total_frames), -6.0, dtype=np.float32)
-            elif name in ("gender", "tension", "mouth_opening"):
+            elif name == "gender":
+                ac_inputs[name] = np.full((1, total_frames), gender_bias * 0.35, dtype=np.float32)
+            elif name == "tension":
+                ac_inputs[name] = tension_curve[None, :].astype(np.float32)
+            elif name == "mouth_opening":
                 ac_inputs[name] = np.zeros((1, total_frames), dtype=np.float32)
             elif name == "spk_embed":
                 dim = inp.shape[-1] if isinstance(inp.shape[-1], int) else 256
@@ -812,8 +1093,9 @@ def main() -> int:
                     cache[vb_key] = rt
                 info = rt.render_phrase(
                     notes=req_notes,
-                    lang=str(req.get("lang") or "mandarin"),
+                    lang=str(req.get("lang") or "auto"),
                     out_wav=Path(str(req.get("outWav", ""))),
+                    expression=req.get("expression") if isinstance(req.get("expression"), dict) else None,
                 )
                 resp = {"id": req_id, "ok": True, "result": info}
             elif cmd == "unload":

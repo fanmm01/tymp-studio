@@ -672,7 +672,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                 ? '云端登录已过期，已自动退出，点击重新登录'
                 : desktopCloud?.connected
                 ? `云同步${desktopCloud.enabled ? '已启用' : '已暂停'} · @${desktopCloud.username || 'admin'} · ${desktopCloud.serverUrl || ''}`
-                : '桌面端可选云同步：连接 154.8.155.71:27865 与手机端双向同步乐谱'
+                : '桌面端可选云同步：连接 https://xingxu-fz.fun 与手机端双向同步乐谱'
             }
             data-testid="desktop-cloud-btn"
             style={{ gap: 5 }}

@@ -14,8 +14,10 @@ The project integrates or optionally interoperates with the following open-sourc
 | `PyYAML` | MIT | OpenUtau / OpenVPI `dsconfig.yaml` voicebank metadata parsing |
 | `Wails v2` | MIT | Desktop WebView2 application shell |
 | `Capacitor 7` | MIT | Android / iOS native mobile bridge |
-| `spessasynth_lib` | Apache-2.0 | WebAudio AudioWorklet SoundFont (.sf2/.sf3) playback |
-| `fflate` | MIT | Client-side `.mxl` / ZIP compression & extraction |
+| `spessasynth_lib` / `spessasynth_core` | Apache-2.0 | WebAudio AudioWorklet & offline pure-client SoundFont (.sf2/.sf3) synthesis |
+| `opensheetmusicdisplay` (`3.0.0`) | BSD-3-Clause | Zero-dependency in-app live 5-line Staff Notation (MusicXML 4.0) engraving |
+| `ToJyutping` / `rime-cantonese` | MIT / CC-BY-4.0 | Offline Cantonese Jyutping dictionary (`hanzi_jyutping.bin`) for SVS & 0243 tone-melody lint |
+| `fflate` | MIT | Client-side `.mxl` / ZIP / Stem archive compression & extraction |
 | `Zustand` | MIT | Frontend state store |
 | `Lucide React` | ISC | UI icons |
 | `gorilla/websocket` | BSD-2-Clause | Real-time WebSocket event streaming |

@@ -24,10 +24,13 @@ tymp-server.local.json
 
 # Runtime / user data
 .tymp-history/
+.tymp-ai/
 .tymp-audit.jsonl
 config.local.yaml
 *.tmp.*
 opt/
+__pycache__/
+*.pyc
 
 # OS / IDE
 .DS_Store

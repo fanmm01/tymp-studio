@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-go:
+    name: Go Core & Race Tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Compile C99 Core Binaries
+        run: |
+          gcc -std=c99 -O2 -Icore core/tympUtils.c core/tymp2musicXML.c -lm -o core/tymp2musicxml
+          gcc -std=c99 -O2 -Icore core/tympUtils.c core/musicxml2tymp.c -lm -o core/musicxml2tymp
+          gcc -std=c99 -O2 -Icore core/tympTools.c -o core/tympTools
+          gcc -std=c99 -O2 -Icore core/newfileMaker_full0_1.c -o core/newfileMaker_full0_1
+          gcc -std=c99 -O2 -Icore -DTYMP_LIB_MODE core/tympUtils.c core/tymp2musicXML.c core/tymp2svp.c -lm -o core/tymp2svp
+          chmod +x core/tymp2musicxml core/musicxml2tymp core/tympTools core/newfileMaker_full0_1 core/tymp2svp
+      - name: Go Vet & Race Test Suite
+        run: |
+          go vet ./...
+          go test -race ./internal/... ./cmd/... -count=1
+
+  frontend:
+    name: Frontend Typecheck, Vitest & Production Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npx tsc --noEmit --noUncheckedSideEffectImports
+      - run: npx vitest run
+      - run: npm run build
+
+  android-unit:
+    name: Android JUnit Tests (SVS + Web OTA)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: mobile/package-lock.json
+      - name: Install Mobile Capacitor Dependencies
+        working-directory: mobile
+        run: npm ci
+      - name: Run Gradle Unit Tests
+        working-directory: mobile/android
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest --console=plain

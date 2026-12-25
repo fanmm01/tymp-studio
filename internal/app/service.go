@@ -24,7 +24,7 @@ import (
 )
 
 // Version identifies the Tymp Studio / tymp-server application release version.
-const Version = "1.5.4"
+const Version = "1.6.0"
 
 type Options struct {
 	WorkspaceDir      string
@@ -956,6 +956,16 @@ func (s *Service) ListSnapshots(rel string) ([]workspace.SnapshotInfo, error) {
 		return s.ExtFiles.ListSnapshots(rel)
 	}
 	return s.currentStore().ListSnapshots(rel)
+}
+
+func (s *Service) ReadSnapshot(rel, snapID string) (string, error) {
+	if IsExternalHandle(rel) {
+		if !s.Opts.IsDesktop || s.ExtFiles == nil {
+			return "", workspace.ErrPathEscape
+		}
+		return s.ExtFiles.ReadSnapshot(rel, snapID)
+	}
+	return s.currentStore().ReadSnapshot(rel, snapID)
 }
 
 func (s *Service) RestoreSnapshot(ctx context.Context, rel, snapID string) (*FileReadResult, error) {

@@ -292,7 +292,24 @@ export interface ProjectMeta {
   lyricPronunciations?: LyricPronunciation[];
   vocalEngineByVoice?: Record<string, 'instrument' | 'diffsinger' | 'formant'>;
   vocalSingerByVoice?: Record<string, string>;
+  vocalLangByVoice?: Record<string, SvsLanguage>;
+  vocalExpression?: SvsExpressionParams;
+  reverbPreset?: ReverbPreset;
+  chordAccompMode?: ChordAccompMode;
   customKeymap?: Record<string, string>;
+}
+
+export type SvsLanguage = 'auto' | 'mandarin' | 'cantonese' | 'japanese' | 'english' | 'korean';
+export type ReverbPreset = 'off' | 'studio' | 'hall';
+export type ChordAccompMode = 'off' | 'block' | 'arpeggio';
+
+export interface SvsExpressionParams {
+  breathiness?: number; // -1.0 .. +1.0 (0 = neutral)
+  tension?: number;     // -1.0 .. +1.0 (0 = neutral)
+  gender?: number;      // -1.0 .. +1.0 (0 = neutral)
+  velocity?: number;    // 0.5 .. 1.5 (1.0 = neutral)
+  vibratoDepth?: number;// 0.0 .. 2.0 (1.0 = neutral)
+  autoBreath?: boolean; // auto insert AP before phrase after rest >= 0.35s
 }
 
 export type PitchMode = 'octave-band' | 'diatonic-roll' | 'chromatic-roll';
@@ -403,6 +420,9 @@ export interface SvsVoicebankInfo {
   installedAt?: string;
   sizeBytes?: number;
   missingReason?: string;
+  hasDurationModel?: boolean;
+  hasPitchModel?: boolean;
+  hasVarianceModel?: boolean;
 }
 
 export interface SvsInstallProgress {
@@ -439,6 +459,9 @@ export interface SvsPhraseNote {
   durSec: number;
   lyric: string;
   ruby?: string;
+  velocity?: number;
+  isGliss?: boolean;
+  breathBefore?: boolean;
 }
 
 export interface PatchProposal {

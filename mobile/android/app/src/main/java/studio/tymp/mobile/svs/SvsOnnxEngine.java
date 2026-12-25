@@ -47,19 +47,51 @@ public final class SvsOnnxEngine {
     public static final long DEFAULT_MAX_CACHE_BYTES = 256L * 1024L * 1024L; // 256 MiB on mobile
     public static final long IDLE_UNLOAD_SECONDS = 90L;
 
+    public static final class ExpressionParams {
+        public final double breathiness;
+        public final double tension;
+        public final double gender;
+        public final double velocity;
+        public final double vibratoDepth;
+        public final boolean autoBreath;
+
+        public ExpressionParams(double breathiness, double tension, double gender, double velocity, double vibratoDepth, boolean autoBreath) {
+            this.breathiness = Math.max(-1.0, Math.min(1.0, breathiness));
+            this.tension = Math.max(-1.0, Math.min(1.0, tension));
+            this.gender = Math.max(-1.0, Math.min(1.0, gender));
+            this.velocity = Math.max(0.5, Math.min(1.5, velocity > 0 ? velocity : 1.0));
+            this.vibratoDepth = Math.max(0.0, Math.min(2.0, vibratoDepth));
+            this.autoBreath = autoBreath;
+        }
+
+        public static ExpressionParams defaults() {
+            return new ExpressionParams(0.0, 0.0, 0.0, 1.0, 1.0, true);
+        }
+    }
+
     public static final class PhraseNote {
         public final int midi;
         public final double startSec;
         public final double durSec;
         public final String lyric;
         public final String ruby;
+        public final int velocity;
+        public final boolean isGliss;
+        public final boolean breathBefore;
 
         public PhraseNote(int midi, double startSec, double durSec, String lyric, String ruby) {
+            this(midi, startSec, durSec, lyric, ruby, 88, false, false);
+        }
+
+        public PhraseNote(int midi, double startSec, double durSec, String lyric, String ruby, int velocity, boolean isGliss, boolean breathBefore) {
             this.midi = midi;
             this.startSec = startSec;
             this.durSec = durSec;
             this.lyric = lyric == null ? "" : lyric;
             this.ruby = ruby == null ? "" : ruby;
+            this.velocity = velocity > 0 ? velocity : 88;
+            this.isGliss = isGliss;
+            this.breathBefore = breathBefore;
         }
     }
 
@@ -107,6 +139,7 @@ public final class SvsOnnxEngine {
     private final File cacheDir;
     private final long maxCacheBytes;
     private final SvsPhonemizer.HanziTable hanziTable;
+    private final SvsPhonemizer.HanziTable jyutpingTable;
     private final Object renderLock = new Object();
     private final ScheduledExecutorService idleScheduler = Executors.newSingleThreadScheduledExecutor();
 
@@ -116,9 +149,14 @@ public final class SvsOnnxEngine {
     private boolean closed;
 
     public SvsOnnxEngine(File cacheDir, long maxCacheBytes, SvsPhonemizer.HanziTable hanziTable) {
+        this(cacheDir, maxCacheBytes, hanziTable, null);
+    }
+
+    public SvsOnnxEngine(File cacheDir, long maxCacheBytes, SvsPhonemizer.HanziTable hanziTable, SvsPhonemizer.HanziTable jyutpingTable) {
         this.cacheDir = cacheDir;
         this.maxCacheBytes = maxCacheBytes > 0 ? maxCacheBytes : DEFAULT_MAX_CACHE_BYTES;
         this.hanziTable = hanziTable;
+        this.jyutpingTable = jyutpingTable;
         if (cacheDir != null && !cacheDir.exists()) {
             //noinspection ResultOfMethodCallIgnored
             cacheDir.mkdirs();
@@ -206,22 +244,36 @@ public final class SvsOnnxEngine {
     }
 
     public static String cacheKeyForRequest(String vbId, String vbStamp, String lang, List<PhraseNote> notes) {
+        return cacheKeyForRequest(vbId, vbStamp, lang, notes, ExpressionParams.defaults());
+    }
+
+    public static String cacheKeyForRequest(String vbId, String vbStamp, String lang, List<PhraseNote> notes, ExpressionParams expr) {
+        ExpressionParams ex = expr != null ? expr : ExpressionParams.defaults();
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
             StringBuilder sb = new StringBuilder();
-            sb.append("v154|").append(vbId).append('|').append(vbStamp).append('|').append(lang).append('|');
+            sb.append("v160|").append(vbId).append('|').append(vbStamp).append('|').append(lang).append('|')
+              .append(Math.round(ex.breathiness * 100)).append(',')
+              .append(Math.round(ex.tension * 100)).append(',')
+              .append(Math.round(ex.gender * 100)).append(',')
+              .append(Math.round(ex.velocity * 100)).append(',')
+              .append(Math.round(ex.vibratoDepth * 100)).append(',')
+              .append(ex.autoBreath ? '1' : '0').append('|');
             for (PhraseNote n : notes) {
                 sb.append(n.midi).append(',')
                   .append(Math.round(n.startSec * 1000.0)).append(',')
                   .append(Math.round(n.durSec * 1000.0)).append(',')
                   .append(n.lyric).append(',')
-                  .append(n.ruby).append(';');
+                  .append(n.ruby).append(',')
+                  .append(n.velocity).append(',')
+                  .append(n.isGliss ? '1' : '0').append(',')
+                  .append(n.breathBefore ? '1' : '0').append(';');
             }
             byte[] dig = md.digest(sb.toString().getBytes(StandardCharsets.UTF_8));
             StringBuilder hex = new StringBuilder(dig.length * 2);
             for (byte b : dig) hex.append(String.format(Locale.US, "%02x", b & 0xFF));
             return hex.toString();
-        } catch (Exception ex) {
+        } catch (Exception ex2) {
             return String.valueOf((vbId + vbStamp + lang + notes.size()).hashCode());
         }
     }
@@ -319,7 +371,7 @@ public final class SvsOnnxEngine {
             throw new IOException("声库未就绪：" + meta.missingReason);
         }
         Map<String, Object> dsCfg = SvsVoicebankRegistry.loadYamlSafe(new File(meta.root, "dsconfig.yaml"));
-        SvsPhonemizer phonemizer = new SvsPhonemizer(hanziTable);
+        SvsPhonemizer phonemizer = new SvsPhonemizer(hanziTable, jyutpingTable);
         phonemizer.loadVoicebankAssets(meta.root, meta.baseDir, dsCfg, meta);
 
         if (ortEnv == null) {
@@ -367,9 +419,22 @@ public final class SvsOnnxEngine {
         String lang,
         List<PhraseNote> notes
     ) throws Exception {
+        return renderPhrase(vbDir, vbId, vbStamp, vbName, lang, notes, ExpressionParams.defaults());
+    }
+
+    public RenderResult renderPhrase(
+        File vbDir,
+        String vbId,
+        String vbStamp,
+        String vbName,
+        String lang,
+        List<PhraseNote> notes,
+        ExpressionParams expr
+    ) throws Exception {
         validateNotes(notes);
-        String effLang = (lang == null || lang.trim().isEmpty()) ? "mandarin" : lang.trim().toLowerCase(Locale.ROOT);
-        String cacheKey = cacheKeyForRequest(vbId, vbStamp, effLang, notes);
+        ExpressionParams ex = expr != null ? expr : ExpressionParams.defaults();
+        String effLang = (lang == null || lang.trim().isEmpty()) ? "auto" : lang.trim().toLowerCase(Locale.ROOT);
+        String cacheKey = cacheKeyForRequest(vbId, vbStamp, effLang, notes, ex);
         File cachedFile = new File(cacheDir, cacheKey + ".wav");
         if (cachedFile.isFile() && cachedFile.length() > 44) {
             //noinspection ResultOfMethodCallIgnored
@@ -388,7 +453,7 @@ public final class SvsOnnxEngine {
             cancelIdleTimerLocked();
             try {
                 LoadedVoicebank rt = ensureVoicebankLoadedLocked(vbDir);
-                return renderPhraseLocked(rt, vbName, effLang, notes, cachedFile);
+                return renderPhraseLocked(rt, vbName, effLang, notes, ex, cachedFile);
             } finally {
                 resetIdleTimerLocked();
             }
@@ -400,6 +465,7 @@ public final class SvsOnnxEngine {
         String vbName,
         String lang,
         List<PhraseNote> notes,
+        ExpressionParams ex,
         File outWav
     ) throws Exception {
         int sampleRate = rt.meta.sampleRate;
@@ -425,8 +491,16 @@ public final class SvsOnnxEngine {
         List<Long> langsList = new ArrayList<>();
         List<Long> dursList = new ArrayList<>();
         float[] f0 = new float[totalFrames];
+        float[] energyCurve = new float[totalFrames];
+        float[] breathCurve = new float[totalFrames];
+        float[] tensionCurve = new float[totalFrames];
+        Arrays.fill(energyCurve, -12.0f);
+        Arrays.fill(breathCurve, (float) (-30.0 + ex.breathiness * 14.0));
+        Arrays.fill(tensionCurve, (float) (ex.tension * 0.45));
 
         int[] sp = rt.phonemizer.lookupPhoneme("SP", lang);
+        int[] ap = rt.phonemizer.lookupPhoneme("AP", lang);
+        boolean canAutoBreath = ex.autoBreath && rt.phonemizer.hasDistinctAP();
         int[] lastVowel = rt.phonemizer.lookupPhoneme("a", lang);
         int cursorFrame = 0;
 
@@ -436,7 +510,8 @@ public final class SvsOnnxEngine {
             return c != 0 ? c : Integer.compare(b.midi, a.midi);
         });
 
-        for (PhraseNote n : ordered) {
+        for (int idxN = 0; idxN < ordered.size(); idxN++) {
+            PhraseNote n = ordered.get(idxN);
             if (cursorFrame >= totalFrames) break;
             double sSec = n.startSec - t0 + padPre;
             double dSec = Math.max(0.05, n.durSec);
@@ -448,22 +523,48 @@ public final class SvsOnnxEngine {
             if (fEnd <= fStart || fStart >= totalFrames) continue;
 
             if (fStart > cursorFrame) {
-                tokensList.add((long) sp[0]);
-                langsList.add((long) sp[1]);
-                dursList.add((long) (fStart - cursorFrame));
+                int gapFr = fStart - cursorFrame;
+                boolean wantBreath = canAutoBreath && gapFr >= 2 && (n.breathBefore || gapFr * frameSec >= 0.35);
+                int apFr = wantBreath ? Math.min(gapFr, Math.min((int) Math.round(0.16 / frameSec), Math.max(1, (int) (gapFr * 0.55)))) : 0;
+                int spFr = gapFr - apFr;
+                if (spFr > 0) {
+                    tokensList.add((long) sp[0]);
+                    langsList.add((long) sp[1]);
+                    dursList.add((long) spFr);
+                }
+                if (apFr > 0) {
+                    tokensList.add((long) ap[0]);
+                    langsList.add((long) ap[1]);
+                    dursList.add((long) apFr);
+                }
             }
 
             double hz = 440.0 * Math.pow(2.0, (n.midi - 69.0) / 12.0);
             int nFrames = fEnd - fStart;
+            double nextHz = (idxN + 1 < ordered.size())
+                ? 440.0 * Math.pow(2.0, (ordered.get(idxN + 1).midi - 69.0) / 12.0) : hz;
+            double normVel = Math.max(0.25, Math.min(1.25, n.velocity / 96.0));
+            float dynE = (float) (-12.0 + (normVel - 0.9) * 14.0);
+            float dynB = (float) (-30.0 + ex.breathiness * 14.0 + (1.0 - normVel) * 6.0);
+            float dynT = (float) (ex.tension * 0.45 + (normVel - 0.9) * 0.25);
+
             for (int fi = 0; fi < nFrames; fi++) {
-                if (dSec >= 0.32 && nFrames > 1) {
+                double curHz = hz;
+                if (n.isGliss && idxN + 1 < ordered.size() && fi >= (int) (nFrames * 0.45)) {
+                    int g0 = (int) (nFrames * 0.45);
+                    double u = (fi - g0) / (double) Math.max(1, nFrames - g0);
+                    double sm = u * u * (3.0 - 2.0 * u);
+                    curHz = hz * Math.pow(nextHz / Math.max(1.0, hz), sm);
+                } else if (dSec >= 0.30 && nFrames > 1 && ex.vibratoDepth > 0.0) {
                     double t = fi * frameSec;
                     double env = Math.max(0.0, Math.min(1.0, (t - 0.12) / 0.18));
-                    double vib = 1.0 + 0.0085 * env * Math.sin(2.0 * Math.PI * 5.4 * t);
-                    f0[fStart + fi] = (float) (hz * vib);
-                } else {
-                    f0[fStart + fi] = (float) hz;
+                    double vib = 1.0 + 0.0085 * ex.vibratoDepth * env * Math.sin(2.0 * Math.PI * 5.4 * t);
+                    curHz = hz * vib;
                 }
+                f0[fStart + fi] = (float) curHz;
+                energyCurve[fStart + fi] = dynE;
+                breathCurve[fStart + fi] = dynB;
+                tensionCurve[fStart + fi] = dynT;
             }
 
             SvsPhonemizer.PhoneResult pr = rt.phonemizer.noteToPhones(n.lyric, n.ruby, lang);
@@ -551,19 +652,23 @@ public final class SvsOnnxEngine {
                         break;
                     }
                     case "velocity":
-                        acInputs.put(name, fill2dFloat(ortEnv, totalFrames, 1.0f));
+                        acInputs.put(name, fill2dFloat(ortEnv, totalFrames, (float) ex.velocity));
                         break;
                     case "breathiness":
-                        acInputs.put(name, fill2dFloat(ortEnv, totalFrames, -30.0f));
+                        acInputs.put(name, OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(breathCurve), new long[]{1, totalFrames}));
                         break;
                     case "energy":
-                        acInputs.put(name, fill2dFloat(ortEnv, totalFrames, -12.0f));
+                        acInputs.put(name, OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(energyCurve), new long[]{1, totalFrames}));
                         break;
                     case "voicing":
                         acInputs.put(name, fill2dFloat(ortEnv, totalFrames, -6.0f));
                         break;
                     case "gender":
+                        acInputs.put(name, fill2dFloat(ortEnv, totalFrames, (float) (ex.gender * 0.35)));
+                        break;
                     case "tension":
+                        acInputs.put(name, OnnxTensor.createTensor(ortEnv, FloatBuffer.wrap(tensionCurve), new long[]{1, totalFrames}));
+                        break;
                     case "mouth_opening":
                         acInputs.put(name, fill2dFloat(ortEnv, totalFrames, 0.0f));
                         break;

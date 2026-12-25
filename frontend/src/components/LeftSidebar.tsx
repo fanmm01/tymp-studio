@@ -1,5 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ChevronDown,
+  ChevronRight,
   FileCode2,
   FileMusic,
   Folder,
@@ -13,6 +15,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   Sun,
   Trash2,
   Upload,
@@ -72,13 +75,53 @@ export const LeftSidebar: React.FC<{ onPickImport: () => void; width?: number }>
 
   const [snaps, setSnaps] = useState<SnapshotInfo[]>([]);
   const [showSnaps, setShowSnaps] = useState(false);
+  const [fileQuery, setFileQuery] = useState('');
+  const [collapsedDirs, setCollapsedDirs] = useState<Record<string, boolean>>({});
   const [chordRoot, setChordRoot] = useState('C');
   const [chordCat, setChordCat] = useState<ChordCategory>('seventh');
   const [chordSlashBass, setChordSlashBass] = useState('');
 
+  const visibleFileGroups = useMemo(() => {
+    const q = fileQuery.trim().toLowerCase();
+    const matched = files.filter((f) => {
+      if (f.isDir) return false;
+      if (!q) return true;
+      return f.path.toLowerCase().includes(q) || f.name.toLowerCase().includes(q);
+    });
+    const rootFiles: typeof matched = [];
+    const folders = new Map<string, typeof matched>();
+    for (const f of matched) {
+      const norm = f.path.replace(/\\/g, '/');
+      const slash = norm.lastIndexOf('/');
+      if (slash > 0) {
+        const dir = norm.slice(0, slash);
+        const arr = folders.get(dir) ?? [];
+        arr.push(f);
+        folders.set(dir, arr);
+      } else {
+        rootFiles.push(f);
+      }
+    }
+    return {
+      rootFiles,
+      folders: [...folders.entries()].sort((a, b) => a[0].localeCompare(b[0])),
+    };
+  }, [files, fileQuery]);
+
   useEffect(() => {
     if (!showSnaps || !filePath) return;
-    void api.listSnapshots(filePath).then(setSnaps).catch(() => setSnaps([]));
+    let alive = true;
+    void api
+      .listSnapshots(filePath)
+      .then((list) => {
+        if (alive) setSnaps(list);
+      })
+      .catch(() => {
+        if (alive) setSnaps([]);
+      });
+    return () => {
+      alive = false;
+    };
   }, [showSnaps, filePath]);
 
   const insertAtCaret = async (text: string, targetLine?: number) => {
@@ -175,7 +218,80 @@ export const LeftSidebar: React.FC<{ onPickImport: () => void; width?: number }>
               </div>
             </div>
 
-            {files.map((f) => (
+            <div style={{ position: 'relative', marginBottom: 6 }}>
+              <Search
+                size={12}
+                style={{
+                  position: 'absolute',
+                  left: 7,
+                  top: '50%',
+                  transform: 'translateY(-50%)',
+                  color: 'var(--text-muted)',
+                  pointerEvents: 'none',
+                }}
+              />
+              <input
+                value={fileQuery}
+                onChange={(e) => setFileQuery(e.target.value)}
+                placeholder="筛选工作区乐谱 / 子目录…"
+                style={{ width: '100%', paddingLeft: 24, fontSize: 11.5, height: 26 }}
+              />
+            </div>
+
+            {visibleFileGroups.folders.map(([dir, items]) => {
+              const isCol = Boolean(collapsedDirs[dir]) && !fileQuery.trim();
+              return (
+                <div key={dir} style={{ marginBottom: 4 }}>
+                  <div
+                    className="tree-item"
+                    onClick={() => setCollapsedDirs((prev) => ({ ...prev, [dir]: !prev[dir] }))}
+                    style={{ fontWeight: 600, fontSize: 11.5, color: 'var(--text-secondary)' }}
+                  >
+                    {isCol ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                    <Folder size={12} color="var(--accent-2)" />
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{dir}</span>
+                    <span className="badge badge-info" style={{ marginLeft: 'auto', fontSize: 9.5 }}>
+                      {items.length}
+                    </span>
+                  </div>
+                  {!isCol && (
+                    <div style={{ paddingLeft: 14 }}>
+                      {items.map((f) => (
+                        <div
+                          key={f.path}
+                          className={`tree-item ${f.path === filePath ? 'active' : ''}`}
+                          onClick={() => void openFile(f.path)}
+                          style={{ justifyContent: 'space-between' }}
+                        >
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                            <FileMusic size={13} color={f.isScore ? 'var(--accent)' : undefined} />
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{f.name}</span>
+                            {f.size === 0 && <span className="badge badge-warn" style={{ fontSize: 9, padding: '0 3px' }}>空</span>}
+                          </span>
+                          <button
+                            className="btn btn-icon btn-sm"
+                            style={{ width: 20, height: 20, opacity: 0.55 }}
+                            title="删除文件"
+                            onClick={async (e) => {
+                              e.stopPropagation();
+                              if (!confirm(`确定删除 ${f.name}？`)) return;
+                              await api.deleteFile(f.path);
+                              if (f.path === filePath) clearActiveDocument();
+                              await refreshFiles();
+                              showToast(`已删除 ${f.name}`, 'info');
+                            }}
+                          >
+                            <Trash2 size={11} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+
+            {visibleFileGroups.rootFiles.map((f) => (
               <div
                 key={f.path}
                 className={`tree-item ${f.path === filePath ? 'active' : ''}`}
@@ -234,16 +350,25 @@ export const LeftSidebar: React.FC<{ onPickImport: () => void; width?: number }>
 
             {filePath && (
               <div style={{ marginTop: 14, borderTop: '1px solid var(--border-subtle)', paddingTop: 8 }}>
-                <button
-                  className="btn btn-sm"
-                  style={{ width: '100%', justifyContent: 'space-between' }}
-                  onClick={() => setShowSnaps((v) => !v)}
-                >
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                    <History size={12} /> 历史快照 (.tymp-snapshots)
-                  </span>
-                  <span style={{ fontSize: 10 }}>{showSnaps ? '▾' : '▸'}</span>
-                </button>
+                <div style={{ display: 'flex', gap: 4 }}>
+                  <button
+                    className="btn btn-sm"
+                    style={{ flex: 1, justifyContent: 'space-between' }}
+                    onClick={() => setShowSnaps((v) => !v)}
+                  >
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                      <History size={12} /> 历史快照
+                    </span>
+                    <span style={{ fontSize: 10 }}>{showSnaps ? '▾' : '▸'}</span>
+                  </button>
+                  <button
+                    className="btn btn-sm btn-ghost-border"
+                    onClick={() => setModal('snapshots')}
+                    title="打开可视化版本历史时间线与逐行差异对比"
+                  >
+                    Diff
+                  </button>
+                </div>
                 {showSnaps && (
                   <div style={{ marginTop: 4, display: 'flex', flexDirection: 'column', gap: 3 }}>
                     {snaps.length === 0 && (

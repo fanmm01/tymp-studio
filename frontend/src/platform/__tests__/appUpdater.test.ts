@@ -193,20 +193,20 @@ describe('appUpdater (Gitee primary + GitHub silent fallback)', () => {
     expect(resUpToDate.status).toBe('up-to-date');
   });
 
-  it('defaults to server-first (154.8.155.71:27865), resolves relative/domain APK URLs to IP & inline SHA-256 without touching Gitee/GitHub', async () => {
+  it('defaults to server-first (https://xingxu-fz.fun), upgrades legacy IP APK URLs to HTTPS & inline SHA-256 without touching Gitee/GitHub', async () => {
     installMemoryLocalStorage();
     const sha = '10c186546ee718720f7d9b87890509a69b39df5dd3b3dbeeb8b0e1cf972dad77';
     const calledUrls: string[] = [];
     const mockFetch: FetchTextFn = async (url) => {
       calledUrls.push(url);
-      if (url === 'http://154.8.155.71:27865/api/v1/releases/latest') {
+      if (url === 'https://xingxu-fz.fun/api/v1/releases/latest') {
         return {
           status: 200,
           text: JSON.stringify({
-            tag_name: 'v1.4.4',
-            name: 'Tymp Studio v1.4.4',
-            body: '- 服务器内部分发测试',
-            published_at: '2026-12-16T12:00:00+08:00',
+            tag_name: 'v1.6.0',
+            name: 'Tymp Studio v1.6.0',
+            body: '- 域名 HTTPS 正式分发测试',
+            published_at: '2026-12-25T12:00:00+08:00',
             assets: [
               {
                 name: 'tymp-studio-android-release.apk',
@@ -222,39 +222,39 @@ describe('appUpdater (Gitee primary + GitHub silent fallback)', () => {
     };
 
     const res = await checkForAppUpdate({
-      currentVersion: '1.4.3',
+      currentVersion: '1.5.4',
       fetchText: mockFetch,
     });
 
     expect(res.status).toBe('update-available');
     expect(res.source).toBe('server');
     expect(res.fallbackUsed).toBe(false);
-    expect(res.latestVersion).toBe('1.4.4');
-    expect(res.apkUrl).toBe('http://154.8.155.71:27865/api/v1/releases/download/tymp-studio-android-release.apk');
+    expect(res.latestVersion).toBe('1.6.0');
+    expect(res.apkUrl).toBe('https://xingxu-fz.fun/api/v1/releases/download/tymp-studio-android-release.apk');
     expect(res.expectedSha256).toBe(sha);
-    expect(calledUrls).toEqual(['http://154.8.155.71:27865/api/v1/releases/latest']);
+    expect(calledUrls).toEqual(['https://xingxu-fz.fun/api/v1/releases/latest']);
 
-    // Also verify domain download URL returned by IP endpoint is rewritten onto IP origin
-    const resRewritten = await checkForAppUpdate({
-      currentVersion: '1.4.3',
+    // Verify legacy IP download URL returned by HTTPS domain endpoint is upgraded onto HTTPS origin
+    const resUpgraded = await checkForAppUpdate({
+      currentVersion: '1.5.4',
       fetchText: async () => ({
         status: 200,
         text: JSON.stringify({
-          tag_name: 'v1.4.4',
-          name: 'Tymp Studio v1.4.4',
+          tag_name: 'v1.6.0',
+          name: 'Tymp Studio v1.6.0',
           html_url: 'https://xingxu-fz.fun/',
           assets: [
             {
               name: 'tymp-studio-android-release.apk',
-              browser_download_url: 'https://xingxu-fz.fun/api/v1/releases/download/tymp-studio-android-release.apk',
+              browser_download_url: 'http://154.8.155.71:27865/api/v1/releases/download/tymp-studio-android-release.apk',
               sha256: sha,
             },
           ],
         }),
       }),
     });
-    expect(resRewritten.apkUrl).toBe('http://154.8.155.71:27865/api/v1/releases/download/tymp-studio-android-release.apk');
-    expect(resRewritten.releasePageUrl).toBe('https://gitee.com/fan-yixu/tymp-studio/releases/tag/v1.4.4');
+    expect(resUpgraded.apkUrl).toBe('https://xingxu-fz.fun/api/v1/releases/download/tymp-studio-android-release.apk');
+    expect(resUpgraded.releasePageUrl).toBe('https://xingxu-fz.fun/');
   });
 
   it('falls back server-first -> Gitee -> GitHub cleanly and honors server-only', async () => {

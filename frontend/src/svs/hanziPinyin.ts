@@ -4,6 +4,14 @@
  * Mirrors svs_worker/tymp_svs_worker.py & Android SvsPhonemizer.java 1:1.
  */
 import type { SvsPhraseNote, SvsVoicebankInfo } from '../api/types';
+import {
+  detectLyricLanguage,
+  englishToPhones,
+  japaneseToPhones,
+  koreanToPhones,
+  splitCantonesePhones,
+  type HanziJyutpingTable,
+} from './multiLangPhonemizer';
 
 export const MAX_PHRASE_FRAMES = 4096;
 export const MAX_PHRASE_NOTES = 256;
@@ -41,6 +49,8 @@ const LANG_PREFIX_MAP: Record<string, string[]> = {
   jp: ['ja', 'jp', 'jpn'],
   english: ['en', 'eng'],
   en: ['en', 'eng'],
+  korean: ['ko', 'kor', 'kr'],
+  ko: ['ko', 'kor', 'kr'],
 };
 
 export function curatedSvsPresets(): SvsVoicebankInfo[] {
@@ -133,10 +143,14 @@ export function loadHanziPinyinTable(url = '/svs/hanzi_pinyin.bin'): Promise<Han
   cachedTablePromise = (async () => {
     try {
       const res = await fetch(url);
-      if (!res.ok) return null;
+      if (!res.ok) {
+        cachedTablePromise = null;
+        return null;
+      }
       const ab = await res.arrayBuffer();
       return parseHanziPinyinBin(ab);
     } catch {
+      cachedTablePromise = null;
       return null;
     }
   })();
@@ -298,9 +312,17 @@ export class ClientPhonemizer {
   readonly langToId = new Map<string, number>();
   readonly wordDict = new Map<string, string[]>();
   private readonly hanziTable: HanziPinyinTable | null;
+  private readonly jyutpingTable: HanziJyutpingTable | null;
 
-  constructor(hanziTable: HanziPinyinTable | null) {
+  constructor(hanziTable: HanziPinyinTable | null, jyutpingTable: HanziJyutpingTable | null = null) {
     this.hanziTable = hanziTable;
+    this.jyutpingTable = jyutpingTable;
+  }
+
+  hasAP(): boolean {
+    const ap = this.phonemeToId.get('AP');
+    const sp = this.phonemeToId.get('SP');
+    return ap !== undefined && ap !== sp;
   }
 
   loadPhonemes(text: string, isJson: boolean): void {
@@ -364,7 +386,7 @@ export class ClientPhonemizer {
     const exact = this.phonemeToId.get(ph);
     if (exact !== undefined) return [exact, langFor(ph)];
 
-    const allPrefs = [...prefs, 'zh', 'mandarin', 'cmn', 'yue', 'ja', 'en'];
+    const allPrefs = [...prefs, 'zh', 'mandarin', 'cmn', 'yue', 'ja', 'en', 'ko'];
     const seen = new Set<string>();
     for (const pr of allPrefs) {
       if (seen.has(pr)) continue;
@@ -383,28 +405,44 @@ export class ClientPhonemizer {
     return [0, 0];
   }
 
-  noteToPhones(lyric: string, ruby: string, lang = 'mandarin'): { phones: string[]; effLang: string } {
+  noteToPhones(lyric: string, ruby: string, lang = 'auto'): { phones: string[]; effLang: string } {
     const rb = (ruby || '').trim();
-    let effLang = (lang || 'mandarin').trim().toLowerCase();
+    const defaultHanziLang: 'mandarin' | 'cantonese' =
+      this.langToId.has('yue') && !this.langToId.has('zh') && !this.langToId.has('cmn') ? 'cantonese' : 'mandarin';
+    let effLang: string = detectLyricLanguage(lyric, rb, lang, defaultHanziLang);
+
     if (rb.startsWith('p:')) {
       const toks = rb.slice(2).trim().split(/\s+/).filter(Boolean);
       if (toks.length > 0) return { phones: toks, effLang };
     }
     if (rb) {
       let body = rb;
+      let outLang = effLang;
       const colon = rb.indexOf(':');
       if (colon >= 0) {
         const pref = rb.slice(0, colon).trim().toLowerCase();
         body = rb.slice(colon + 1);
-        if (pref) effLang = pref;
+        if (pref) {
+          outLang = pref;
+          effLang = detectLyricLanguage(body, '', pref, defaultHanziLang);
+        }
       }
       const lowBody = body.trim().toLowerCase();
       const d1 = this.wordDict.get(lowBody);
-      if (d1) return { phones: d1, effLang };
+      if (d1) return { phones: d1, effLang: outLang };
+      if (effLang === 'cantonese') {
+        const noTone = lowBody.replace(/[1-6]/g, '');
+        const dYue = this.wordDict.get(noTone);
+        if (dYue) return { phones: dYue, effLang: outLang };
+        return { phones: splitCantonesePhones(body), effLang: outLang };
+      }
+      if (effLang === 'japanese') return { phones: japaneseToPhones(body), effLang: outLang };
+      if (effLang === 'english') return { phones: englishToPhones(body), effLang: outLang };
+      if (effLang === 'korean') return { phones: koreanToPhones(body), effLang: outLang };
       const norm = normalizePinyinSyllable(body);
       const d2 = this.wordDict.get(norm);
-      if (d2) return { phones: d2, effLang };
-      return { phones: splitPinyinPhones(body), effLang };
+      if (d2) return { phones: d2, effLang: outLang };
+      return { phones: splitPinyinPhones(body), effLang: outLang };
     }
 
     const clean = (lyric || '').replace(/[\s,.;:!?()[\]{}'"'"，。、？！：；（）【】「」『』《》…—～·]+/g, '');
@@ -412,6 +450,29 @@ export class ClientPhonemizer {
     const low = clean.toLowerCase();
     const d0 = this.wordDict.get(low);
     if (d0) return { phones: d0, effLang };
+
+    if (effLang === 'japanese') return { phones: japaneseToPhones(clean), effLang };
+    if (effLang === 'english') return { phones: englishToPhones(clean), effLang };
+    if (effLang === 'korean') return { phones: koreanToPhones(clean), effLang };
+
+    if (effLang === 'cantonese') {
+      if (this.jyutpingTable) {
+        for (const ch of clean) {
+          const cp = ch.charCodeAt(0);
+          if (cp >= CJK_START && cp < CJK_END) {
+            const jp = this.jyutpingTable.lookupChar(ch);
+            if (jp) {
+              const noTone = jp.replace(/[1-6]$/, '');
+              const dy = this.wordDict.get(jp) ?? this.wordDict.get(noTone);
+              if (dy) return { phones: dy, effLang };
+              return { phones: splitCantonesePhones(jp), effLang };
+            }
+          }
+        }
+      }
+      return { phones: splitCantonesePhones(low), effLang };
+    }
+
     if (this.hanziTable) {
       for (const ch of clean) {
         const cp = ch.charCodeAt(0);

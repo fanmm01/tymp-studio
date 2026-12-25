@@ -1,15 +1,18 @@
 import { describeKey, isPlayKey } from './editor/gridKeys';
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ArrowUpDown,
   Check,
   Code2,
   Eye,
   Ghost,
+  Keyboard,
   Layers,
   Lock,
   Moon,
   Play,
   Plus,
+  Search,
   Sun,
   Volume2,
   VolumeX,
@@ -25,11 +28,13 @@ import { OctaveGridEditor } from './canvas/OctaveGridEditor';
 import type { TouchSelectMode } from './canvas/touchGestureController';
 import { AiDrawer } from './components/AiDrawer';
 import { BottomDrawer } from './components/BottomDrawer';
+import { FindReplaceBar } from './components/FindReplaceBar';
 import { LeftSidebar } from './components/LeftSidebar';
 import { MobileNotationKeypad } from './components/MobileNotationKeypad';
 import { LoginScreen, StudioModals } from './components/Modals';
 import { RawSplitPane } from './components/RawSplitPane';
 import { TopBar } from './components/TopBar';
+import { VirtualPianoBar } from './components/VirtualPianoBar';
 import { noteSourceCol } from './editor/auxTransaction';
 import { colToMeasureBeat } from './editor/beatNavigation';
 import { selectionStats } from './editor/selectionModel';
@@ -40,6 +45,7 @@ import {
   getPlatformKind,
   isCapacitorNative,
   keepAwake,
+  nativeConfirmBundleHealthy,
   registerOpenWithHandler,
   subscribeCapacitorAppStateChange,
   subscribeCapacitorBackButton,
@@ -146,6 +152,29 @@ const StudioInner: React.FC = () => {
 
   const booted = useStudioStore((s) => s.booted);
   const systemWsRoot = useStudioStore((s) => s.system?.workspaceRoot ?? '');
+
+  // Android Web OTA watchdog: confirm bundle healthy ONLY after main UI boots cleanly and settles without uncaught errors
+  useEffect(() => {
+    if (!booted || !isCapacitorNative()) return;
+    let cancelled = false;
+    const cancel = () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+    const timer = window.setTimeout(() => {
+      if (!cancelled) {
+        void nativeConfirmBundleHealthy();
+      }
+    }, 1500);
+    window.addEventListener('error', cancel);
+    window.addEventListener('unhandledrejection', cancel);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      window.removeEventListener('error', cancel);
+      window.removeEventListener('unhandledrejection', cancel);
+    };
+  }, [booted]);
 
   useEffect(() => {
     if (!booted || !isWailsDesktop()) return;
@@ -279,6 +308,8 @@ const StudioInner: React.FC = () => {
   const showRawSplit = useStudioStore((s) => s.showRawSplit);
   const lyricEditSession = useStudioStore((s) => s.lyricEditSession);
   const typingAudition = useStudioStore((s) => s.typingAudition);
+  const cantoneseToneLint = useStudioStore((s) => s.cantoneseToneLint);
+  const showVirtualPiano = useStudioStore((s) => s.showVirtualPiano);
   const colWidth = useStudioStore((s) => s.colWidth);
   const showLeft = useStudioStore((s) => s.showLeft);
   const parseError = useStudioStore((s) => s.parseError);
@@ -297,6 +328,9 @@ const StudioInner: React.FC = () => {
   const toggleGhostNotes = useStudioStore((s) => s.toggleGhostNotes);
   const toggleRawSplit = useStudioStore((s) => s.toggleRawSplit);
   const toggleTypingAudition = useStudioStore((s) => s.toggleTypingAudition);
+  const toggleCantoneseToneLint = useStudioStore((s) => s.toggleCantoneseToneLint);
+  const toggleVirtualPiano = useStudioStore((s) => s.toggleVirtualPiano);
+  const setFindBarMode = useStudioStore((s) => s.setFindBarMode);
   const setColWidth = useStudioStore((s) => s.setColWidth);
   const setBottomTab = useStudioStore((s) => s.setBottomTab);
   const setModal = useStudioStore((s) => s.setModal);
@@ -527,6 +561,26 @@ const StudioInner: React.FC = () => {
         useStudioStore.getState().setModal('palette');
         return;
       }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        useStudioStore.getState().setFindBarMode('find');
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'h') {
+        e.preventDefault();
+        useStudioStore.getState().setFindBarMode('replace');
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'g') {
+        e.preventDefault();
+        useStudioStore.getState().setFindBarMode('goto');
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 't') {
+        e.preventDefault();
+        useStudioStore.getState().setModal('transpose');
+        return;
+      }
       if (isWailsDesktop() && (e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'o') {
         e.preventDefault();
         void useStudioStore.getState().openExternalTympDesktop();
@@ -687,6 +741,38 @@ const StudioInner: React.FC = () => {
           >
             <Plus size={12} /> 组/声部
           </button>
+          <button
+            className="btn btn-sm btn-ghost-border"
+            disabled={!filePath}
+            onClick={() => setModal('transpose')}
+            title="原子移调与小节批量操作 (Ctrl+Shift+T)"
+          >
+            <ArrowUpDown size={12} /> 移调
+          </button>
+          <button
+            className="btn btn-icon btn-sm btn-ghost-border"
+            disabled={!filePath}
+            onClick={() => setFindBarMode('find')}
+            title="查找与替换 (Ctrl+F / Ctrl+H / Ctrl+G 跳小节)"
+          >
+            <Search size={12} />
+          </button>
+          <button
+            className={`btn btn-sm ${showVirtualPiano ? 'btn-active' : 'btn-ghost-border'}`}
+            disabled={!filePath}
+            onClick={afterToolbar(toggleVirtualPiano)}
+            title="切换虚拟琴键 / WebMIDI 硬件键盘步进录入"
+          >
+            <Keyboard size={12} /> 琴键
+          </button>
+          <button
+            className={`btn btn-sm ${cantoneseToneLint ? 'btn-active' : 'btn-ghost-border'}`}
+            disabled={!filePath}
+            onClick={afterToolbar(toggleCantoneseToneLint)}
+            title="实时粤语 0243 协音 / 倒字 / 入声过长检查"
+          >
+            粤语0243
+          </button>
           <div className="divider-v" />
           <Eye size={13} color="var(--text-muted)" />
           <select
@@ -829,6 +915,7 @@ const StudioInner: React.FC = () => {
             </div>
           )}
 
+          <FindReplaceBar />
           <div className="editor-split" ref={editorSplitRef}>
             <OctaveGridEditor
               touchSelectMode={touchSelectMode}
@@ -846,6 +933,7 @@ const StudioInner: React.FC = () => {
               />
             )}
           </div>
+          <VirtualPianoBar />
 
           {(shouldShowVirtualKeypad(
             viewport.layoutTier,

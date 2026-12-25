@@ -50,6 +50,63 @@ public final class SvsPhonemizer {
         LANG_PREFIX_MAP.put("jp", Arrays.asList("ja", "jp", "jpn"));
         LANG_PREFIX_MAP.put("english", Arrays.asList("en", "eng"));
         LANG_PREFIX_MAP.put("en", Arrays.asList("en", "eng"));
+        LANG_PREFIX_MAP.put("korean", Arrays.asList("ko", "kor", "kr"));
+        LANG_PREFIX_MAP.put("ko", Arrays.asList("ko", "kor", "kr"));
+    }
+
+    private static final String[] YUE_ONSETS = {
+        "ng", "gw", "kw", "b", "p", "m", "f", "d", "t", "n", "l",
+        "g", "k", "h", "z", "c", "s", "j", "w"
+    };
+    private static final String[] KO_ONSETS = {"g", "kk", "n", "d", "tt", "r", "m", "b", "pp", "s", "ss", "", "j", "jj", "ch", "k", "t", "p", "h"};
+    private static final String[] KO_VOWELS = {"a", "ae", "ya", "yae", "eo", "e", "yeo", "ye", "o", "wa", "wae", "oe", "yo", "u", "wo", "we", "wi", "yu", "eu", "ui", "i"};
+    private static final String[] KO_CODAS = {"", "k", "k", "k", "n", "n", "n", "t", "l", "l", "l", "l", "l", "l", "l", "l", "m", "p", "p", "t", "t", "ng", "t", "t", "k", "t", "p", "t"};
+    private static final Map<String, List<String>> JA_DIGRAPHS = new HashMap<>();
+    private static final Map<Character, List<String>> JA_SINGLE = new HashMap<>();
+    private static final Map<String, List<String>> EN_LEX = new HashMap<>();
+    static {
+        JA_DIGRAPHS.put("きゃ", Arrays.asList("ky", "a")); JA_DIGRAPHS.put("きゅ", Arrays.asList("ky", "u")); JA_DIGRAPHS.put("きょ", Arrays.asList("ky", "o"));
+        JA_DIGRAPHS.put("しゃ", Arrays.asList("sh", "a")); JA_DIGRAPHS.put("しゅ", Arrays.asList("sh", "u")); JA_DIGRAPHS.put("しょ", Arrays.asList("sh", "o")); JA_DIGRAPHS.put("しぇ", Arrays.asList("sh", "e"));
+        JA_DIGRAPHS.put("ちゃ", Arrays.asList("ch", "a")); JA_DIGRAPHS.put("ちゅ", Arrays.asList("ch", "u")); JA_DIGRAPHS.put("ちょ", Arrays.asList("ch", "o")); JA_DIGRAPHS.put("ちぇ", Arrays.asList("ch", "e"));
+        JA_DIGRAPHS.put("にゃ", Arrays.asList("ny", "a")); JA_DIGRAPHS.put("にゅ", Arrays.asList("ny", "u")); JA_DIGRAPHS.put("にょ", Arrays.asList("ny", "o"));
+        JA_DIGRAPHS.put("ひゃ", Arrays.asList("hy", "a")); JA_DIGRAPHS.put("ひゅ", Arrays.asList("hy", "u")); JA_DIGRAPHS.put("ひょ", Arrays.asList("hy", "o"));
+        JA_DIGRAPHS.put("みゃ", Arrays.asList("my", "a")); JA_DIGRAPHS.put("みゅ", Arrays.asList("my", "u")); JA_DIGRAPHS.put("みょ", Arrays.asList("my", "o"));
+        JA_DIGRAPHS.put("りゃ", Arrays.asList("ry", "a")); JA_DIGRAPHS.put("りゅ", Arrays.asList("ry", "u")); JA_DIGRAPHS.put("りょ", Arrays.asList("ry", "o"));
+        JA_DIGRAPHS.put("ぎゃ", Arrays.asList("gy", "a")); JA_DIGRAPHS.put("ぎゅ", Arrays.asList("gy", "u")); JA_DIGRAPHS.put("ぎょ", Arrays.asList("gy", "o"));
+        JA_DIGRAPHS.put("じゃ", Arrays.asList("j", "a")); JA_DIGRAPHS.put("じゅ", Arrays.asList("j", "u")); JA_DIGRAPHS.put("じょ", Arrays.asList("j", "o")); JA_DIGRAPHS.put("じぇ", Arrays.asList("j", "e"));
+        JA_DIGRAPHS.put("びゃ", Arrays.asList("by", "a")); JA_DIGRAPHS.put("びゅ", Arrays.asList("by", "u")); JA_DIGRAPHS.put("びょ", Arrays.asList("by", "o"));
+        JA_DIGRAPHS.put("ぴゃ", Arrays.asList("py", "a")); JA_DIGRAPHS.put("ぴゅ", Arrays.asList("py", "u")); JA_DIGRAPHS.put("ぴょ", Arrays.asList("py", "o"));
+        JA_DIGRAPHS.put("ふぁ", Arrays.asList("f", "a")); JA_DIGRAPHS.put("ふぃ", Arrays.asList("f", "i")); JA_DIGRAPHS.put("ふぇ", Arrays.asList("f", "e")); JA_DIGRAPHS.put("ふぉ", Arrays.asList("f", "o"));
+
+        JA_SINGLE.put('あ', Collections.singletonList("a")); JA_SINGLE.put('い', Collections.singletonList("i")); JA_SINGLE.put('う', Collections.singletonList("u")); JA_SINGLE.put('え', Collections.singletonList("e")); JA_SINGLE.put('お', Collections.singletonList("o"));
+        JA_SINGLE.put('か', Arrays.asList("k", "a")); JA_SINGLE.put('き', Arrays.asList("k", "i")); JA_SINGLE.put('く', Arrays.asList("k", "u")); JA_SINGLE.put('け', Arrays.asList("k", "e")); JA_SINGLE.put('こ', Arrays.asList("k", "o"));
+        JA_SINGLE.put('さ', Arrays.asList("s", "a")); JA_SINGLE.put('し', Arrays.asList("sh", "i")); JA_SINGLE.put('す', Arrays.asList("s", "u")); JA_SINGLE.put('せ', Arrays.asList("s", "e")); JA_SINGLE.put('そ', Arrays.asList("s", "o"));
+        JA_SINGLE.put('た', Arrays.asList("t", "a")); JA_SINGLE.put('ち', Arrays.asList("ch", "i")); JA_SINGLE.put('つ', Arrays.asList("ts", "u")); JA_SINGLE.put('て', Arrays.asList("t", "e")); JA_SINGLE.put('と', Arrays.asList("t", "o"));
+        JA_SINGLE.put('な', Arrays.asList("n", "a")); JA_SINGLE.put('に', Arrays.asList("n", "i")); JA_SINGLE.put('ぬ', Arrays.asList("n", "u")); JA_SINGLE.put('ね', Arrays.asList("n", "e")); JA_SINGLE.put('の', Arrays.asList("n", "o"));
+        JA_SINGLE.put('は', Arrays.asList("h", "a")); JA_SINGLE.put('ひ', Arrays.asList("h", "i")); JA_SINGLE.put('ふ', Arrays.asList("f", "u")); JA_SINGLE.put('へ', Arrays.asList("h", "e")); JA_SINGLE.put('ほ', Arrays.asList("h", "o"));
+        JA_SINGLE.put('ま', Arrays.asList("m", "a")); JA_SINGLE.put('み', Arrays.asList("m", "i")); JA_SINGLE.put('む', Arrays.asList("m", "u")); JA_SINGLE.put('め', Arrays.asList("m", "e")); JA_SINGLE.put('も', Arrays.asList("m", "o"));
+        JA_SINGLE.put('や', Arrays.asList("y", "a")); JA_SINGLE.put('ゆ', Arrays.asList("y", "u")); JA_SINGLE.put('よ', Arrays.asList("y", "o"));
+        JA_SINGLE.put('ら', Arrays.asList("r", "a")); JA_SINGLE.put('り', Arrays.asList("r", "i")); JA_SINGLE.put('る', Arrays.asList("r", "u")); JA_SINGLE.put('れ', Arrays.asList("r", "e")); JA_SINGLE.put('ろ', Arrays.asList("r", "o"));
+        JA_SINGLE.put('わ', Arrays.asList("w", "a")); JA_SINGLE.put('を', Collections.singletonList("o")); JA_SINGLE.put('ん', Collections.singletonList("N")); JA_SINGLE.put('っ', Collections.singletonList("cl"));
+        JA_SINGLE.put('が', Arrays.asList("g", "a")); JA_SINGLE.put('ぎ', Arrays.asList("g", "i")); JA_SINGLE.put('ぐ', Arrays.asList("g", "u")); JA_SINGLE.put('げ', Arrays.asList("g", "e")); JA_SINGLE.put('ご', Arrays.asList("g", "o"));
+        JA_SINGLE.put('ざ', Arrays.asList("z", "a")); JA_SINGLE.put('じ', Arrays.asList("j", "i")); JA_SINGLE.put('ず', Arrays.asList("z", "u")); JA_SINGLE.put('ぜ', Arrays.asList("z", "e")); JA_SINGLE.put('ぞ', Arrays.asList("z", "o"));
+        JA_SINGLE.put('だ', Arrays.asList("d", "a")); JA_SINGLE.put('ぢ', Arrays.asList("j", "i")); JA_SINGLE.put('づ', Arrays.asList("z", "u")); JA_SINGLE.put('で', Arrays.asList("d", "e")); JA_SINGLE.put('ど', Arrays.asList("d", "o"));
+        JA_SINGLE.put('ば', Arrays.asList("b", "a")); JA_SINGLE.put('び', Arrays.asList("b", "i")); JA_SINGLE.put('ぶ', Arrays.asList("b", "u")); JA_SINGLE.put('べ', Arrays.asList("b", "e")); JA_SINGLE.put('ぼ', Arrays.asList("b", "o"));
+        JA_SINGLE.put('ぱ', Arrays.asList("p", "a")); JA_SINGLE.put('ぴ', Arrays.asList("p", "i")); JA_SINGLE.put('ぷ', Arrays.asList("p", "u")); JA_SINGLE.put('ぺ', Arrays.asList("p", "e")); JA_SINGLE.put('ぽ', Arrays.asList("p", "o"));
+
+        EN_LEX.put("a", Collections.singletonList("ah")); EN_LEX.put("i", Collections.singletonList("ay"));
+        EN_LEX.put("the", Arrays.asList("dh", "ah")); EN_LEX.put("to", Arrays.asList("t", "uw"));
+        EN_LEX.put("you", Arrays.asList("y", "uw")); EN_LEX.put("me", Arrays.asList("m", "iy"));
+        EN_LEX.put("my", Arrays.asList("m", "ay")); EN_LEX.put("love", Arrays.asList("l", "ah", "v"));
+        EN_LEX.put("heart", Arrays.asList("hh", "aa", "r", "t")); EN_LEX.put("night", Arrays.asList("n", "ay", "t"));
+        EN_LEX.put("light", Arrays.asList("l", "ay", "t")); EN_LEX.put("sky", Arrays.asList("s", "k", "ay"));
+        EN_LEX.put("fly", Arrays.asList("f", "l", "ay")); EN_LEX.put("dream", Arrays.asList("d", "r", "iy", "m"));
+        EN_LEX.put("rain", Arrays.asList("r", "ey", "n")); EN_LEX.put("wind", Arrays.asList("w", "ih", "n", "d"));
+        EN_LEX.put("star", Arrays.asList("s", "t", "aa", "r")); EN_LEX.put("world", Arrays.asList("w", "er", "l", "d"));
+        EN_LEX.put("song", Arrays.asList("s", "ao", "ng")); EN_LEX.put("sing", Arrays.asList("s", "ih", "ng"));
+        EN_LEX.put("home", Arrays.asList("hh", "ow", "m")); EN_LEX.put("stay", Arrays.asList("s", "t", "ey"));
+        EN_LEX.put("away", Arrays.asList("ah", "w", "ey")); EN_LEX.put("time", Arrays.asList("t", "ay", "m"));
+        EN_LEX.put("free", Arrays.asList("f", "r", "iy")); EN_LEX.put("forever", Arrays.asList("f", "er", "eh", "v", "er"));
     }
 
     public static final class HanziTable {
@@ -72,9 +129,12 @@ public final class SvsPhonemizer {
         }
 
         public static HanziTable parseBytes(byte[] raw) throws IOException {
-            if (raw == null || raw.length < 10
-                || raw[0] != 'T' || raw[1] != 'Y' || raw[2] != 'P' || raw[3] != 'Y') {
-                throw new IOException("invalid hanzi_pinyin.bin header");
+            boolean isPinyin = raw != null && raw.length >= 10
+                && raw[0] == 'T' && raw[1] == 'Y' && raw[2] == 'P' && raw[3] == 'Y';
+            boolean isJyutping = raw != null && raw.length >= 10
+                && raw[0] == 'T' && raw[1] == 'Y' && raw[2] == 'J' && raw[3] == 'P';
+            if (!isPinyin && !isJyutping) {
+                throw new IOException("invalid hanzi table header");
             }
             ByteBuffer bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
             int nSyl = bb.getShort(4) & 0xFFFF;
@@ -121,10 +181,22 @@ public final class SvsPhonemizer {
     private final Map<String, Integer> langToId = new HashMap<>();
     private final Map<String, List<String>> wordDict = new HashMap<>();
     private final HanziTable hanziTable;
+    private final HanziTable jyutpingTable;
     private float[] spkEmbedVec;
 
     public SvsPhonemizer(HanziTable hanziTable) {
+        this(hanziTable, null);
+    }
+
+    public SvsPhonemizer(HanziTable hanziTable, HanziTable jyutpingTable) {
         this.hanziTable = hanziTable;
+        this.jyutpingTable = jyutpingTable;
+    }
+
+    public boolean hasDistinctAP() {
+        Integer ap = phonemeToId.get("AP");
+        Integer sp = phonemeToId.get("SP");
+        return ap != null && !ap.equals(sp);
     }
 
     public void loadVoicebankAssets(File root, File baseDir, Map<String, Object> dsConfig, SvsVoicebankRegistry.InspectResult meta) {
@@ -366,7 +438,7 @@ public final class SvsPhonemizer {
             return new int[]{phonemeToId.get(ph), langIdForToken(ph, prefs)};
         }
         List<String> allPrefs = new ArrayList<>(prefs);
-        for (String extra : new String[]{"zh", "mandarin", "cmn", "yue", "ja", "en"}) {
+        for (String extra : new String[]{"zh", "mandarin", "cmn", "yue", "ja", "en", "ko"}) {
             if (!allPrefs.contains(extra)) allPrefs.add(extra);
         }
         for (String pr : allPrefs) {
@@ -402,9 +474,185 @@ public final class SvsPhonemizer {
         return 0;
     }
 
+    public static String normalizeLangCode(String raw) {
+        if (raw == null) return "auto";
+        String s = raw.trim().toLowerCase(Locale.ROOT);
+        if (s.isEmpty() || "auto".equals(s)) return "auto";
+        if ("zh".equals(s) || "cmn".equals(s) || "mandarin".equals(s) || "zh-cn".equals(s)) return "mandarin";
+        if ("yue".equals(s) || "cantonese".equals(s) || "zh-hk".equals(s)) return "cantonese";
+        if ("ja".equals(s) || "jp".equals(s) || "jpn".equals(s) || "japanese".equals(s)) return "japanese";
+        if ("en".equals(s) || "eng".equals(s) || "english".equals(s)) return "english";
+        if ("ko".equals(s) || "kor".equals(s) || "kr".equals(s) || "korean".equals(s)) return "korean";
+        return s;
+    }
+
+    public static String detectLanguage(String lyric, String ruby, String reqLang, String defaultHanzi) {
+        String rb = ruby == null ? "" : ruby.trim();
+        int colon = rb.indexOf(':');
+        if (colon > 0) {
+            String pref = rb.substring(0, colon).trim().toLowerCase(Locale.ROOT);
+            if (!"p".equals(pref)) {
+                String n = normalizeLangCode(pref);
+                if (!"auto".equals(n)) return n;
+            }
+        }
+        String r = normalizeLangCode(reqLang);
+        if (!"auto".equals(r)) return r;
+        String sample = !rb.isEmpty() ? rb : (lyric == null ? "" : lyric.trim());
+        boolean hasKana = false, hasHangul = false, hasHanzi = false;
+        for (int i = 0; i < sample.length(); i++) {
+            char c = sample.charAt(i);
+            if (c >= 0x3040 && c <= 0x30FF) hasKana = true;
+            else if (c >= 0xAC00 && c <= 0xD7AF) hasHangul = true;
+            else if (c >= CJK_START && c < CJK_END) hasHanzi = true;
+        }
+        if (hasKana) return "japanese";
+        if (hasHangul) return "korean";
+        if (hasHanzi) return defaultHanzi;
+        if (sample.matches("^[A-Za-z][A-Za-z'’-]*$")) return "english";
+        return defaultHanzi;
+    }
+
+    public static List<String> splitCantonesePhones(String jp) {
+        String s = (jp == null ? "" : jp).trim().toLowerCase(Locale.ROOT).replaceAll("[1-6]", "").replaceAll("[^a-z]", "");
+        if (s.isEmpty()) return Collections.singletonList("a");
+        if ("m".equals(s) || "ng".equals(s)) return Collections.singletonList(s);
+        for (String on : YUE_ONSETS) {
+            if (s.startsWith(on) && s.length() > on.length()) {
+                return Arrays.asList(on, s.substring(on.length()));
+            }
+        }
+        return Collections.singletonList(s);
+    }
+
+    public static List<String> japaneseToPhones(String raw) {
+        String src = raw == null ? "" : raw.trim();
+        StringBuilder hira = new StringBuilder(src.length());
+        boolean hasKana = false;
+        for (int i = 0; i < src.length(); i++) {
+            char c = src.charAt(i);
+            if (c >= 0x30A1 && c <= 0x30F6) {
+                hira.append((char) (c - 0x60));
+                hasKana = true;
+            } else {
+                hira.append(c);
+                if ((c >= 0x3040 && c <= 0x309F) || c == 'ー') hasKana = true;
+            }
+        }
+        String hs = hira.toString();
+        if (hasKana) {
+            List<String> out = new ArrayList<>();
+            for (int i = 0; i < hs.length(); ) {
+                if (i + 1 < hs.length()) {
+                    List<String> dg = JA_DIGRAPHS.get(hs.substring(i, i + 2));
+                    if (dg != null) {
+                        out.addAll(dg);
+                        i += 2;
+                        continue;
+                    }
+                }
+                char c = hs.charAt(i);
+                if (c == 'ー') {
+                    for (int k = out.size() - 1; k >= 0; k--) {
+                        String p = out.get(k);
+                        if (p.length() == 1 && "aiueo".indexOf(p.charAt(0)) >= 0) {
+                            out.add(p);
+                            break;
+                        }
+                    }
+                } else {
+                    List<String> sg = JA_SINGLE.get(c);
+                    if (sg != null) out.addAll(sg);
+                }
+                i++;
+            }
+            return out.isEmpty() ? Collections.singletonList("a") : out;
+        }
+        String low = hs.toLowerCase(Locale.ROOT).replaceAll("[^a-z]", "");
+        if (low.isEmpty()) return Collections.singletonList("a");
+        if ("n".equals(low)) return Collections.singletonList("N");
+        // Romaji Japanese tokenizer (matches TS multiLangPhonemizer.ts)
+        String[] romajiOnsets = {"sh", "ch", "ts", "ky", "gy", "ny", "hy", "by", "py", "my", "ry", "k", "g", "s", "z", "t", "d", "n", "h", "b", "p", "m", "y", "r", "w", "f", "j"};
+        List<String> outR = new ArrayList<>();
+        for (int i = 0; i < low.length(); ) {
+            char c = low.charAt(i);
+            if ("aiueo".indexOf(c) >= 0) {
+                outR.add(String.valueOf(c));
+                i++;
+                continue;
+            }
+            if (c == 'n' && (i + 1 == low.length() || "aiueoy".indexOf(low.charAt(i + 1)) < 0)) {
+                outR.add("N");
+                i++;
+                continue;
+            }
+            String rest = low.substring(i);
+            boolean matched = false;
+            for (String on : romajiOnsets) {
+                if (rest.startsWith(on)) {
+                    outR.add(on);
+                    i += on.length();
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) i++;
+        }
+        return outR.isEmpty() ? Collections.singletonList("a") : outR;
+    }
+
+    public static List<String> englishToPhones(String raw) {
+        String bare = (raw == null ? "" : raw).trim().toLowerCase(Locale.ROOT).replaceAll("[^a-z]", "");
+        if (bare.isEmpty()) return Collections.singletonList("aa");
+        List<String> hit = EN_LEX.get(bare);
+        if (hit != null) return new ArrayList<>(hit);
+        List<String> out = new ArrayList<>();
+        for (int i = 0; i < bare.length(); ) {
+            String rest = bare.substring(i);
+            if (rest.startsWith("ch")) { out.add("ch"); i += 2; continue; }
+            if (rest.startsWith("sh")) { out.add("sh"); i += 2; continue; }
+            if (rest.startsWith("th")) { out.add("th"); i += 2; continue; }
+            if (rest.startsWith("ng")) { out.add("ng"); i += 2; continue; }
+            if (rest.startsWith("ee") || rest.startsWith("ea")) { out.add("iy"); i += 2; continue; }
+            if (rest.startsWith("oo")) { out.add("uw"); i += 2; continue; }
+            if (rest.startsWith("ou") || rest.startsWith("ow")) { out.add("aw"); i += 2; continue; }
+            char c = bare.charAt(i);
+            if (c == 'e' && i == bare.length() - 1 && out.size() >= 2) { i++; continue; }
+            switch (c) {
+                case 'a': out.add("ae"); break; case 'e': out.add("eh"); break; case 'i': out.add("ih"); break;
+                case 'o': out.add("aa"); break; case 'u': out.add("ah"); break; case 'h': out.add("hh"); break;
+                case 'j': out.add("jh"); break; case 'c': case 'q': case 'x': out.add("k"); break;
+                case 'y': out.add(i == 0 ? "y" : "iy"); break;
+                default: out.add(String.valueOf(c)); break;
+            }
+            i++;
+        }
+        return out.isEmpty() ? Collections.singletonList("aa") : out;
+    }
+
+    public static List<String> koreanToPhones(String raw) {
+        List<String> out = new ArrayList<>();
+        String s = raw == null ? "" : raw.trim();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= 0xAC00 && c <= 0xD7A3) {
+                int idx = c - 0xAC00;
+                String on = KO_ONSETS[idx / 588];
+                String vw = KO_VOWELS[(idx % 588) / 28];
+                String cd = KO_CODAS[idx % 28];
+                if (!on.isEmpty()) out.add(on);
+                out.add(vw);
+                if (!cd.isEmpty()) out.add(cd);
+            }
+        }
+        return out.isEmpty() ? Collections.singletonList("a") : out;
+    }
+
     public PhoneResult noteToPhones(String lyric, String ruby, String lang) {
         String rb = ruby == null ? "" : ruby.trim();
-        String effLang = (lang == null || lang.trim().isEmpty()) ? "mandarin" : lang.trim().toLowerCase(Locale.ROOT);
+        String defaultHanzi = (langToId.containsKey("yue") && !langToId.containsKey("zh") && !langToId.containsKey("cmn"))
+            ? "cantonese" : "mandarin";
+        String effLang = detectLanguage(lyric, rb, lang, defaultHanzi);
         if (rb.startsWith("p:")) {
             String[] toks = rb.substring(2).trim().split("\\s+");
             List<String> out = new ArrayList<>();
@@ -412,22 +660,30 @@ public final class SvsPhonemizer {
             if (!out.isEmpty()) return new PhoneResult(out, effLang);
         }
         if (!rb.isEmpty()) {
-            String rbBody = rb;
             int colon = rb.indexOf(':');
-            if (colon >= 0) {
+            String rbBody = colon >= 0 ? rb.substring(colon + 1) : rb;
+            String outLang = effLang;
+            if (colon > 0) {
                 String pref = rb.substring(0, colon).trim().toLowerCase(Locale.ROOT);
-                rbBody = rb.substring(colon + 1);
-                if (!pref.isEmpty()) effLang = pref;
+                if (!pref.isEmpty()) outLang = pref;
             }
             String lowBody = rbBody.trim().toLowerCase(Locale.ROOT);
             if (wordDict.containsKey(lowBody)) {
-                return new PhoneResult(wordDict.get(lowBody), effLang);
+                return new PhoneResult(wordDict.get(lowBody), outLang);
             }
+            if ("cantonese".equals(effLang)) {
+                String noTone = lowBody.replaceAll("[1-6]", "");
+                if (wordDict.containsKey(noTone)) return new PhoneResult(wordDict.get(noTone), outLang);
+                return new PhoneResult(splitCantonesePhones(rbBody), outLang);
+            }
+            if ("japanese".equals(effLang)) return new PhoneResult(japaneseToPhones(rbBody), outLang);
+            if ("english".equals(effLang)) return new PhoneResult(englishToPhones(rbBody), outLang);
+            if ("korean".equals(effLang)) return new PhoneResult(koreanToPhones(rbBody), outLang);
             String norm = normalizePinyinSyllable(rbBody);
             if (wordDict.containsKey(norm)) {
-                return new PhoneResult(wordDict.get(norm), effLang);
+                return new PhoneResult(wordDict.get(norm), outLang);
             }
-            return new PhoneResult(splitPinyinPhones(rbBody), effLang);
+            return new PhoneResult(splitPinyinPhones(rbBody), outLang);
         }
 
         String clean = (lyric == null ? "" : lyric)
@@ -438,6 +694,26 @@ public final class SvsPhonemizer {
         String low = clean.toLowerCase(Locale.ROOT);
         if (wordDict.containsKey(low)) {
             return new PhoneResult(wordDict.get(low), effLang);
+        }
+        if ("japanese".equals(effLang)) return new PhoneResult(japaneseToPhones(clean), effLang);
+        if ("english".equals(effLang)) return new PhoneResult(englishToPhones(clean), effLang);
+        if ("korean".equals(effLang)) return new PhoneResult(koreanToPhones(clean), effLang);
+        if ("cantonese".equals(effLang)) {
+            if (jyutpingTable != null) {
+                for (int i = 0; i < clean.length(); i++) {
+                    char ch = clean.charAt(i);
+                    if (ch >= CJK_START && ch < CJK_END) {
+                        String jp = jyutpingTable.lookupChar(ch);
+                        if (!jp.isEmpty()) {
+                            String noTone = jp.replaceAll("[1-6]$", "");
+                            if (wordDict.containsKey(jp)) return new PhoneResult(wordDict.get(jp), effLang);
+                            if (wordDict.containsKey(noTone)) return new PhoneResult(wordDict.get(noTone), effLang);
+                            return new PhoneResult(splitCantonesePhones(jp), effLang);
+                        }
+                    }
+                }
+            }
+            return new PhoneResult(splitCantonesePhones(low), effLang);
         }
         if (hanziTable != null) {
             for (int i = 0; i < clean.length(); i++) {

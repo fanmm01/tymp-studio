@@ -2,6 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { isWailsDesktop } from '../api/client';
 import type { AstNote, AstResponse, AstVoice, LyricPronunciation, SparseLyricDraft } from '../api/types';
 import { audioEngine, computeVoiceNoteSpans, formatTempoNumber, getActiveTempoInfoAt, type NoteTickSpan } from '../audio/AudioEngine';
+import {
+  ensureCantoneseLintTableLoaded,
+  getLoadedCantoneseLintTable,
+  lintCantoneseScore,
+  type CantoneseToneIssue,
+} from '../editor/cantoneseToneLint';
 import { ALL_MAJOR_KEYS, ALL_MINOR_KEYS, formatKeyFromSeg, getActiveKeyAtCol } from '../audio/tempoMap';
 import { buildRowTextEditTx, findTokenSpanAtCol } from '../editor/rowTextEdit';
 import { AutocompletePopup } from '../components/AutocompletePopup';
@@ -87,6 +93,28 @@ import { hapticTap } from '../platform/mobileBridge';
 import { useStudioStore } from '../store/studioStore';
 import { registerGridActionHandler, registerLyricActionHandler, type GridAction, type LyricAction } from './gridActionBus';
 import {
+  AUX_ROW_H,
+  CHORD_H,
+  CHROM_STEP_H,
+  COMMENT_H,
+  computeScoreLayout,
+  DIA_STEP_H,
+  drawRoundedRect,
+  fmtPitch,
+  HEAD_H,
+  LYRIC_H,
+  normalizeFullWidth,
+  noteToY,
+  OCT_BAND_H,
+  OCT_ZH,
+  RULER_H,
+  STEP_INDEX,
+  voiceAccentColor,
+  WORK_H,
+  type LayoutStrip,
+} from './gridLayout';
+import { ScoreMinimap } from './ScoreMinimap';
+import {
   stepMomentum,
   TouchGestureController,
   type TouchSelectMode,
@@ -109,123 +137,6 @@ interface InlineLyricState {
   clickedCol: number;
   missingLeadingSlots: number;
   sessionId: number;
-}
-
-const RULER_H = 30;
-const WORK_H = 26;
-const CHORD_H = 26;
-const HEAD_H = 23;
-const COMMENT_H = 21;
-const AUX_ROW_H = 18;
-const LYRIC_H = 24;
-const OCT_BAND_H = 24;
-const DIA_STEP_H = 8;
-const CHROM_STEP_H = 7;
-
-const FULLWIDTH_MAP: Record<string, string> = {
-  '。': '.', '．': '.', '‘': "'", '’': "'", '＇': "'",
-  '－': '-', '—': '-', '＋': '+', '＊': '*', '～': '~',
-  '｜': '|', '（': '(', '）': ')', '【': '[', '】': ']',
-  '｛': '{', '｝': '}', '＝': '=', '＿': '_', '　': ' ',
-  '０': '0', '１': '1', '２': '2', '３': '3', '４': '4',
-  '５': '5', '６': '6', '７': '7', '８': '8', '９': '9',
-};
-
-function normalizeFullWidth(ch: string): string {
-  return FULLWIDTH_MAP[ch] ?? ch;
-}
-
-interface LayoutStrip {
-  kind: 'work_banner' | 'group_head' | 'chord' | 'comment' | 'voice';
-  line: number; // 1-based physical line (for voice: voice.line)
-  groupIdx: number;
-  workIdx: number;
-  y: number;
-  h: number;
-  title?: string;
-  collapsed?: boolean;
-  hiddenVoiceCount?: number;
-  groupHasNotes?: boolean;
-  voice?: AstVoice;
-  visibleAuxAbove?: number[]; // top-to-bottom (farthest first -> nearest voice)
-  visibleAuxBelow?: number[];
-  auxTopH?: number;
-  pitchTopY?: number;
-  pitchH?: number;
-  lyricY?: number;
-  hasLyricStrip?: boolean;
-  minOct?: number;
-  maxOct?: number;
-  minDia?: number;
-  maxDia?: number;
-  minMidi?: number;
-  maxMidi?: number;
-}
-
-const STEP_INDEX: Record<string, number> = { C: 0, D: 1, E: 2, F: 3, G: 4, A: 5, B: 6 };
-const OCT_ZH: Record<number, string> = {
-  0: 'C₂', 1: 'C₁', 2: 'C', 3: 'c', 4: 'c¹', 5: 'c²', 6: 'c³', 7: 'c⁴', 8: 'c⁵', 9: 'c⁶',
-};
-
-function voiceAccentColor(v: AstVoice, style: CSSStyleDeclaration): string {
-  if (v.isMelody) return style.getPropertyValue('--v-melody').trim() || '#f59e0b';
-  if (v.isHarmony) return style.getPropertyValue('--v-harmony').trim() || '#38bdf8';
-  if (v.kind === 1 || v.kind === 2 || v.clef === 'percussion') {
-    return style.getPropertyValue('--v-perc').trim() || '#f97316';
-  }
-  const p = v.program;
-  if (p >= 41 && p <= 56) return style.getPropertyValue('--v-strings').trim() || '#fb7185';
-  if (p >= 57 && p <= 64) return style.getPropertyValue('--v-brass').trim() || '#fbbf24';
-  if (p >= 65 && p <= 80) return style.getPropertyValue('--v-winds').trim() || '#34d399';
-  if (p >= 25 && p <= 40) return style.getPropertyValue('--v-guitar').trim() || '#a78bfa';
-  return style.getPropertyValue('--v-keys').trim() || '#818cf8';
-}
-
-function fmtPitch(n: AstNote): string {
-  if (n.isRest) return 'Rest';
-  const acc = n.alter === 1 ? '♯' : n.alter === -1 ? '♭' : n.alter === 2 ? '𝄪' : n.alter === -2 ? '𝄫' : '';
-  return `${n.step}${acc}${n.octave}`;
-}
-
-function noteToY(strip: LayoutStrip, n: AstNote, pitchMode: string): number {
-  const top = strip.pitchTopY ?? strip.y;
-  const h = strip.pitchH ?? strip.h;
-  if (n.isRest) return top + h * 0.5;
-  if (pitchMode === 'diatonic-roll') {
-    const dia = n.octave * 7 + (STEP_INDEX[n.step] ?? 0);
-    const maxD = strip.maxDia ?? 42;
-    return top + (maxD - dia) * DIA_STEP_H + DIA_STEP_H * 0.5;
-  }
-  if (pitchMode === 'chromatic-roll') {
-    const maxM = strip.maxMidi ?? 84;
-    return top + (maxM - n.midi) * CHROM_STEP_H + CHROM_STEP_H * 0.5;
-  }
-  // octave-band (Decision D3 default): every note in octave o renders strictly 1 band above o-1
-  const maxO = strip.maxOct ?? 6;
-  const oct = Math.max(strip.minOct ?? 1, Math.min(maxO, n.octave));
-  return top + (maxO - oct) * OCT_BAND_H + OCT_BAND_H * 0.5;
-}
-
-function drawRoundedRect(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  w: number,
-  h: number,
-  r: number
-) {
-  const rad = Math.min(r, w * 0.5, h * 0.5);
-  ctx.beginPath();
-  ctx.moveTo(x + rad, y);
-  ctx.lineTo(x + w - rad, y);
-  ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
-  ctx.lineTo(x + w, y + h - rad);
-  ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
-  ctx.lineTo(x + rad, y + h);
-  ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
-  ctx.lineTo(x, y + rad);
-  ctx.quadraticCurveTo(x, y, x + rad, y);
-  ctx.closePath();
 }
 
 export interface OctaveGridEditorProps {
@@ -256,6 +167,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
   const shiftTabPreset = useStudioStore((s) => s.shiftTabPreset);
   const lyricGapStrategy = useStudioStore((s) => s.lyricGapStrategy);
   const showLyricRuby = useStudioStore((s) => s.showLyricRuby);
+  const cantoneseToneLint = useStudioStore((s) => s.cantoneseToneLint);
   const globalOctaveLock = useStudioStore((s) => s.globalOctaveLock);
   const showGhostNotes = useStudioStore((s) => s.showGhostNotes);
   const typingAudition = useStudioStore((s) => s.typingAudition);
@@ -272,6 +184,26 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
   const turns = useStudioStore((s) => s.turns);
   const activeDiffProposalId = useStudioStore((s) => s.activeDiffProposalId);
   const activeDiffTurnId = useStudioStore((s) => s.activeDiffTurnId);
+
+  const [yueRev, setYueRev] = useState(0);
+  useEffect(() => {
+    if (!cantoneseToneLint || getLoadedCantoneseLintTable()) return;
+    void ensureCantoneseLintTableLoaded().then((t) => {
+      if (t) setYueRev((r) => r + 1);
+    });
+  }, [cantoneseToneLint]);
+
+  const yueIssueMap = useMemo(() => {
+    const map = new Map<string, CantoneseToneIssue>();
+    if (!cantoneseToneLint || !ast) return map;
+    const issues = lintCantoneseScore(ast, getLoadedCantoneseLintTable(), {
+      pronunciations: meta?.lyricPronunciations,
+    });
+    for (const iss of issues) {
+      map.set(`${iss.line}:${iss.col}`, iss);
+    }
+    return map;
+  }, [cantoneseToneLint, ast, meta?.lyricPronunciations, yueRev]);
 
   const setCaret = useStudioStore((s) => s.setCaret);
   const setSelections = useStudioStore((s) => s.setSelections);
@@ -401,239 +333,22 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
   }, [activeDiffProposalId, activeDiffTurnId, proposals, turns]);
 
   // Compute vertical layout strips for every group (head -> chord -> voices)
-  const layout = useMemo<{ strips: LayoutStrip[]; totalH: number; totalCols: number }>(() => {
-    if (!ast) return { strips: [], totalH: 200, totalCols: 80 };
-
-    // Global octave bounds for globalOctaveLock
-    let gMinO = 3;
-    let gMaxO = 5;
-    for (const v of ast.voices) {
-      for (const n of v.notes) {
-        if (n.isRest || v.kind !== 0) continue;
-        if (n.octave < gMinO) gMinO = n.octave;
-        if (n.octave > gMaxO) gMaxO = n.octave;
-      }
-    }
-    gMinO = Math.max(0, gMinO - 1);
-    gMaxO = Math.min(8, gMaxO + 1);
-
-    let maxCol = 64;
-    for (const w of ast.works ?? []) if (w.maxCol + 48 > maxCol) maxCol = w.maxCol + 48;
-    for (const ln of docLines) {
-      const idx = ln.indexOf('||');
-      const m = idx >= 0 ? ln.slice(idx + 2) : ln;
-      // Use trimmed content width ONLY for scrollbar range (never mutates trailing spaces in document!)
-      const mLen = m.trimEnd().length;
-      if (mLen + 48 > maxCol) maxCol = mLen + 48;
-    }
-    if (caret.col + 32 > maxCol) maxCol = caret.col + 32;
-
-    const strips: LayoutStrip[] = [];
-    let y = 6;
-    const collapsedSet = new Set(collapsedGroups);
-    const hasGroups = (ast.groups?.length ?? 0) > 0;
-    const groups = hasGroups ? ast.groups : [];
-    const multiWork = (ast.works?.length ?? 0) > 1;
-    let lastWorkIdx = -1;
-
-    for (const g of groups) {
-      // Multi-work divider banner
-      if (multiWork && g.work !== lastWorkIdx) {
-        const wk = ast.works?.find((w) => w.index === g.work);
-        strips.push({
-          kind: 'work_banner',
-          line: g.headLine,
-          groupIdx: g.index,
-          workIdx: g.work,
-          y,
-          h: WORK_H,
-          title: `作品 #${g.work + 1} · ${wk?.title || '未命名'}${wk?.maxMeasure ? ` (${wk.maxMeasure} 小节)` : ''}`,
-        });
-        y += WORK_H + 3;
-        lastWorkIdx = g.work;
-      }
-
-      // Voice rows in this group sorted strictly by physical line ascending (keeps empty LV slot above Harmony!)
-      const gVoices = [...(ast.voices ?? [])]
-        .filter((v) => v.groupIdx === g.index)
-        .sort((a, b) => a.line - b.line);
-      const groupHasNotes = gVoices.some((v) => !v.isEmpty && v.notes.length > 0);
-      const isCollapsed = collapsedSet.has(g.index);
-
-      // Group head strip (clickable to collapse/expand)
-      if (g.headLine >= 1 && g.headLine <= docLines.length) {
-        strips.push({
-          kind: 'group_head',
-          line: g.headLine,
-          groupIdx: g.index,
-          workIdx: g.work,
-          y,
-          h: HEAD_H,
-          collapsed: isCollapsed,
-          hiddenVoiceCount: gVoices.length,
-          groupHasNotes,
-        });
-        y += HEAD_H + (isCollapsed ? 6 : 2);
-      }
-      if (isCollapsed) continue;
-
-      // Comment rows belonging to this group
-      const commentRows = (ast.rows ?? []).filter((r) => r.groupIdx === g.index && r.role === 'comment');
-      for (const cmr of commentRows) {
-        strips.push({
-          kind: 'comment',
-          line: cmr.line,
-          groupIdx: g.index,
-          workIdx: g.work,
-          y,
-          h: COMMENT_H,
-        });
-        y += COMMENT_H + 2;
-      }
-
-      // Chord rows in this group
-      const chordRows = (ast.rows ?? []).filter((r) => r.groupIdx === g.index && r.role === 'chord');
-      for (const cr of chordRows) {
-        strips.push({
-          kind: 'chord',
-          line: cr.line,
-          groupIdx: g.index,
-          workIdx: g.work,
-          y,
-          h: CHORD_H,
-        });
-        y += CHORD_H + 2;
-      }
-
-      for (const v of gVoices) {
-        const isActiveVoice =
-          caret.line === v.line ||
-          v.auxAboveLines.includes(caret.line) ||
-          v.auxBelowLines.includes(caret.line) ||
-          v.lyricLines.includes(caret.line);
-
-        // Determine visible above-aux rows based on auxMode (nearest-to-voice reversed to top-down)
-        const aboveTopDown = [...v.auxAboveLines].reverse();
-        const belowTopDown = [...v.auxBelowLines];
-        let visAbove: number[] = [];
-        let visBelow: number[] = [];
-        if (auxMode === 'expanded') {
-          visAbove = aboveTopDown;
-          visBelow = belowTopDown;
-        } else if (auxMode === 'auto') {
-          visAbove = aboveTopDown.filter(
-            (ln) => musicOfLine(docLines, ln).trim().length > 0 || caret.line === ln
-          );
-          if (visAbove.length === 0 && editMode === 'aux-ins' && isActiveVoice && aboveTopDown.length > 0) {
-            visAbove = [aboveTopDown[aboveTopDown.length - 1]];
-          }
-          visBelow = belowTopDown.filter(
-            (ln) => musicOfLine(docLines, ln).trim().length > 0 || caret.line === ln
-          );
-          if (visBelow.length === 0 && editMode === 'aux-ins' && isActiveVoice && belowTopDown.length > 0) {
-            visBelow = [belowTopDown[0]];
-          }
-        }
-        // compact => inline badges on notes, zero aux strip height (unless caret sits directly on an aux row)
-        if (auxMode === 'compact' && v.auxAboveLines.includes(caret.line)) {
-          visAbove = [caret.line];
-        }
-        if (auxMode === 'compact' && v.auxBelowLines.includes(caret.line)) {
-          visBelow = [caret.line];
-        }
-
-        const auxTopH = visAbove.length * AUX_ROW_H;
-        const auxBotH = visBelow.length * AUX_ROW_H;
-
-        let minOct = v.octaveBase || 4;
-        let maxOct = v.octaveBase || 4;
-        let minDia = minOct * 7;
-        let maxDia = maxOct * 7 + 6;
-        let minMidi = (v.octaveBase || 4) * 12 + 12;
-        let maxMidi = minMidi + 12;
-
-        const isPerc = v.kind === 1 || v.kind === 2 || v.clef === 'percussion';
-        if (isPerc) {
-          minOct = 4;
-          maxOct = 4;
-        } else if (globalOctaveLock && pitchMode === 'octave-band') {
-          minOct = gMinO;
-          maxOct = gMaxO;
-        } else {
-          let any = false;
-          for (const n of v.notes) {
-            if (n.isRest) continue;
-            if (!any) {
-              minOct = maxOct = n.octave;
-              const d = n.octave * 7 + (STEP_INDEX[n.step] ?? 0);
-              minDia = maxDia = d;
-              minMidi = maxMidi = n.midi;
-              any = true;
-            } else {
-              if (n.octave < minOct) minOct = n.octave;
-              if (n.octave > maxOct) maxOct = n.octave;
-              const d = n.octave * 7 + (STEP_INDEX[n.step] ?? 0);
-              if (d < minDia) minDia = d;
-              if (d > maxDia) maxDia = d;
-              if (n.midi < minMidi) minMidi = n.midi;
-              if (n.midi > maxMidi) maxMidi = n.midi;
-            }
-          }
-          if (any) {
-            minOct = Math.max(0, minOct - (maxOct - minOct < 1 ? 1 : 0));
-            maxOct = Math.min(8, maxOct + 1);
-            minDia -= 2;
-            maxDia += 2;
-            minMidi = Math.max(21, minMidi - 3);
-            maxMidi = Math.min(108, maxMidi + 3);
-          } else {
-            minOct = Math.max(1, (v.octaveBase || 4) - 1);
-            maxOct = Math.min(7, (v.octaveBase || 4) + 1);
-          }
-        }
-
-        const pitchH = isPerc
-          ? 34
-          : pitchMode === 'diatonic-roll'
-          ? Math.max(68, Math.min(240, (maxDia - minDia + 1) * DIA_STEP_H))
-          : pitchMode === 'chromatic-roll'
-          ? Math.max(84, Math.min(260, (maxMidi - minMidi + 1) * CHROM_STEP_H))
-          : Math.max(2, maxOct - minOct + 1) * OCT_BAND_H;
-
-        const hasDrafts = lyricDrafts.some((d) => d.voiceLine === v.line);
-        const hasLyricStrip = !v.isAccomp && (v.isMelody || v.isHarmony || v.lyricLines.length > 0 || hasDrafts);
-        const lyrH = hasLyricStrip ? LYRIC_H : 0;
-        const totalLaneH = auxTopH + pitchH + auxBotH + lyrH;
-
-        strips.push({
-          kind: 'voice',
-          line: v.line,
-          groupIdx: g.index,
-          workIdx: g.work,
-          y,
-          h: totalLaneH,
-          voice: v,
-          visibleAuxAbove: visAbove,
-          visibleAuxBelow: visBelow,
-          auxTopH,
-          pitchTopY: y + auxTopH,
-          pitchH,
-          lyricY: y + auxTopH + pitchH + auxBotH,
-          hasLyricStrip,
-          minOct,
-          maxOct,
-          minDia,
-          maxDia,
-          minMidi,
-          maxMidi,
-        });
-        y += totalLaneH + 8;
-      }
-      y += 10;
-    }
-
-    return { strips, totalH: Math.max(y + 40, 240), totalCols: maxCol };
-  }, [ast, docLines, auxMode, pitchMode, globalOctaveLock, editMode, caret.line, caret.col, lyricDrafts, collapsedGroups]);
+  const layout = useMemo<{ strips: LayoutStrip[]; totalH: number; totalCols: number }>(
+    () =>
+      computeScoreLayout({
+        ast,
+        docLines,
+        auxMode,
+        pitchMode,
+        globalOctaveLock,
+        editMode,
+        caretLine: caret.line,
+        caretCol: caret.col,
+        lyricDrafts,
+        collapsedGroups,
+      }),
+    [ast, docLines, auxMode, pitchMode, globalOctaveLock, editMode, caret.line, caret.col, lyricDrafts, collapsedGroups]
+  );
 
   const focusGrid = useCallback(() => {
     const el = imeInputRef.current;
@@ -745,6 +460,16 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     },
     [colWidth, layout.strips, size.h, size.w, GUTTER_W]
   );
+
+  // Auto-scroll when caret moves externally (Find/Replace, Go-to-Measure, Staff/Jianpu click, Minimap)
+  const prevScrolledCaretRef = useRef<{ line: number; col: number }>({ line: caret.line, col: caret.col });
+  useEffect(() => {
+    if (prevScrolledCaretRef.current.line === caret.line && prevScrolledCaretRef.current.col === caret.col) {
+      return;
+    }
+    prevScrolledCaretRef.current = { line: caret.line, col: caret.col };
+    ensureCaretVisible(caret.line, caret.col);
+  }, [caret.line, caret.col, ensureCaretVisible]);
 
   // Locate screen coordinates of caret for floating popups
   const getCaretScreenPos = useCallback(
@@ -1923,6 +1648,18 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
             }
             ctx.fillStyle = txt === '-' || (!rawTxt && n.tieLyric) ? txtMut : txtPri;
             ctx.fillText(txt, lx, ly + (rubyTxt ? LYRIC_H * 0.68 : LYRIC_H * 0.5 + 0.5));
+            const yueKey = `${v.line}:${noteSourceCol(n) >= 0 ? noteSourceCol(n) : n.col}`;
+            const yueIss = yueIssueMap.get(yueKey);
+            if (yueIss) {
+              ctx.save();
+              ctx.strokeStyle = yueIss.severity === 'error' ? '#ef4444' : '#f59e0b';
+              ctx.lineWidth = 2;
+              ctx.beginPath();
+              ctx.moveTo(lx - 8, ly + LYRIC_H - 2);
+              ctx.lineTo(lx + 8, ly + LYRIC_H - 2);
+              ctx.stroke();
+              ctx.restore();
+            }
           }
 
           // Hover pairing Bezier arc linking lyric syllable <-> exact lyricSlot note!
@@ -2432,7 +2169,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
     );
   }, [
     ast, docLines, layout, size, scrollX, scrollY, colWidth, caret, selections, editMode,
-    pitchMode, auxMode, showGhostNotes, showLyricRuby, lyricPronunciations, theme, themePreset, playCol, loopEnabled, loopRange,
+    pitchMode, auxMode, showGhostNotes, showLyricRuby, lyricPronunciations, yueIssueMap, theme, themePreset, playCol, loopEnabled, loopRange,
     hoverInfo, lyricDrafts, diffPair, animTick, gridFocused, inlineLyric, GUTTER_W,
   ]);
 
@@ -4656,6 +4393,27 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
   const maxSY = Math.max(1, layout.totalH - (size.h - RULER_H) + 60);
 
   return (
+    <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, minWidth: 0, position: 'relative' }}>
+      {!isPhone && (
+        <ScoreMinimap
+          ast={ast}
+          totalCols={layout.totalCols}
+          scrollX={scrollX / Math.max(1, colWidth)}
+          viewportCols={Math.max(1, (size.w - GUTTER_W) / Math.max(1, colWidth))}
+          playheadCol={playCol}
+          playing={playing}
+          loopEnabled={loopEnabled}
+          loopRange={loopRange}
+          onJumpCol={(col, targetLine) => {
+            const nextLine = targetLine && targetLine >= 1 ? targetLine : caret.line;
+            const targetSX = Math.max(0, Math.min(maxSX, col * colWidth - (size.w - GUTTER_W) * 0.2));
+            setScrollX(targetSX);
+            setCaret({ line: nextLine, col });
+            ensureCaretVisible(nextLine, col);
+            focusGrid();
+          }}
+        />
+      )}
     <div
       ref={hostRef}
       tabIndex={0}
@@ -4677,7 +4435,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
       onDoubleClick={onDoubleClick}
       onContextMenu={onContextMenu}
       onWheel={onWheel}
-      style={{ touchAction: 'none' }}
+      style={{ touchAction: 'none', flex: 1, minHeight: 0 }}
     >
       <canvas ref={canvasRef} style={{ width: '100%', height: '100%', display: 'block', cursor: 'crosshair', touchAction: 'none' }} />
 
@@ -5785,6 +5543,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
         </div>
         </>
       )}
+    </div>
     </div>
   );
 };

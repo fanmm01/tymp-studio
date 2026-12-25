@@ -94,6 +94,7 @@ self.addEventListener('fetch', (event) => {
   if (
     url.pathname.startsWith('/assets/') ||
     url.pathname.startsWith('/wasm/') ||
+    url.pathname.startsWith('/svs/') ||
     url.pathname.startsWith('/icons/') ||
     url.pathname === '/spessasynth_processor.min.js' ||
     url.pathname === '/manifest.webmanifest'

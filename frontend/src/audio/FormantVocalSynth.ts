@@ -49,10 +49,40 @@ function stripTones(s: string): string {
 /**
  * Infers the primary singing vowel (`a`/`e`/`i`/`o`/`u`/`v`) from a note's lyric and optional ruby annotation.
  */
-export function detectVowelFromLyric(lyric?: string | null, ruby?: string | null): SingingVowel {
+export function detectVowelFromLyric(
+  lyric?: string | null,
+  ruby?: string | null,
+  lang?: string | null
+): SingingVowel {
   const rb = (ruby || '').trim();
   const src = rb ? (rb.includes(':') ? rb.slice(rb.indexOf(':') + 1) : rb) : (lyric || '').trim();
   const norm = stripTones(src);
+  const effLang = (lang || 'auto').toLowerCase();
+
+  // Japanese Kana explicit vowel mapping (あいうえお行)
+  if (effLang === 'japanese' || effLang === 'ja' || /[\u3040-\u30ff]/.test(src)) {
+    const last = src.slice(-1);
+    if (/[あかさたなはまやらわがざだばぱぁゃアカサタナハマヤラワガザダバパァャ]/.test(last)) return 'a';
+    if (/[いきしちにひみりぎじぢびぴぃイキシチニヒミリギジヂビピィ]/.test(last)) return 'i';
+    if (/[うくすつぬふむゆるぐずづぶぷぅゅウクスツヌフムユルグズヅブプゥュ]/.test(last)) return 'u';
+    if (/[えけせてねへめれげぜでべぺぇエケセテネヘメレゲゼデベペェ]/.test(last)) return 'e';
+    if (/[おこそとのほもよろをごぞどぼぽぉょオコソトノホモヨロヲゴゾドボポォョ]/.test(last)) return 'o';
+  }
+
+  // Korean Hangul medial vowel extraction
+  if (effLang === 'korean' || effLang === 'ko' || /[\uac00-\ud7af]/.test(src)) {
+    for (const ch of src) {
+      const cp = ch.charCodeAt(0);
+      if (cp >= 0xac00 && cp <= 0xd7a3) {
+        const med = Math.floor(((cp - 0xac00) % 588) / 28);
+        if (med === 0 || med === 2 || med === 9) return 'a';
+        if (med === 1 || med === 3 || med === 4 || med === 5 || med === 6 || med === 7 || med === 10 || med === 14 || med === 15) return 'e';
+        if (med === 8 || med === 11 || med === 12) return 'o';
+        if (med === 13 || med === 17 || med === 18) return 'u';
+        return 'i';
+      }
+    }
+  }
 
   // Check explicit vowel letters in ruby / romanized / English text (priority: a > o > e > v > u > i)
   if (/[a]/.test(norm)) return 'a';
@@ -86,6 +116,8 @@ export interface FormantNoteOptions {
   pan?: number;
   lyric?: string | null;
   ruby?: string | null;
+  lang?: string | null;
+  vibratoDepth?: number;
 }
 
 /**
@@ -97,10 +129,13 @@ export function scheduleFormantVocalNote(
   opts: FormantNoteOptions
 ): { stop: (when?: number) => void } {
   const freq = 440 * Math.pow(2, (opts.midi - 69) / 12);
-  const vowel = detectVowelFromLyric(opts.lyric, opts.ruby);
+  const vowel = detectVowelFromLyric(opts.lyric, opts.ruby, opts.lang);
   const f = VOWEL_FORMANTS[vowel];
   const t0 = Math.max(ctx.currentTime, opts.startTime);
-  const dur = Math.max(0.05, opts.durationSec);
+  const isCantoneseChecked =
+    (opts.lang === 'cantonese' || opts.lang === 'yue' || (opts.ruby || '').startsWith('yue:')) &&
+    /[ptk][1-6]?$/i.test((opts.ruby || '').replace(/^[^:]*:/, '').trim());
+  const dur = isCantoneseChecked ? Math.max(0.05, Math.min(opts.durationSec, 0.24)) : Math.max(0.05, opts.durationSec);
   const peakGain = Math.min(0.42, (opts.velocity / 127) * 0.34 * (opts.gainScale ?? 1));
 
   // Glottal source: bright sawtooth + warm fundamental triangle
@@ -115,16 +150,17 @@ export function scheduleFormantVocalNote(
   const fundGain = ctx.createGain();
   fundGain.gain.value = 0.28;
 
-  // Natural singing vibrato (5.5 Hz, softly fading in after 140 ms on sustained notes)
+  // Natural singing vibrato (5.5 Hz, softly fading in after 140 ms, scaled by vibratoDepth)
+  const vibScale = opts.vibratoDepth === undefined ? 1 : Math.max(0, Math.min(2, opts.vibratoDepth));
   const vibOsc = ctx.createOscillator();
   vibOsc.type = 'sine';
   vibOsc.frequency.setValueAtTime(5.5, t0);
   const vibDepth = ctx.createGain();
   vibDepth.gain.setValueAtTime(0, t0);
-  if (dur >= 0.28) {
+  if (dur >= 0.28 && vibScale > 0.01) {
     const onset = t0 + 0.14;
     vibDepth.gain.setValueAtTime(0, onset);
-    vibDepth.gain.linearRampToValueAtTime(freq * 0.011, Math.min(t0 + dur * 0.7, onset + 0.18));
+    vibDepth.gain.linearRampToValueAtTime(freq * 0.011 * vibScale, Math.min(t0 + dur * 0.7, onset + 0.18));
   }
   vibOsc.connect(vibDepth);
   vibDepth.connect(saw.frequency);

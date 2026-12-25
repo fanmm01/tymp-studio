@@ -4,7 +4,7 @@
  * Lazily imports `onnxruntime-web/wasm` ONLY when a user actually renders DiffSinger audio
  * (zero startup overhead, excluded from Android APK and SW precache).
  */
-import type { SvsPhraseNote } from '../api/types';
+import type { SvsExpressionParams, SvsPhraseNote } from '../api/types';
 import {
   allocatePhoneDurations,
   buildPcm16MonoWav,
@@ -18,6 +18,11 @@ import {
   type HanziPinyinTable,
   type OnnxInputSpec,
 } from './hanziPinyin';
+import {
+  buildExpressiveProsodyCurves,
+  parseHanziJyutpingBin,
+  type HanziJyutpingTable,
+} from './multiLangPhonemizer';
 
 interface OrtTensor {
   readonly data: Float32Array | BigInt64Array | Int32Array | Uint8Array;
@@ -57,6 +62,9 @@ interface LoadedVb {
   acousticSpecs: Map<string, OnnxInputSpec>;
   acoustic: OrtSession;
   vocoder: OrtSession;
+  durSession: OrtSession | null;
+  pitchSession: OrtSession | null;
+  varianceSession: OrtSession | null;
 }
 
 interface RenderMsg {
@@ -65,6 +73,7 @@ interface RenderMsg {
   vbKey: string;
   lang: string;
   notes: SvsPhraseNote[];
+  expression?: SvsExpressionParams;
   meta: {
     sampleRate: number;
     hopSize: number;
@@ -75,6 +84,9 @@ interface RenderMsg {
   assets?: {
     acousticBytes: ArrayBuffer;
     vocoderBytes: ArrayBuffer;
+    durBytes?: ArrayBuffer | null;
+    pitchBytes?: ArrayBuffer | null;
+    varianceBytes?: ArrayBuffer | null;
     phonemesText: string;
     phonemesIsJson: boolean;
     languagesText: string;
@@ -82,6 +94,7 @@ interface RenderMsg {
     dictTxts: string[];
     spkEmbBytes: ArrayBuffer | null;
     hanziBin: ArrayBuffer | null;
+    jyutpingBin?: ArrayBuffer | null;
   };
 }
 
@@ -101,6 +114,7 @@ let ortMod: OrtModule | null = null;
 let activeVb: LoadedVb | null = null;
 let idleTimer: ReturnType<typeof setTimeout> | null = null;
 let hanziTable: HanziPinyinTable | null = null;
+let jyutpingTable: HanziJyutpingTable | null = null;
 
 async function ensureOrt(): Promise<OrtModule> {
   if (ortMod) return ortMod;
@@ -125,13 +139,18 @@ async function unloadActive(): Promise<void> {
     activeVb = null;
     try { await prev.acoustic.release(); } catch { /* ignore */ }
     try { await prev.vocoder.release(); } catch { /* ignore */ }
+    try { if (prev.durSession) await prev.durSession.release(); } catch { /* ignore */ }
+    try { if (prev.pitchSession) await prev.pitchSession.release(); } catch { /* ignore */ }
+    try { if (prev.varianceSession) await prev.varianceSession.release(); } catch { /* ignore */ }
   }
 }
 
 function resetIdleTimer(): void {
   if (idleTimer !== null) clearTimeout(idleTimer);
   idleTimer = setTimeout(() => {
-    void unloadActive();
+    void unloadActive().then(() => {
+      try { (self as unknown as Worker).postMessage({ cmd: 'unloaded' }); } catch { /* ignore */ }
+    });
   }, 90_000);
 }
 
@@ -187,7 +206,14 @@ async function runRender(msg: RenderMsg): Promise<ArrayBuffer> {
         hanziTable = null;
       }
     }
-    const phonemizer = new ClientPhonemizer(hanziTable);
+    if (!jyutpingTable && msg.assets.jyutpingBin) {
+      try {
+        jyutpingTable = parseHanziJyutpingBin(msg.assets.jyutpingBin);
+      } catch {
+        jyutpingTable = null;
+      }
+    }
+    const phonemizer = new ClientPhonemizer(hanziTable, jyutpingTable);
     if (msg.assets.phonemesText) {
       phonemizer.loadPhonemes(msg.assets.phonemesText, msg.assets.phonemesIsJson);
     } else {
@@ -213,6 +239,13 @@ async function runRender(msg: RenderMsg): Promise<ArrayBuffer> {
       try { await acoustic.release(); } catch { /* ignore */ }
       throw err;
     }
+    let durSession: OrtSession | null = null;
+    let pitchSession: OrtSession | null = null;
+    let varianceSession: OrtSession | null = null;
+    // Only instantiate varianceSession if present & used (avoid wasting WASM heap on unused dur/pitch sessions)
+    if (msg.assets.varianceBytes && msg.assets.varianceBytes.byteLength > 64) {
+      try { varianceSession = await ort.InferenceSession.create(new Uint8Array(msg.assets.varianceBytes), opts); } catch { varianceSession = null; }
+    }
     activeVb = {
       key: msg.vbKey,
       sampleRate: msg.meta.sampleRate,
@@ -225,6 +258,9 @@ async function runRender(msg: RenderMsg): Promise<ArrayBuffer> {
       acousticSpecs,
       acoustic,
       vocoder,
+      durSession,
+      pitchSession,
+      varianceSession,
     };
   }
 
@@ -248,13 +284,17 @@ async function runRender(msg: RenderMsg): Promise<ArrayBuffer> {
   const tokensList: bigint[] = [];
   const langsList: bigint[] = [];
   const dursList: bigint[] = [];
-  const f0 = new Float32Array(totalFrames);
 
   const [spId, spLang] = rt.phonemizer.lookupPhoneme('SP', msg.lang);
+  const [apId, apLang] = rt.phonemizer.lookupPhoneme('AP', msg.lang);
+  const canAutoBreath = msg.expression?.autoBreath !== false && rt.phonemizer.hasAP();
   let [lastVowelId, lastVowelLang] = rt.phonemizer.lookupPhoneme('a', msg.lang);
   let cursorFrame = 0;
 
   const ordered = [...msg.notes].sort((a, b) => a.startSec - b.startSec || b.midi - a.midi);
+  const acceptedNotes: SvsPhraseNote[] = [];
+  const noteFrameSpans: Array<{ fStart: number; fEnd: number }> = [];
+
   for (const n of ordered) {
     if (cursorFrame >= totalFrames) break;
     const sSec = n.startSec - t0 + padPre;
@@ -267,23 +307,25 @@ async function runRender(msg: RenderMsg): Promise<ArrayBuffer> {
     if (fEnd <= fStart || fStart >= totalFrames) continue;
 
     if (fStart > cursorFrame) {
-      tokensList.push(BigInt(spId));
-      langsList.push(BigInt(spLang));
-      dursList.push(BigInt(fStart - cursorFrame));
-    }
-
-    const hz = 440.0 * Math.pow(2.0, (n.midi - 69.0) / 12.0);
-    const nFrames = fEnd - fStart;
-    for (let fi = 0; fi < nFrames; fi++) {
-      if (dSec >= 0.32 && nFrames > 1) {
-        const t = fi * frameSec;
-        const env = Math.max(0, Math.min(1, (t - 0.12) / 0.18));
-        const vib = 1.0 + 0.0085 * env * Math.sin(2.0 * Math.PI * 5.4 * t);
-        f0[fStart + fi] = hz * vib;
-      } else {
-        f0[fStart + fi] = hz;
+      const gapFrames = fStart - cursorFrame;
+      const wantBreath = canAutoBreath && gapFrames >= 2 && (n.breathBefore || gapFrames * frameSec >= 0.35);
+      const breathFrames = wantBreath ? Math.min(gapFrames, Math.min(Math.round(0.16 / frameSec), Math.max(1, Math.floor(gapFrames * 0.55)))) : 0;
+      const spFrames = gapFrames - breathFrames;
+      if (spFrames > 0) {
+        tokensList.push(BigInt(spId));
+        langsList.push(BigInt(spLang));
+        dursList.push(BigInt(spFrames));
+      }
+      if (breathFrames > 0) {
+        tokensList.push(BigInt(apId));
+        langsList.push(BigInt(apLang));
+        dursList.push(BigInt(breathFrames));
       }
     }
+
+    const nFrames = fEnd - fStart;
+    acceptedNotes.push(n);
+    noteFrameSpans.push({ fStart, fEnd });
 
     const { phones, effLang } = rt.phonemizer.noteToPhones(n.lyric, n.ruby || '', msg.lang);
     if (phones.length === 0) {
@@ -317,7 +359,38 @@ async function runRender(msg: RenderMsg): Promise<ArrayBuffer> {
     dursList[dursList.length - 1] = last > 1n ? last : 1n;
   }
 
+  const curves = buildExpressiveProsodyCurves(acceptedNotes, noteFrameSpans, totalFrames, frameSec, msg.expression);
+  const f0 = curves.f0;
   interpolateF0(f0);
+
+  // Optional multi-stage DiffSinger variance predictor (when bundled with voicebank & direct-token compatible)
+  if (rt.varianceSession) {
+    try {
+      const varFeeds: Record<string, OrtTensor> = {};
+      for (const vn of rt.varianceSession.inputNames) {
+        if (vn === 'tokens') varFeeds[vn] = new ort.Tensor('int64', BigInt64Array.from(tokensList), [1, tokensList.length]);
+        else if (vn === 'languages') varFeeds[vn] = new ort.Tensor('int64', BigInt64Array.from(langsList), [1, langsList.length]);
+        else if (vn === 'durations' || vn === 'ph_dur') varFeeds[vn] = new ort.Tensor('int64', BigInt64Array.from(dursList), [1, dursList.length]);
+        else if (vn === 'f0' || vn === 'pitch') varFeeds[vn] = new ort.Tensor('float32', f0, [1, totalFrames]);
+      }
+      if (Object.keys(varFeeds).length === rt.varianceSession.inputNames.length) {
+        const varOut = await rt.varianceSession.run(varFeeds);
+        const blend = (outKey: string, dst: Float32Array, bias: number) => {
+          const t = varOut[outKey];
+          if (!t) return;
+          const d = t.data as Float32Array;
+          const len = Math.min(dst.length, d.length);
+          for (let i = 0; i < len; i++) dst[i] = d[i] + bias;
+        };
+        blend('breathiness_pred', curves.breathiness, (msg.expression?.breathiness ?? 0) * 14.0);
+        blend('energy_pred', curves.energy, 0);
+        blend('tension_pred', curves.tension, (msg.expression?.tension ?? 0) * 0.45);
+        blend('voicing_pred', curves.voicing, 0);
+      }
+    } catch {
+      /* graceful fallback to rule-based expressive curves */
+    }
+  }
 
   const seqLen = tokensList.length;
   const acFeeds: Record<string, OrtTensor> = {};
@@ -358,14 +431,18 @@ async function runRender(msg: RenderMsg): Promise<ArrayBuffer> {
         acFeeds[name] = makeScalarOr1d(name, Math.min(1, maxDepth), false);
       }
     } else if (name === 'velocity') {
-      acFeeds[name] = new ort.Tensor('float32', new Float32Array(totalFrames).fill(1.0), [1, totalFrames]);
+      acFeeds[name] = new ort.Tensor('float32', curves.velocity, [1, totalFrames]);
     } else if (name === 'breathiness') {
-      acFeeds[name] = new ort.Tensor('float32', new Float32Array(totalFrames).fill(-30.0), [1, totalFrames]);
+      acFeeds[name] = new ort.Tensor('float32', curves.breathiness, [1, totalFrames]);
     } else if (name === 'energy') {
-      acFeeds[name] = new ort.Tensor('float32', new Float32Array(totalFrames).fill(-12.0), [1, totalFrames]);
+      acFeeds[name] = new ort.Tensor('float32', curves.energy, [1, totalFrames]);
     } else if (name === 'voicing') {
-      acFeeds[name] = new ort.Tensor('float32', new Float32Array(totalFrames).fill(-6.0), [1, totalFrames]);
-    } else if (name === 'gender' || name === 'tension' || name === 'mouth_opening') {
+      acFeeds[name] = new ort.Tensor('float32', curves.voicing, [1, totalFrames]);
+    } else if (name === 'gender') {
+      acFeeds[name] = new ort.Tensor('float32', curves.gender, [1, totalFrames]);
+    } else if (name === 'tension') {
+      acFeeds[name] = new ort.Tensor('float32', curves.tension, [1, totalFrames]);
+    } else if (name === 'mouth_opening') {
       acFeeds[name] = new ort.Tensor('float32', new Float32Array(totalFrames), [1, totalFrames]);
     } else if (name === 'spk_embed') {
       const spec = rt.acousticSpecs.get(name);

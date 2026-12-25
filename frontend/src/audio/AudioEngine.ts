@@ -1,5 +1,17 @@
-import type { AstNote, AstResponse, AstVoice, LyricPronunciation, MixerChannel, SvsPhraseNote } from '../api/types';
+import type {
+  AstNote,
+  AstResponse,
+  AstVoice,
+  ChordAccompMode,
+  LyricPronunciation,
+  MixerChannel,
+  ReverbPreset,
+  SvsExpressionParams,
+  SvsLanguage,
+  SvsPhraseNote,
+} from '../api/types';
 import { getBeatMetrics } from '../editor/beatNavigation';
+import { parseChordToMidi } from '../editor/chordCatalog';
 import { scheduleFormantVocalNote } from './FormantVocalSynth';
 import {
   buildTempoTimeline,
@@ -106,7 +118,7 @@ export function isCellularConnection(): boolean {
   return Boolean(conn?.type === 'cellular' || conn?.saveData);
 }
 
-interface ScheduledNote {
+export interface ScheduledNote {
   startSec: number;
   endSec: number;
   col: number;
@@ -132,7 +144,8 @@ interface ActiveVoiceNode {
 
 function voiceColorChannel(voiceIdx: number, isPerc: boolean): number {
   if (isPerc) return 9; // GM MIDI drum channel (0-indexed 9 = ch 10)
-  let ch = voiceIdx % 15;
+  if (voiceIdx === -10) return 15; // dedicated non-drum channel for chord-track accompaniment
+  let ch = ((voiceIdx % 15) + 15) % 15;
   if (ch >= 9) ch += 1;
   return ch;
 }
@@ -696,8 +709,21 @@ class TympAudioEngine {
   private mixer: Record<string, MixerChannel> = {};
   private vocalEngines: Record<string, 'instrument' | 'diffsinger' | 'formant'> = {};
   private vocalSingers: Record<string, string> = {};
+  private vocalLangs: Record<string, SvsLanguage> = {};
+  private vocalExpression: SvsExpressionParams = {};
+  private reverbPreset: ReverbPreset = 'off';
+  private chordAccompMode: ChordAccompMode = 'off';
+  private countIn = false;
+  private reverbNode: ConvolverNode | null = null;
+  private reverbWetGain: GainNode | null = null;
+  private cachedSf3Bytes: ArrayBuffer | null = null;
   private lyricPronunciations: LyricPronunciation[] = [];
-  private svsFetcher: ((req: { voicebankId: string; lang?: string; notes: SvsPhraseNote[] }) => Promise<{ wav: ArrayBuffer }>) | null = null;
+  private svsFetcher: ((req: {
+    voicebankId: string;
+    lang?: string;
+    notes: SvsPhraseNote[];
+    expression?: SvsExpressionParams;
+  }) => Promise<{ wav: ArrayBuffer }>) | null = null;
   private svsBufferCache = new Map<string, AudioBuffer>();
   private svsInflight = new Set<string>();
   private svsScheduledRanges = new Map<number, Array<{ startSec: number; endSec: number }>>();
@@ -808,11 +834,69 @@ class TympAudioEngine {
       comp.ratio.value = 4;
       this.masterGain.connect(comp);
       comp.connect(this.ctx.destination);
+      try {
+        this.reverbNode = this.ctx.createConvolver();
+        this.reverbWetGain = this.ctx.createGain();
+        this.reverbWetGain.gain.value = 0;
+        this.masterGain.connect(this.reverbNode);
+        this.reverbNode.connect(this.reverbWetGain);
+        this.reverbWetGain.connect(comp);
+        this.rebuildReverbImpulse(this.ctx);
+      } catch {
+        this.reverbNode = null;
+        this.reverbWetGain = null;
+      }
     }
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume();
     }
     return this.ctx;
+  }
+
+  private rebuildReverbImpulse(ctx: AudioContext): void {
+    if (!this.reverbNode || !this.reverbWetGain) return;
+    if (this.reverbPreset === 'off') {
+      this.reverbWetGain.gain.setTargetAtTime(0, ctx.currentTime, 0.03);
+      return;
+    }
+    const dur = this.reverbPreset === 'hall' ? 2.0 : 0.85;
+    const decay = this.reverbPreset === 'hall' ? 2.4 : 3.8;
+    const wet = this.reverbPreset === 'hall' ? 0.28 : 0.14;
+    const sr = ctx.sampleRate;
+    const len = Math.max(128, Math.floor(sr * dur));
+    const ir = ctx.createBuffer(2, len, sr);
+    let seed = 0x51a7c3d1;
+    for (let ch = 0; ch < 2; ch++) {
+      const data = ir.getChannelData(ch);
+      for (let i = 0; i < len; i++) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        const white = ((seed & 0xffff) / 32768) - 1;
+        data[i] = white * Math.pow(1 - i / len, decay);
+      }
+    }
+    this.reverbNode.buffer = ir;
+    this.reverbWetGain.gain.setTargetAtTime(wet, ctx.currentTime, 0.04);
+  }
+
+  public getCachedSf3Bytes(): ArrayBuffer | null {
+    return this.cachedSf3Bytes;
+  }
+
+  public setMixExtras(opts: {
+    reverbPreset?: ReverbPreset;
+    chordAccompMode?: ChordAccompMode;
+    countIn?: boolean;
+  }): void {
+    if (opts.reverbPreset !== undefined && opts.reverbPreset !== this.reverbPreset) {
+      this.reverbPreset = opts.reverbPreset;
+      if (this.ctx) this.rebuildReverbImpulse(this.ctx);
+    }
+    if (opts.chordAccompMode !== undefined) {
+      this.chordAccompMode = opts.chordAccompMode;
+    }
+    if (opts.countIn !== undefined) {
+      this.countIn = opts.countIn;
+    }
   }
 
   /** Lazily fetches SF3/SF2 (persisted via OPFS / IndexedDB / CacheStorage) and initializes spessasynth_lib v4 WorkletSynthesizer. */
@@ -909,6 +993,7 @@ class TympAudioEngine {
       const synth = new mod.WorkletSynthesizer(ctx);
       synth.connect(this.masterGain ?? ctx.destination);
       await synth.isReady;
+      this.cachedSf3Bytes = buf.slice(0);
       await synth.soundBankManager.addSoundBank(buf, tier === 'lite' ? 'tymp-lite' : 'ms-basic');
       this.sfSynth = synth as unknown as TympAudioEngine['sfSynth'];
       this.backend = 'spessasynth';
@@ -1074,6 +1159,9 @@ class TympAudioEngine {
   }
 
   private getVoiceMix(voiceIdx: number): { gain: number; pan: number; audible: boolean } {
+    if (voiceIdx === -10) {
+      return { gain: 0.55, pan: 0, audible: true };
+    }
     const entries = Object.values(this.mixer);
     const anySolo = entries.some((c) => c.solo);
     const ch = this.mixer[String(voiceIdx)];
@@ -1274,12 +1362,20 @@ class TympAudioEngine {
   public setVocalConfig(
     engines?: Record<string, 'instrument' | 'diffsinger' | 'formant'>,
     singers?: Record<string, string>,
-    pronunciations?: LyricPronunciation[]
+    pronunciations?: LyricPronunciation[],
+    langs?: Record<string, SvsLanguage>,
+    expression?: SvsExpressionParams
   ): void {
     this.vocalEngines = { ...(engines ?? {}) };
     this.vocalSingers = { ...(singers ?? {}) };
     if (pronunciations !== undefined) {
       this.lyricPronunciations = [...pronunciations];
+    }
+    if (langs !== undefined) {
+      this.vocalLangs = { ...langs };
+    }
+    if (expression !== undefined) {
+      this.vocalExpression = { ...expression };
     }
   }
 
@@ -1290,7 +1386,12 @@ class TympAudioEngine {
   }
 
   public setSvsFetcher(
-    fn: ((req: { voicebankId: string; lang?: string; notes: SvsPhraseNote[] }) => Promise<{ wav: ArrayBuffer }>) | null
+    fn: ((req: {
+      voicebankId: string;
+      lang?: string;
+      notes: SvsPhraseNote[];
+      expression?: SvsExpressionParams;
+    }) => Promise<{ wav: ArrayBuffer }>) | null
   ): void {
     this.svsFetcher = fn;
   }
@@ -1331,6 +1432,7 @@ class TympAudioEngine {
     voiceIdx: number;
     mix: { gain: number; pan: number };
     singerId: string;
+    lang: SvsLanguage;
     phStart: number;
     phEnd: number;
     payload: SvsPhraseNote[];
@@ -1348,15 +1450,18 @@ class TympAudioEngine {
       voiceIdx: number;
       mix: { gain: number; pan: number };
       singerId: string;
+      lang: SvsLanguage;
       phStart: number;
       phEnd: number;
       payload: SvsPhraseNote[];
       key: string;
     }> = [];
+    const exprSig = JSON.stringify(this.vocalExpression);
     for (const [voiceIdx, vNotes] of notesByVoice.entries()) {
       const mix = this.getVoiceMix(voiceIdx);
       if (!mix.audible) continue;
       const singerId = this.vocalSingers[String(voiceIdx)] || '';
+      const lang: SvsLanguage = this.vocalLangs[String(voiceIdx)] || 'auto';
       const phrases: ScheduledNote[][] = [];
       let cur: ScheduledNote[] = [];
       for (const nt of vNotes) {
@@ -1371,15 +1476,17 @@ class TympAudioEngine {
       for (const ph of phrases) {
         const phStart = ph[0].startSec;
         const phEnd = ph[ph.length - 1].endSec;
-        const payload: SvsPhraseNote[] = ph.map((x) => ({
+        const payload: SvsPhraseNote[] = ph.map((x, xi) => ({
           midi: x.midi,
           startSec: Math.round((x.startSec - phStart) * 1000) / 1000,
           durSec: Math.max(0.06, Math.round((x.endSec - x.startSec) * 1000) / 1000),
-          lyric: x.lyric || 'a',
+          lyric: x.lyric ?? (xi === 0 && !x.lyricRuby ? 'a' : ''),
           ruby: x.lyricRuby || undefined,
+          velocity: Math.round(x.vel),
+          breathBefore: xi === 0,
         }));
-        const key = `${singerId}|${JSON.stringify(payload)}`;
-        jobs.push({ voiceIdx, mix, singerId, phStart, phEnd, payload, key });
+        const key = `${singerId}|${lang}|${exprSig}|${JSON.stringify(payload)}`;
+        jobs.push({ voiceIdx, mix, singerId, lang, phStart, phEnd, payload, key });
       }
     }
     jobs.sort((a, b) => a.phStart - b.phStart || a.voiceIdx - b.voiceIdx);
@@ -1407,7 +1514,12 @@ class TympAudioEngine {
     for (const job of jobs) {
       if (signal?.aborted) break;
       if (!this.svsBufferCache.has(job.key)) {
-        const { wav } = await this.svsFetcher({ voicebankId: job.singerId, lang: 'mandarin', notes: job.payload });
+        const { wav } = await this.svsFetcher({
+          voicebankId: job.singerId,
+          lang: job.lang,
+          notes: job.payload,
+          expression: this.vocalExpression,
+        });
         if (signal?.aborted) break;
         if (ctx) {
           const decoded = await ctx.decodeAudioData(wav.slice(0));
@@ -1428,7 +1540,7 @@ class TympAudioEngine {
     this.stopSvsVocalNodes();
     if (!this.svsFetcher || !this.activeAst || !this.timeline) return;
     const gen = this.playbackGen;
-    const curScoreSec = this.getCurrentScoreSec();
+    const curScoreSec = Math.max(this.scoreStartSec, this.getCurrentScoreSec());
     const loopEndSec =
       this.loopEnabled && this.loopEndCol > this.loopStartCol
         ? this.timeline.colToSec(this.loopEndCol)
@@ -1457,7 +1569,12 @@ class TympAudioEngine {
         if (this.svsBufferCache.has(job.key) || this.svsInflight.has(job.key)) continue;
         this.svsInflight.add(job.key);
         try {
-          const { wav } = await this.svsFetcher({ voicebankId: job.singerId, lang: 'mandarin', notes: job.payload });
+          const { wav } = await this.svsFetcher({
+            voicebankId: job.singerId,
+            lang: job.lang,
+            notes: job.payload,
+            expression: this.vocalExpression,
+          });
           const decoded = await ctx.decodeAudioData(wav.slice(0));
           if (this.svsBufferCache.size >= 60) {
             const oldest = this.svsBufferCache.keys().next().value;
@@ -1563,11 +1680,56 @@ class TympAudioEngine {
     this.activeWorkIdx = workIdx;
     this.timeline = buildTimeline(ast, workIdx);
     this.notes = extractNotes(ast, this.timeline.colToSec, workIdx, this.lyricPronunciations);
+    if (this.chordAccompMode !== 'off') {
+      const workChords = [...(ast.chords ?? [])]
+        .filter((c) => {
+          const grp = ast.groups?.find((g) => g.headLine <= c.line && c.line <= g.tailLine);
+          return !grp || grp.work === workIdx;
+        })
+        .sort((a, b) => a.col - b.col);
+      for (let ci = 0; ci < workChords.length; ci++) {
+        const ch = workChords[ci];
+        if (ch.isNone || !ch.raw) continue;
+        const s0 = this.timeline.colToSec(ch.col);
+        const nxtCol = ci + 1 < workChords.length ? workChords[ci + 1].col : ch.col + 16;
+        const s1 = Math.min(this.timeline.totalSec, Math.max(s0 + 0.35, this.timeline.colToSec(nxtCol)));
+        const midis = parseChordToMidi(ch.raw, 48);
+        if (!midis?.length) continue;
+        if (this.chordAccompMode === 'block') {
+          for (const m of midis) {
+            this.notes.push({ voiceIdx: -10, program: 0, isPerc: false, midi: m, vel: 58, startSec: s0, endSec: Math.max(s0 + 0.2, s1 - 0.03), col: ch.col });
+          }
+        } else {
+          const step = Math.max(0.14, Math.min(0.28, (s1 - s0) / Math.max(4, midis.length)));
+          let t = s0;
+          let k = 0;
+          while (t < s1 - 0.05) {
+            this.notes.push({ voiceIdx: -10, program: 24, isPerc: false, midi: midis[k % midis.length], vel: k === 0 ? 64 : 52, startSec: t, endSec: Math.min(s1, t + step * 1.4), col: ch.col });
+            t += step;
+            k++;
+          }
+        }
+      }
+      this.notes.sort((a, b) => a.startSec - b.startSec || a.voiceIdx - b.voiceIdx);
+    }
     this.onTickCb = onTick;
 
     const clampedCol = Math.max(0, Math.min(startCol, this.timeline.totalCols));
     this.scoreStartSec = this.timeline.colToSec(clampedCol);
-    this.ctxStartTime = ctx.currentTime + (wasCold ? FRESH_WAKE_PREROLL_SEC : 0.025);
+    let preRoll = wasCold ? FRESH_WAKE_PREROLL_SEC : 0.025;
+    if (this.countIn) {
+      const tInfo = getTempoInfoAtCol(ast, workIdx, clampedCol);
+      const bm = getBeatMetrics(ast, workIdx, clampedCol);
+      const isCompound = bm.beatType === 8 && bm.beats >= 3 && bm.beats % 3 === 0;
+      const clickCols = isCompound ? bm.beatCols * 3 : bm.beatCols;
+      const clickCount = Math.max(1, Math.min(8, Math.round(bm.measureCols / Math.max(1, clickCols))));
+      const beatSec = ((60 / Math.max(30, tInfo.quarterBpm)) * (clickCols / 4)) / this.tempoScale;
+      for (let b = 0; b < clickCount; b++) {
+        this.triggerClick(b === 0, ctx.currentTime + preRoll + b * beatSec);
+      }
+      preRoll += clickCount * beatSec;
+    }
+    this.ctxStartTime = ctx.currentTime + preRoll;
     this.lastMetroCol = -1;
 
     // Binary search first note >= scoreStartSec
@@ -1590,6 +1752,11 @@ class TympAudioEngine {
 
     const loopRaf = () => {
       if (!this.playing || !this.timeline) return;
+      if (this.ctx && this.ctx.currentTime < this.ctxStartTime) {
+        this.onTickCb?.(clampedCol, this.scoreStartSec, true);
+        this.rafId = requestAnimationFrame(loopRaf);
+        return;
+      }
       const s = this.getCurrentScoreSec();
       const c = this.timeline.secToCol(s);
       if (this.loopEnabled && this.loopEndCol > this.loopStartCol && c >= this.loopEndCol) {
@@ -1664,6 +1831,8 @@ class TympAudioEngine {
           pan: mix.pan,
           lyric: n.lyric,
           ruby: n.lyricRuby,
+          lang: this.vocalLangs[String(n.voiceIdx)] || 'auto',
+          vibratoDepth: this.vocalExpression.vibratoDepth,
         });
         this.activeWebNodes.add(handle);
         const cleanupT = window.setTimeout(() => this.activeWebNodes.delete(handle), Math.round((when - nowCtx + durReal + 0.15) * 1000));
@@ -1706,9 +1875,10 @@ class TympAudioEngine {
       }
     }
 
-    // Metronome scheduling (tracks mid-score meter changes dynamically without double-dividing beatType)
-    if (this.metronome && this.activeAst) {
-      const curCol = this.timeline.secToCol(curScoreSec);
+    // Metronome scheduling (gated until count-in completes so clicks never double up)
+    if (this.metronome && this.activeAst && nowCtx >= this.ctxStartTime - 0.01) {
+      const metroScoreSec = Math.max(this.scoreStartSec, curScoreSec);
+      const curCol = this.timeline.secToCol(metroScoreSec);
       const bm = getBeatMetrics(this.activeAst, this.activeWorkIdx, curCol);
       const rel = Math.max(0, curCol - bm.segStart);
       const stepIdx = Math.ceil(rel / bm.beatCols - 1e-6);

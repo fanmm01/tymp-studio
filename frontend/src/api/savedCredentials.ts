@@ -10,7 +10,7 @@
  *     localStorage and guides the user to browser autofill or HTTPS/Mobile APK.
  */
 import { isCapacitorNative, secureGet, secureRemove, secureSet } from '../platform/mobileBridge';
-import { normalizeServerUrl } from './serverProfiles';
+import { DEFAULT_SERVER_URL, LEGACY_DEFAULT_SERVER_URL, normalizeServerUrl } from './serverProfiles';
 
 const REMEMBER_PW_PREF_KEY = 'tymp_remember_password_pref_v1';
 const WEB_CRED_INDEX_KEY = 'tymp_enc_cred_slots_v1';
@@ -198,7 +198,7 @@ export async function saveCredential(serverUrl: string, username: string, passwo
   }
 }
 
-export async function loadSavedCredential(serverUrl: string): Promise<SavedCredential | null> {
+async function loadSavedCredentialDirect(serverUrl: string): Promise<SavedCredential | null> {
   const slot = slotIdForUrl(serverUrl);
 
   if (isCapacitorNative()) {
@@ -240,7 +240,7 @@ export async function loadSavedCredential(serverUrl: string): Promise<SavedCrede
   }
 }
 
-export async function clearSavedCredential(serverUrl: string): Promise<void> {
+async function clearSavedCredentialDirect(serverUrl: string): Promise<void> {
   const slot = slotIdForUrl(serverUrl);
   if (isCapacitorNative()) {
     await secureRemove(`saved_cred_${slot}`).catch(() => {});
@@ -253,6 +253,31 @@ export async function clearSavedCredential(serverUrl: string): Promise<void> {
     }
   }
   writeWebSlots(readWebSlots().filter((s) => s !== slot));
+}
+
+export async function loadSavedCredential(serverUrl: string): Promise<SavedCredential | null> {
+  const direct = await loadSavedCredentialDirect(serverUrl);
+  if (direct) return direct;
+  // Seamless migration from legacy direct-IP default (http://154.8.155.71:27865) to https://xingxu-fz.fun
+  if (normalizeServerUrl(serverUrl).toLowerCase() === DEFAULT_SERVER_URL) {
+    const legacy = await loadSavedCredentialDirect(LEGACY_DEFAULT_SERVER_URL);
+    if (legacy) {
+      const migrated = await saveCredential(DEFAULT_SERVER_URL, legacy.username, legacy.password).catch(() => false);
+      if (migrated) {
+        await clearSavedCredentialDirect(LEGACY_DEFAULT_SERVER_URL).catch(() => {});
+      }
+      return legacy;
+    }
+  }
+  return null;
+}
+
+export async function clearSavedCredential(serverUrl: string): Promise<void> {
+  await clearSavedCredentialDirect(serverUrl);
+  // Also purge legacy IP slot so cleared passwords for the default domain never resurrect
+  if (normalizeServerUrl(serverUrl).toLowerCase() === DEFAULT_SERVER_URL) {
+    await clearSavedCredentialDirect(LEGACY_DEFAULT_SERVER_URL);
+  }
 }
 
 export async function clearAllSavedCredentials(): Promise<void> {

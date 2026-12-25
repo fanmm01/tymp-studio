@@ -95,10 +95,10 @@ Tymp Studio 将类 TXT 文本记谱规范（详见 [`docs_rule.md`](docs_rule.md
 - **桌面端可选云同步与自适应窗口（`tymp-studio.exe` ↔ `tymp-server`）**：
   - 桌面端启动自动按显示器 DPI 与可用工作区（`RcWork`，排除任务栏）夹紧窗口尺寸并记忆上次宽高/最大化状态，最小支持自由缩放至 `480×360`（兼容 1080p@125%/150%/175%、1366×768、左右分屏 `Win+←/→`）；支持顶栏分级收敛与 `···` 溢出菜单、左右侧栏/底栏/源码分屏拖拽调大小（双击重置）以及 `Ctrl + 滚轮` 原生 WebView2 缩放。
   - 桌面端默认保持纯本地运行（零后台外联请求），完整保留本机 C99 核、MuseScore 4、SF3、SV2 桥接与本地 `agy` AI。
-  - 点击桌面端顶栏右侧 **「云同步」** 即可通过内置 Go 同步客户端（[`internal/syncclient`](internal/syncclient/client.go)，绕开 WebView2 CORS/混合内容限制）登录/注册与手机端相同的账号（默认 `http://154.8.155.71:27865`），支持 **整库三路双向同步**、**单谱面按需推/拉**、**云端曲库浏览**、**保存已跟踪谱面自动推送**（绝不静默上传未同步的本地私有文件）、**拉取前自动快照** 与 **三路冲突解决**。
+  - 点击桌面端顶栏右侧 **「云同步」** 即可通过内置 Go 同步客户端（[`internal/syncclient`](internal/syncclient/client.go)，绕开 WebView2 CORS/混合内容限制）登录/注册与手机端相同的账号（默认 `https://xingxu-fz.fun`），支持 **整库三路双向同步**、**单谱面按需推/拉**、**云端曲库浏览**、**保存已跟踪谱面自动推送**（绝不静默上传未同步的本地私有文件）、**拉取前自动快照** 与 **三路冲突解决**。
   - 会话令牌仅存放在本机用户配置目录（`cloud_sync.json`，`0600` 权限），`/api/v1/cloud/*` 仅在桌面端私有回环启用（远端服务端一律返回 `404`）。
 - **三模式自由切换**：
-  - **🟢 在线同步（`Hybrid`，原生 APK 首次启动默认）**：预置并默认选中 **`http://154.8.155.71:27865`**（连不上自动快速回退本地离线 WASM，登录页亦支持一键切离线单机）；本地 WASM 0 ms 即时解析 + `Documents/TympStudio` / OPFS / IndexedDB 持久化 + **按节点与工作区严格隔离的缓存/索引/补传队列** + `If-None-Match: *` 原子仅创建保护 + 单调 `revisionId` 补传确认 + 侧车元数据（歌词草稿/混音）与条件删除（`If-Match`）离线队列 + 三路冲突解决（修改冲突 / 同名新建冲突 / 删改冲突）+ 远端代理 AI / MS4 / SV2。
+  - **🟢 在线同步（`Hybrid`，原生 APK 首次启动默认）**：预置并默认选中 **`https://xingxu-fz.fun`**（连不上自动快速回退本地离线 WASM，登录页亦支持一键切离线单机）；本地 WASM 0 ms 即时解析 + `Documents/TympStudio` / OPFS / IndexedDB 持久化 + **按节点与工作区严格隔离的缓存/索引/补传队列** + `If-None-Match: *` 原子仅创建保护 + 单调 `revisionId` 补传确认 + 侧车元数据（歌词草稿/混音）与条件删除（`If-Match`）离线队列 + 三路冲突解决（修改冲突 / 同名新建冲突 / 删改冲突）+ 远端代理 AI / MS4 / SV2。
   - **🌐 远端直连（`Remote Direct`）**：直接读写远程服务器大曲库，支持勾选**本地 WASM 加速解析**（弱网省流量），且兼容 `--core none` 轻量无核服务端（自动回退本地 WASM 乐器目录与原始谱面解析）。
   - **✈️ 离线单机（`Offline`）**：完全脱机创作，内置 `tiantang_78_demo.tymp`（含中途 `|7/8` 拍号切换示例）。
 - **触控专有体验**：48 px 手机单行顶栏、`>=44 px` 触控目标、`MobileNotationKeypad` 专有简谱键盘（`1..7` 上滑 `'` / 下滑 `.`、`AUX-INS` 批量附加行盘、自然音阶和弦盘、`|7/8` 改拍号托盘、物理蓝牙键盘接入自动折叠）、双指锚点缩放、单指惯性平移、AndroidKeyStore AES-256-GCM 令牌加密存储与 SAF 原生文件导出。
@@ -148,17 +148,17 @@ Tymp Studio 将类 TXT 文本记谱规范（详见 [`docs_rule.md`](docs_rule.md
 # 家庭/工作室主机（默认即监听 0.0.0.0:27865，非环回强制鉴权，自动允许 Android/iOS 原生 Origin）
 .\dist\tymp-server.exe --workspace D:\Scores `
   --password-hash "argon2id$v=19$..." `
-  --public-url http://154.8.155.71:27865 --name "默认服务端" --print-pair
+  --public-url https://xingxu-fz.fun --name "默认服务端" --print-pair
 
 # 静态 Token 一键配对（--print-pair 会自动附带 &token=...）
 .\dist\tymp-server.exe --listen 0.0.0.0:27865 --workspace D:\Scores `
   --token "tymp_你的随机令牌" `
-  --public-url http://154.8.155.71:27865 --name "默认服务端" --print-pair
+  --public-url https://xingxu-fz.fun --name "默认服务端" --print-pair
 
 # 纯云端零依赖同步节点（禁用 C 核心探测与 AI 代理；反代时可改为 127.0.0.1:27865）
 ./tymp-server-linux-amd64 --listen 0.0.0.0:27865 --workspace /srv/tymp-scores \
   --core none --disable-ai --password-hash "$TYMP_PASSWORD_HASH" \
-  --public-url http://154.8.155.71:27865 --print-pair
+  --public-url https://xingxu-fz.fun --print-pair
 ```
 
 **3. 使用 JSON 配置文件启动（推荐常驻部署）：**
@@ -427,6 +427,26 @@ Linux / macOS 用户可直接使用根目录 [`Makefile`](Makefile)：`make all`
 ---
 
 ## 版本更新日志（Changelog）
+
+### v1.6.0（2026-12-25）
+
+- **已备案 HTTPS 域名全链路切换（`https://xingxu-fz.fun`）**：
+  - 移动端默认服务端配置、自动更新源与桌面端云同步全面由直连 IP（`http://154.8.155.71:27865`）切换至已备案并启用 Caddy 自动 HTTPS / HTTP/2+3 的 **`https://xingxu-fz.fun`**，旧版配置、记住密码凭据与云同步范围自动无痛迁移并保留 DNS 异常时应急回退通道。
+- **核心架构拆分解耦与工作区体验升级**：
+  - 将 Go `internal/server/http.go` 拆分为鉴权、文件、SVS、AI、云同步等 6 个高内聚路由模块；抽离 `OctaveGridEditor` 几何布局模块（`gridLayout.ts`）并新增顶部全曲缩略图导航条（`ScoreMinimap`）；非首屏弹窗按需 `React.lazy` 拆包；左侧栏升级为可搜索分层文件夹树、4 套内置编曲模板向导及可视化历史快照时间线与差异对比恢复窗。
+- **多语种歌声合成（中/粤/日/英/韩/自动）+ DiffSinger 韵律表现力 + 纯端侧 48 kHz/24-bit WAV 与分轨 Stem 混音导出**：
+  - 四端引擎（Web OPFS、Android 原生、桌面 Python/Go 及零下载离线共振峰）全面支持声部级语言切换（普通话 / 粤语 Jyutping `hanzi_jyutping.bin` 51 KB / 日语假名 / 英语 / 韩语 Hangul / 自动识别）；新增气声/张力/性别/辅音速度/颤音深度 5 维表现力控制、滑音/力度曲线、自动 `AP` 换气及 `dur`/`pitch`/`variance` 可选多阶段模型接入。
+  - 新增纯端侧离线混音渲染器（`spessasynth_core` `SpessaSynthProcessor` + DiffSinger/共振峰人声 + Schroeder 混响 + `-1.0 dBTP` 限幅器），无需安装 MuseScore 4 即可三端直接导出 `48 kHz / 24-bit` 完整混音 WAV 与多轨分轨 Stem ZIP；混音台同步支持实时混响、`chords:` 和弦轨伴奏试听与 1 小节预备拍。
+- **作曲效率工具箱与实时粤语 0243 协音检查**：
+  - 新增选区/声部/全曲原子无损移调（支持按半音或目标调、可选联动 `|=Key` 与 `chords:` 和弦轨）、全谱分域查找替换（`Ctrl+F` / `Ctrl+H`）、快速跳小节（`Ctrl+G`）与小节批量复制/插删、WebMIDI 外接键盘 + 屏幕虚拟琴键步进录入（支持 60 ms 多键和弦捕获），以及基于 `hanzi_jyutping.bin` 的实时粤语 0243 倒字/上声下行/入声过长提示（画布标注 + 诊断面板点击跳转）。
+- **BYOK 多模型自带 API Key + 乐理自检 MCP (`tymp_audit_score`) + 按块局部 Diff 审批**：
+  - 保留 `agy` CLI 之外，支持桌面端与手机/Web 端直连用户自有 API Key（DeepSeek / OpenAI / Google Gemini / Anthropic Claude / 本地 Ollama / 自定义中转，密钥严格留存本地且绝不回显或入日志）；新增 `tymp_audit_score` 乐理自检（音域/超 8 秒无换气/超八度大跳）与按声部/段落分块局部采纳 AI Diff。
+- **应用内零依赖实时五线谱（OSMD）+ 简谱双向交互联动**：
+  - 五线谱标签页按需懒加载 `opensheetmusicdisplay@3.0.0`（BSD-3-Clause）直接渲染实时 MusicXML 4.0，支持播放光标同步与点击跳回画布；Go 与 TS 简谱矢量引擎同步注入 `data-line` / `data-col` 交互锚点，支持播放实时高亮自动滚动、点击跳回画布、单声部分谱提取与吉他和弦指板图。
+- **Android 前端资源 OTA 热更新（~1.5 MB）+ 断点续传 + GitHub Actions CI/CD**：
+  - 基于 Capacitor 7 原生 `Bridge.setServerBasePath`（同步持久化 `CapWebViewSettings`）+ SHA-256 强制验签 + Zip-Slip 拦截 + `minNativeVersionCode` 守卫 + 启动连续两次失败自动回滚哨兵，小版本修复无需重下整包 APK；CrashRecoveryPanel 崩溃页亦支持一键恢复内置前端或拉取热修复；APK 下载新增 HTTP `Range` + `If-Range` / `Content-Range` 校验断点续传；仓库新增 `.github/workflows/ci.yml` 与 `release.yml` 自动化验证发版流水线。
+- **3 路独立对抗式全量 Code Review 与闭环缺陷加固**：
+  - 发版前完成全栈独立只读代码审查并 100% 闭环修复全部 5 项 P0、16 项 P1、18 项 P2 与 2 项 P3 缺陷（含 Android Web OTA 持久化、BYOK SSRF/跨主机密钥隔离、旧 IP 域名作用域无缝迁移、渐进八度无损移调与多键 MIDI 录入、SF3 和弦伴奏、预备拍与离线 DiffSinger 同步等），补齐全套 1 对 1 自动化回归测试（前端 40 套件 279 用例、Go 14 包含 Linux `-race` 零竞态、Android JUnit 12 用例全绿）；Android / iOS `versionCode` 升级至 `18`。
 
 ### v1.5.4（2026-12-17）
 

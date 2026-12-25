@@ -2,7 +2,7 @@
   "listen": "0.0.0.0:27865",
   "workspace": "./workspace",
   "name": "Default Tymp Server",
-  "publicUrl": "http://154.8.155.71:27865",
+  "publicUrl": "https://xingxu-fz.fun",
   "passwordHash": "",
   "token": "",
   "aiInviteCode": "",

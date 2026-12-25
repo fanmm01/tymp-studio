@@ -113,6 +113,21 @@ interface CapWindow extends Window {
           status: 'installer_launched' | 'need_install_permission';
         }>;
         openExternalUrl: (opts: { url: string }) => Promise<{ opened: boolean }>;
+        getActiveBundleInfo?: () => Promise<{
+          isOtaActive: boolean;
+          activeVersion: string;
+          activePath: string;
+          confirmed: boolean;
+          autoRolledBack: boolean;
+        }>;
+        confirmBundleHealthy?: () => Promise<{ ok: boolean }>;
+        rollbackWebBundle?: () => Promise<{ ok: boolean }>;
+        downloadAndApplyWebBundle?: (opts: {
+          url: string;
+          version: string;
+          expectedSha256: string;
+          minNativeVersionCode?: number;
+        }) => Promise<{ ok: boolean; version: string; files: number; sha256: string; path: string }>;
         addListener?: (
           ev: 'downloadProgress',
           cb: (ev: ApkDownloadProgress) => void
@@ -131,6 +146,7 @@ interface CapWindow extends Window {
           voicebankId: string;
           lang?: string;
           notes: import('../api/types').SvsPhraseNote[];
+          expression?: import('../api/types').SvsExpressionParams;
         }) => Promise<{
           filePath: string;
           cacheHit: boolean;
@@ -504,6 +520,58 @@ export interface ApkInstallResult {
 
 export function hasNativeApkUpdater(): boolean {
   return Boolean(isCapacitorNative() && getCap()?.Plugins?.TympAppUpdater?.downloadAndInstallApk);
+}
+
+export function hasNativeWebOtaUpdater(): boolean {
+  return Boolean(isCapacitorNative() && getCap()?.Plugins?.TympAppUpdater?.downloadAndApplyWebBundle);
+}
+
+export interface ActiveWebBundleInfo {
+  isOtaActive: boolean;
+  activeVersion: string;
+  activePath: string;
+  confirmed: boolean;
+  autoRolledBack: boolean;
+}
+
+export async function nativeGetActiveBundleInfo(): Promise<ActiveWebBundleInfo | null> {
+  const u = getCap()?.Plugins?.TympAppUpdater;
+  if (!isCapacitorNative() || !u?.getActiveBundleInfo) return null;
+  try {
+    return await u.getActiveBundleInfo();
+  } catch {
+    return null;
+  }
+}
+
+export async function nativeConfirmBundleHealthy(): Promise<void> {
+  const u = getCap()?.Plugins?.TympAppUpdater;
+  if (!isCapacitorNative() || !u?.confirmBundleHealthy) return;
+  try {
+    await u.confirmBundleHealthy();
+  } catch {
+    /* ignore */
+  }
+}
+
+export async function nativeRollbackWebBundle(): Promise<boolean> {
+  const u = getCap()?.Plugins?.TympAppUpdater;
+  if (!isCapacitorNative() || !u?.rollbackWebBundle) return false;
+  const res = await u.rollbackWebBundle();
+  return Boolean(res?.ok);
+}
+
+export async function nativeDownloadAndApplyWebBundle(opts: {
+  url: string;
+  version: string;
+  expectedSha256: string;
+  minNativeVersionCode?: number;
+}): Promise<{ ok: boolean; version: string; files: number; sha256: string }> {
+  const u = getCap()?.Plugins?.TympAppUpdater;
+  if (!isCapacitorNative() || !u?.downloadAndApplyWebBundle) {
+    throw new Error('当前环境不支持端侧 Web OTA 热更新');
+  }
+  return await u.downloadAndApplyWebBundle(opts);
 }
 
 export async function getNativeAppInfo(): Promise<NativeAppInfo | null> {

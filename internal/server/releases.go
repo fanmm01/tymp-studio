@@ -25,6 +25,15 @@ type hostedReleaseAsset struct {
 	SHA256             string `json:"sha256,omitempty"`
 }
 
+type hostedWebBundle struct {
+	Version              string `json:"version"`
+	Name                 string `json:"name,omitempty"`
+	URL                  string `json:"url"`
+	SHA256               string `json:"sha256"`
+	Size                 int64  `json:"size,omitempty"`
+	MinNativeVersionCode int    `json:"minNativeVersionCode,omitempty"`
+}
+
 type hostedReleaseManifest struct {
 	TagName     string               `json:"tag_name"`
 	Name        string               `json:"name,omitempty"`
@@ -35,6 +44,7 @@ type hostedReleaseManifest struct {
 	Prerelease  bool                 `json:"prerelease,omitempty"`
 	Draft       bool                 `json:"draft,omitempty"`
 	VersionCode int                  `json:"versionCode,omitempty"`
+	WebBundle   *hostedWebBundle     `json:"webBundle,omitempty"`
 	Assets      []hostedReleaseAsset `json:"assets"`
 }
 
@@ -253,6 +263,27 @@ func (s *HTTPServer) registerReleaseRoutes() {
 			})
 		}
 		manifest.Assets = resolvedAssets
+
+		if manifest.WebBundle != nil {
+			wb := *manifest.WebBundle
+			wbURL := strings.TrimSpace(wb.URL)
+			wbName := strings.TrimSpace(wb.Name)
+			if wbURL == "" && wbName != "" && isAllowedReleaseAssetFile(wbName) {
+				wbURL = "/api/v1/releases/download/" + url.PathEscape(wbName)
+			}
+			if strings.HasPrefix(wbURL, "/") && baseURL != "" {
+				wbURL = baseURL + wbURL
+			}
+			wb.URL = wbURL
+			if wb.Size <= 0 && wbName != "" && isAllowedReleaseAssetFile(wbName) {
+				if p, serr := resolveSafeReleaseFile(s.releasesDir, wbName); serr == nil {
+					if st, sterr := os.Stat(p); sterr == nil {
+						wb.Size = st.Size()
+					}
+				}
+			}
+			manifest.WebBundle = &wb
+		}
 
 		if r.Method == http.MethodHead {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")

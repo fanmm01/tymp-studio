@@ -426,7 +426,7 @@ export function buildEnsureBelowAuxRowTx(
   });
 }
 
-function isInsidePipeSpan(ast: AstResponse, lineNo: number, col: number): boolean {
+export function isInsidePipeSpan(ast: AstResponse, lineNo: number, col: number): boolean {
   const row = ast.rows.find((r) => r.line === lineNo);
   if (!row || !row.pipeSpans.length) return false;
   return row.pipeSpans.some(([s, e]) => col >= s && col < e);

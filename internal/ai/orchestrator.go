@@ -244,6 +244,29 @@ type Orchestrator struct {
 	cachedModels   []ModelInfo
 	modelsAt       time.Time
 	lastUsedModel  string
+	byok           *BYOKStore
+}
+
+// BYOK returns the lazily initialized BYOK Multi-LLM config store.
+// Desktop stores credentials outside git-tracked workspaces (UserConfigDir/TympStudio);
+// multi-user server scopes per-user config inside the isolated user directory.
+func (o *Orchestrator) BYOK(allowLocalTargets bool) *BYOKStore {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.byok == nil {
+		dir := ""
+		if allowLocalTargets {
+			if cfgBase, err := os.UserConfigDir(); err == nil && cfgBase != "" {
+				dir = filepath.Join(cfgBase, "TympStudio")
+			} else if h, err := os.UserHomeDir(); err == nil {
+				dir = filepath.Join(h, ".tymp-studio")
+			}
+		} else if o.store != nil {
+			dir = filepath.Join(o.store.Root(), ".tymp-ai")
+		}
+		o.byok = NewBYOKStore(dir, allowLocalTargets)
+	}
+	return o.byok
 }
 
 func (o *Orchestrator) currentStore() *workspace.Store {
@@ -256,6 +279,7 @@ func (o *Orchestrator) currentStore() *workspace.Store {
 func (o *Orchestrator) SetStore(st *workspace.Store) {
 	o.mu.Lock()
 	o.store = st
+	o.byok = nil
 	o.mu.Unlock()
 }
 

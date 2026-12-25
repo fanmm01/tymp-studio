@@ -57,6 +57,41 @@ public class SvsClientEngineTest {
     }
 
     @Test
+    public void multiLanguageJyutpingJapaneseEnglishKoreanPhonemizer() throws Exception {
+        File pyBin = new File("../../../frontend/public/svs/hanzi_pinyin.bin").getCanonicalFile();
+        File jpBin = new File("../../../frontend/public/svs/hanzi_jyutping.bin").getCanonicalFile();
+        assertTrue("hanzi_jyutping.bin must exist at " + jpBin, jpBin.isFile());
+        SvsPhonemizer.HanziTable pyTable;
+        SvsPhonemizer.HanziTable jpTable;
+        try (FileInputStream fis = new FileInputStream(pyBin)) {
+            pyTable = SvsPhonemizer.HanziTable.parse(fis);
+        }
+        try (FileInputStream fis = new FileInputStream(jpBin)) {
+            jpTable = SvsPhonemizer.HanziTable.parse(fis);
+        }
+        assertEquals("hoi2", jpTable.lookupChar('海'));
+        assertEquals("coeng4", jpTable.lookupChar('長'));
+
+        SvsPhonemizer ph = new SvsPhonemizer(pyTable, jpTable);
+        // Cantonese
+        SvsPhonemizer.PhoneResult yue = ph.noteToPhones("海", "", "cantonese");
+        assertEquals("cantonese", yue.effectiveLang);
+        assertEquals(Arrays.asList("h", "oi"), yue.phones);
+        // Japanese Hiragana / Katakana + auto-detect
+        SvsPhonemizer.PhoneResult ja = ph.noteToPhones("しゃ", "", "auto");
+        assertEquals("japanese", ja.effectiveLang);
+        assertEquals(Arrays.asList("sh", "a"), ja.phones);
+        // English lexicon + auto-detect
+        SvsPhonemizer.PhoneResult en = ph.noteToPhones("love", "", "auto");
+        assertEquals("english", en.effectiveLang);
+        assertEquals(Arrays.asList("l", "ah", "v"), en.phones);
+        // Korean Hangul Jamo + auto-detect
+        SvsPhonemizer.PhoneResult ko = ph.noteToPhones("한", "", "auto");
+        assertEquals("korean", ko.effectiveLang);
+        assertEquals(Arrays.asList("h", "a", "n"), ko.phones);
+    }
+
+    @Test
     public void phonemizerSupportsRubyDsdictMultilingualAndDurationAllocation() throws Exception {
         File bin = new File("../../../frontend/public/svs/hanzi_pinyin.bin").getCanonicalFile();
         SvsPhonemizer.HanziTable table;

@@ -1,4 +1,9 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
+import { SCORE_TEMPLATES, type ScoreTemplateSpec } from './modals/ScoreTemplates';
+
+const LazySnapshotHistoryModal = lazy(() => import('./modals/SnapshotHistoryModal'));
+const LazyTransposeModal = lazy(() => import('./modals/TransposeModal'));
+const LazyByokAiModal = lazy(() => import('./modals/ByokAiModal'));
 import {
   AlertTriangle,
   CheckCircle2,
@@ -21,7 +26,10 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { api, desktopCloud, engineController, isWailsDesktop, type ApiError } from '../api/client';
+import { api, desktopCloud, engineController, isWailsDesktop, svsApi, type ApiError } from '../api/client';
+import { audioEngine } from '../audio/AudioEngine';
+import { renderOfflineMixdownWav, renderOfflineStemsZip } from '../audio/offlineMixdown';
+import { exportNativeFile, isCapacitorNative } from '../platform/mobileBridge';
 import {
   canEncryptCredentialsLocally,
   clearSavedCredential,
@@ -532,6 +540,36 @@ const NewScoreModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
 
+  const createFromTemplate = async (tpl: ScoreTemplateSpec) => {
+    setErr('');
+    const trimmed = fileName.trim() || `${tpl.id}.tymp`;
+    const proceed = await guardUnsavedChanges(`套用模板「${tpl.name}」`);
+    if (!proceed) return;
+    setBusy(true);
+    try {
+      const target = trimmed.endsWith('.tymp') || trimmed.endsWith('.txt') ? trimmed : trimmed + '.tymp';
+      const body = tpl.build({
+        title: title.trim() || tpl.name,
+        author: author.trim(),
+        key: tpl.key,
+        beats: tpl.beats,
+        beatType: tpl.beatType,
+        tempo: tpl.tempo,
+      });
+      await api.saveFile(target, body, 'template-create', { createOnly: true });
+      await refreshFiles();
+      await openFile(target, { force: true });
+      showToast(`已按模板「${tpl.name}」创建 ${target}`, 'success');
+      onClose();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setErr(msg);
+      showToast(`模板创建失败: ${msg}`, 'danger');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const protos = instruments?.prototypes ?? [];
   const filtered = protos.filter((p) => {
     if (!filter) return true;
@@ -611,6 +649,29 @@ const NewScoreModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
         </>
       }
     >
+      <div style={{ marginBottom: 10 }}>
+        <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--text-muted)', marginBottom: 5 }}>
+          快速套用内置编曲模板（一键创建并打开）
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 6 }}>
+          {SCORE_TEMPLATES.map((tpl) => (
+            <button
+              key={tpl.id}
+              type="button"
+              className="btn btn-sm btn-ghost-border"
+              disabled={busy}
+              onClick={() => void createFromTemplate(tpl)}
+              style={{ flexDirection: 'column', alignItems: 'flex-start', padding: '6px 8px', height: 'auto', textAlign: 'left' }}
+            >
+              <span style={{ fontWeight: 700, fontSize: 12 }}>{tpl.name}</span>
+              <span style={{ fontSize: 10.5, color: 'var(--text-muted)', whiteSpace: 'normal', lineHeight: 1.3 }}>
+                {tpl.desc}
+              </span>
+            </button>
+          ))}
+        </div>
+      </div>
+
       {err && (
         <div
           data-testid="new-score-error"
@@ -752,7 +813,9 @@ const FORMATS: { id: string; ext: string; label: string; desc: string; needMs4?:
   { id: 'pdf', ext: '.pdf', label: '五线谱 PDF (.pdf)', desc: 'MuseScore 4 出版级排版', needMs4: true },
   { id: 'jianpu-pdf', ext: '.jianpu.pdf', label: '简谱 PDF (.pdf)', desc: '内置矢量简谱引擎 A4 分页 PDF' },
   { id: 'jianpu-svg', ext: '.jianpu.html', label: '简谱矢量 SVG/HTML', desc: '零依赖可打印矢量简谱网页' },
-  { id: 'wav', ext: '.wav', label: 'WAV 音频 (.wav)', desc: 'MuseScore 4 离线渲染', needMs4: true },
+  { id: 'client-wav', ext: '.mix.wav', label: '纯端侧 WAV 混音 (.wav)', desc: '三端零依赖 48kHz/24-bit 离线混音（含 DiffSinger 人声 + SF3 + 混响）', tag: 'OFFLINE' },
+  { id: 'client-stems', ext: '.stems.zip', label: '分轨 Stem ZIP (.zip)', desc: '纯端侧导出总混 + 纯伴奏 + 干声人声 + 逐声部 WAV 分轨', tag: 'STEMS' },
+  { id: 'wav', ext: '.wav', label: 'WAV 音频 (MuseScore 4)', desc: 'MuseScore 4 离线渲染', needMs4: true },
   { id: 'mp3', ext: '.mp3', label: 'MP3 音频 (.mp3)', desc: 'MuseScore 4 离线渲染', needMs4: true },
   { id: 'tymp', ext: '.tymp', label: '标准文字谱 (.tymp)', desc: '无损文本规范原样输出' },
   { id: 'expanded', ext: '.expanded.tymp', label: '展开标记谱 (.expanded.tymp)', desc: '将全部标记/&r/@lN 展开为纯数字' },
@@ -815,6 +878,57 @@ const ExportModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
     setBusy(true);
     setLog('');
     try {
+      if (format === 'client-wav' || format === 'client-stems') {
+        if (!ast) throw new Error('当前无有效乐谱 AST');
+        const stMeta = useStudioStore.getState().meta;
+        const mixOpts = {
+          ast,
+          workIdx: resolvedWorkIdx,
+          sampleRate: 48000,
+          bitDepth: (format === 'client-wav' ? 24 : 16) as 16 | 24,
+          mixer: stMeta.mixer,
+          vocalEngines: stMeta.vocalEngineByVoice,
+          vocalSingers: stMeta.vocalSingerByVoice,
+          vocalLangs: stMeta.vocalLangByVoice,
+          vocalExpression: stMeta.vocalExpression,
+          pronunciations: stMeta.lyricPronunciations,
+          reverbPreset: stMeta.reverbPreset ?? 'off',
+          chordAccompMode: stMeta.chordAccompMode ?? 'off',
+          sf3Bytes: audioEngine.getCachedSf3Bytes(),
+          svsFetcher: (req: Parameters<typeof svsApi.renderPhrase>[0]) => svsApi.renderPhrase(req),
+          onProgress: (pct: number, stage: string) => setLog(`[${pct}%] ${stage}`),
+        };
+        let bytes: Uint8Array;
+        let outName: string;
+        let mime: string;
+        if (format === 'client-wav') {
+          const res = await renderOfflineMixdownWav(mixOpts);
+          bytes = res.fullMixWav;
+          outName = `${baseName}.mix.wav`;
+          mime = 'audio/wav';
+          setLog(`离线混音完成：${res.durationSec.toFixed(1)}s · 48kHz/24-bit · 峰值 ${res.peakDb.toFixed(1)} dBFS`);
+        } else {
+          const res = await renderOfflineStemsZip(mixOpts);
+          bytes = res.zipBytes;
+          outName = `${baseName}.stems.zip`;
+          mime = 'application/zip';
+          setLog(`分轨 Stem 打包完成：共 ${res.fileNames.length} 轨（${res.fileNames.join(', ')}）`);
+        }
+        if (isCapacitorNative()) {
+          const saved = await exportNativeFile(outName, bytes, mime);
+          if (saved) showToast(`已导出 ${saved}`, 'success');
+        } else {
+          const blob = new Blob([bytes.buffer as ArrayBuffer], { type: mime });
+          const u = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = u;
+          a.download = outName;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(u), 5000);
+          showToast(`已导出 ${outName}`, 'success');
+        }
+        return;
+      }
       if (download) {
         const fallback = exportAsZip ? baseName + '.zip' : baseName + curFmt.ext;
         const actual = await api.exportDownload(filePath, content, buildReq(), fallback);
@@ -846,7 +960,16 @@ const ExportModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
       footer={
         <>
           <button className="btn" onClick={onClose}>关闭</button>
-          <button className="btn btn-ghost-border" onClick={() => void run(false)} disabled={busy}>
+          <button
+            className="btn btn-ghost-border"
+            onClick={() => void run(false)}
+            disabled={busy || format === 'client-wav' || format === 'client-stems'}
+            title={
+              format === 'client-wav' || format === 'client-stems'
+                ? '纯端侧音频在本地设备生成，请使用右侧下载导出按钮'
+                : undefined
+            }
+          >
             保存到服务端工作区
           </button>
           <button className="btn btn-primary" onClick={() => void run(true)} disabled={busy}>
@@ -1629,13 +1752,21 @@ const CommandPalette: React.FC<{ onClose: () => void }> = ({ onClose }) => {
             { label: '切换桌面工作区文件夹', kbd: '', run: () => void st.switchWorkspaceDesktop() },
           ]
         : []),
-      { label: '导出中心 (C99 .svp / MusicXML / PDF / 简谱 / MIDI)', kbd: '', run: () => st.setModal('export') },
+      { label: '导出中心 (C99 .svp / MusicXML / PDF / 简谱 / MIDI / 端侧 WAV)', kbd: '', run: () => st.setModal('export') },
+      { label: '原子移调 / 小节批量复制插删', kbd: 'Ctrl+Shift+T', run: () => st.setModal('transpose') },
+      { label: '乐谱查找（歌词 / 和弦 / 记号 / 音符）', kbd: 'Ctrl+F', run: () => st.setFindBarMode('find') },
+      { label: '乐谱查找并替换', kbd: 'Ctrl+H', run: () => st.setFindBarMode('replace') },
+      { label: '跳转到指定小节', kbd: 'Ctrl+G', run: () => st.setFindBarMode('goto') },
+      { label: '切换虚拟琴键 / WebMIDI 步进录入', kbd: '', run: () => st.toggleVirtualPiano() },
+      { label: `粤语 0243 协音/倒字实时检查：${st.cantoneseToneLint ? '开 → 关' : '关 → 开'}`, kbd: '', run: () => st.toggleCantoneseToneLint() },
+      { label: '历史快照可视化时间线与差异对比', kbd: '', run: () => st.setModal('snapshots') },
       { label: '推送主唱至 Synthesizer V 2 (SV2 Bridge)', kbd: '', run: () => st.setModal('sv2-push') },
       { label: '开源歌声合成试听与声库管理 (DiffSinger / 离线共振峰)', kbd: '', run: () => st.setModal('vocal-synth') },
       { label: '新建 .tymp 乐谱向导', kbd: '', run: () => st.setModal('new-score') },
       { label: '新增声部 / 段落 (tympTools)', kbd: '', run: () => st.setModal('add-track') },
       { label: '重排拍号与标尺 (tympTools remeter)', kbd: '', run: () => st.setModal('remeter') },
       { label: '补全 / 对齐节拍指示 (#timestamp:)', kbd: '', run: () => void st.syncTimestampRulersNow() },
+      { label: 'AI: 自带 API Key 多模型配置 (BYOK: DeepSeek/OpenAI/Gemini/Claude/Ollama)', kbd: '', run: () => st.setModal('byok-ai') },
       { label: 'AI: 新建空白会话（开启全新上下文）', kbd: '', run: () => { st.setRightTab('ai'); st.createNewAiSession(); } },
       { label: 'AI: 清空当前会话并重置上下文', kbd: '', run: () => { st.setRightTab('ai'); st.clearCurrentAiSession(); } },
       {
@@ -2289,6 +2420,21 @@ export const StudioModals: React.FC = () => {
       {modal === 'theme' && <ThemeModal onClose={close} />}
       {modal === 'app-update' && <AppUpdateModal onClose={close} />}
       {modal === 'vocal-synth' && <VocalSynthModal onClose={close} />}
+      {modal === 'snapshots' && (
+        <Suspense fallback={null}>
+          <LazySnapshotHistoryModal onClose={close} />
+        </Suspense>
+      )}
+      {modal === 'transpose' && (
+        <Suspense fallback={null}>
+          <LazyTransposeModal onClose={close} />
+        </Suspense>
+      )}
+      {modal === 'byok-ai' && (
+        <Suspense fallback={null}>
+          <LazyByokAiModal onClose={close} />
+        </Suspense>
+      )}
       {activeArtifact && <PlanArtifactModal />}
       {unsavedPrompt && <UnsavedGuardModal />}
       {saveConflict && <SaveConflictModal />}

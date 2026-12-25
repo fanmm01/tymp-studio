@@ -418,6 +418,49 @@ func (r *ExternalFileRegistry) ListSnapshots(handle string) ([]workspace.Snapsho
 	return out, nil
 }
 
+func (r *ExternalFileRegistry) ReadSnapshot(handle, snapID string) (string, error) {
+	if _, err := r.Resolve(handle); err != nil {
+		return "", err
+	}
+	if strings.ContainsAny(snapID, `/\`) || strings.Contains(snapID, "..") || !strings.HasSuffix(snapID, ".snap") {
+		return "", workspace.ErrPathEscape
+	}
+	dir := filepath.Join(r.snapshotBase, r.handleID(handle))
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", workspace.ErrNotFound
+		}
+		return "", err
+	}
+	snapPath := filepath.Join(realDir, snapID)
+	realSnap, err := filepath.EvalSymlinks(snapPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", workspace.ErrNotFound
+		}
+		return "", err
+	}
+	if filepath.Dir(realSnap) != realDir {
+		return "", workspace.ErrPathEscape
+	}
+	fi, err := os.Stat(realSnap)
+	if err != nil {
+		return "", err
+	}
+	if fi.Size() > 32<<20 {
+		return "", errors.New("snapshot exceeds 32 MiB limit")
+	}
+	data, err := os.ReadFile(realSnap)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", workspace.ErrNotFound
+		}
+		return "", err
+	}
+	return string(data), nil
+}
+
 func (r *ExternalFileRegistry) RestoreSnapshot(handle, snapID string) (string, error) {
 	if _, err := r.Resolve(handle); err != nil {
 		return "", err

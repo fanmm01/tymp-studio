@@ -28,16 +28,22 @@ func NewPhraseCache(dir string, maxBytes int64) *PhraseCache {
 }
 
 func CacheKeyForRequest(voicebankID, vbStamp, lang string, notes []PhraseNote) string {
+	return CacheKeyForRequestWithExpr(voicebankID, vbStamp, lang, notes, nil)
+}
+
+func CacheKeyForRequestWithExpr(voicebankID, vbStamp, lang string, notes []PhraseNote, expr *ExpressionParams) string {
 	payload, _ := json.Marshal(struct {
-		VB    string       `json:"vb"`
-		Stamp string       `json:"stamp,omitempty"`
-		Lang  string       `json:"lang"`
-		Notes []PhraseNote `json:"notes"`
+		VB    string            `json:"vb"`
+		Stamp string            `json:"stamp,omitempty"`
+		Lang  string            `json:"lang"`
+		Notes []PhraseNote      `json:"notes"`
+		Expr  *ExpressionParams `json:"expr,omitempty"`
 	}{
 		VB:    voicebankID,
 		Stamp: strings.TrimSpace(vbStamp),
 		Lang:  strings.ToLower(strings.TrimSpace(lang)),
 		Notes: notes,
+		Expr:  expr,
 	})
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:])

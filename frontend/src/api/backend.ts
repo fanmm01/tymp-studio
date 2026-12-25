@@ -91,14 +91,16 @@ export interface StudioBackend {
     opts?: { workspaceRoot?: string; keepalive?: boolean }
   ): Promise<{ ok: boolean }>;
   listSnapshots(path: string): Promise<SnapshotInfo[]>;
+  readSnapshot(path: string, snapId: string): Promise<{ content: string }>;
   restoreSnapshot(path: string, snapId: string): Promise<FileReadResult>;
 
   parseAST(content: string, noLyrics?: boolean): Promise<AstResponse>;
   runTool(content: string, subcmd: string, args?: string[]): Promise<{ content: string; log: string; ast: AstResponse }>;
   renderJianpu(
     content: string,
-    options: { workIdx?: number; voiceIndices?: number[]; measuresPerRow?: number; showChords?: boolean; showLyrics?: boolean }
+    options: { workIdx?: number; voiceIndices?: number[]; measuresPerRow?: number; showChords?: boolean; showLyrics?: boolean; showFretboards?: boolean }
   ): Promise<{ pages: string[]; html: string }>;
+  exportMusicXMLText(content: string, workIdx?: number): Promise<string>;
 
   exportToWorkspace(srcPath: string, content: string, request: Record<string, unknown>): Promise<{ ok: boolean; outPath: string; log: string; cancelled?: boolean }>;
   exportDownload(srcPath: string, content: string, request: Record<string, unknown>, fallbackName: string): Promise<string>;
