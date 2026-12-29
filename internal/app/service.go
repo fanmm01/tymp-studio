@@ -13,6 +13,7 @@ import (
 	"time"
 	"tymp-studio/internal/ai"
 	"tymp-studio/internal/audio"
+	"tymp-studio/internal/audiotools"
 	"tymp-studio/internal/auth"
 	"tymp-studio/internal/converter"
 	"tymp-studio/internal/engine"
@@ -24,7 +25,7 @@ import (
 )
 
 // Version identifies the Tymp Studio / tymp-server application release version.
-const Version = "1.6.0"
+const Version = "1.7.0"
 
 type Options struct {
 	WorkspaceDir      string
@@ -74,9 +75,10 @@ type Service struct {
 	SvpExp    *sv2.Exporter
 	Sv2Bridge *sv2.BridgeClient
 	Converter *converter.Pipeline
-	Audio     *audio.Server
-	SVS       *svs.Manager
-	AI        *ai.Orchestrator
+	Audio      *audio.Server
+	SVS        *svs.Manager
+	AudioTools *audiotools.Manager
+	AI         *ai.Orchestrator
 	Cloud     *syncclient.Manager   // non-nil strictly in desktop GUI mode (IsDesktop=true)
 	ExtFiles  *ExternalFileRegistry // non-nil strictly in desktop GUI mode (IsDesktop=true)
 
@@ -182,19 +184,23 @@ func NewService(opts Options) (*Service, error) {
 			PythonPath: opts.SVSPython,
 		})
 	}
+	audioToolsMgr := audiotools.NewManager(audiotools.Options{
+		PythonPath: opts.SVSPython,
+	})
 
 	s := &Service{
-		Opts:      opts,
-		Auth:      authMgr,
-		Store:     store,
-		Engine:    eng,
-		SvpExp:    svpExp,
-		Sv2Bridge: bridge,
-		Converter: conv,
-		Audio:     aud,
-		SVS:       svsMgr,
-		subs:      make(map[int]func(Event)),
-		userSvcs:  make(map[string]*Service),
+		Opts:       opts,
+		Auth:       authMgr,
+		Store:      store,
+		Engine:     eng,
+		SvpExp:     svpExp,
+		Sv2Bridge:  bridge,
+		Converter:  conv,
+		Audio:      aud,
+		SVS:        svsMgr,
+		AudioTools: audioToolsMgr,
+		subs:       make(map[int]func(Event)),
+		userSvcs:   make(map[string]*Service),
 	}
 	s.AI = ai.NewOrchestrator(ai.Config{
 		AgyPath:           opts.AgyPath,
@@ -290,6 +296,9 @@ func (s *Service) Close() {
 	if s.SVS != nil {
 		s.SVS.Close()
 	}
+	if s.AudioTools != nil {
+		s.AudioTools.Close()
+	}
 	if s.Engine != nil {
 		s.Engine.Close()
 	}
@@ -381,9 +390,10 @@ func (s *Service) ForSession(sess *auth.Session) (*Service, error) {
 		SvpExp:    rootSvc.SvpExp,
 		Sv2Bridge: rootSvc.Sv2Bridge,
 		Converter: rootSvc.Converter,
-		Audio:     rootSvc.Audio,
-		SVS:       rootSvc.SVS,
-		owner:     uname,
+		Audio:      rootSvc.Audio,
+		SVS:        rootSvc.SVS,
+		AudioTools: rootSvc.AudioTools,
+		owner:      uname,
 		parent:    rootSvc,
 	}
 	agyPath := rootSvc.AI.Status().AgyPath

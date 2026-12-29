@@ -10,7 +10,7 @@ The project integrates or optionally interoperates with the following open-sourc
 | OpenVPI DiffSinger / NSF-HiFiGAN ONNX spec | Apache-2.0 / MIT | Neural singing voice synthesis inference specification (`svs_worker/tymp_svs_worker.py`) |
 | ONNX Runtime (`onnxruntime`) | MIT | CPU / DirectML neural inference engine (optional local/server Python runtime) |
 | `pypinyin` | MIT | Mandarin Hanzi-to-Pinyin grapheme-to-phoneme conversion |
-| `NumPy` | BSD-3-Clause | Audio waveform & tensor math in SVS worker |
+| `NumPy` / `SciPy` / `SoundFile` | BSD-3-Clause | Audio waveform, DSP & tensor math in SVS & AudioTools workers |
 | `PyYAML` | MIT | OpenUtau / OpenVPI `dsconfig.yaml` voicebank metadata parsing |
 | `Wails v2` | MIT | Desktop WebView2 application shell |
 | `Capacitor 7` | MIT | Android / iOS native mobile bridge |
@@ -38,3 +38,14 @@ Tymp Studio does **not** bundle any neural voicebank weights in source control, 
 
 3. **User-Imported OpenUtau DiffSinger Voicebanks**
    - Users may import any local OpenUtau-compatible DiffSinger voicebank (`.zip` or directory) at their own discretion and remain responsible for honoring the respective voicebank's license and attribution notices.
+
+## 3. Optional On-Demand Audio Separation & Transcription ONNX Models (NOT Bundled in Git or APK)
+
+Tymp Studio does **not** bundle any neural audio separation or transcription model weights in source control, desktop installers, or Android APKs. Desktop and self-hosted server users may optionally download or import open-source ONNX models on demand:
+
+1. **UVR MDX-Net Models (`Kim_Vocal_2`, `UVR_MDXNET_KARA_2`, `UVR-MDX-NET-Inst_HQ_3`)**
+   - Upstream: https://github.com/TRvlvr/model_repo (Ultimate Vocal Remover / audio-separator)
+   - License: MIT
+2. **Spotify Basic Pitch (`basic-pitch` ONNX)**
+   - Upstream: https://github.com/spotify/basic-pitch
+   - License: Apache-2.0

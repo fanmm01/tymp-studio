@@ -4,6 +4,7 @@ import { SCORE_TEMPLATES, type ScoreTemplateSpec } from './modals/ScoreTemplates
 const LazySnapshotHistoryModal = lazy(() => import('./modals/SnapshotHistoryModal'));
 const LazyTransposeModal = lazy(() => import('./modals/TransposeModal'));
 const LazyByokAiModal = lazy(() => import('./modals/ByokAiModal'));
+const LazyArrangingToolsModal = lazy(() => import('./modals/ArrangingToolsModal'));
 import {
   AlertTriangle,
   CheckCircle2,
@@ -1762,6 +1763,10 @@ const CommandPalette: React.FC<{ onClose: () => void }> = ({ onClose }) => {
       { label: '历史快照可视化时间线与差异对比', kbd: '', run: () => st.setModal('snapshots') },
       { label: '推送主唱至 Synthesizer V 2 (SV2 Bridge)', kbd: '', run: () => st.setModal('sv2-push') },
       { label: '开源歌声合成试听与声库管理 (DiffSinger / 离线共振峰)', kbd: '', run: () => st.setModal('vocal-synth') },
+      { label: '编曲工具箱：提取主唱 / 和声 / 分轨 (DSP & ONNX)', kbd: '', run: () => st.openArrangingTools('stems') },
+      { label: '编曲工具箱：人声 / 钢琴音频转 .tymp 音符组', kbd: '', run: () => st.openArrangingTools('transcribe') },
+      { label: '编曲工具箱：拍号 / 曲速 / 调号自动识别 & 手动敲击测速', kbd: '', run: () => st.openArrangingTools('tempo') },
+      { label: '编曲工具箱：实时麦克风调音器 / Delay 换算 / 和弦进行生成', kbd: '', run: () => st.openArrangingTools('utilities') },
       { label: '新建 .tymp 乐谱向导', kbd: '', run: () => st.setModal('new-score') },
       { label: '新增声部 / 段落 (tympTools)', kbd: '', run: () => st.setModal('add-track') },
       { label: '重排拍号与标尺 (tympTools remeter)', kbd: '', run: () => st.setModal('remeter') },
@@ -2398,6 +2403,7 @@ const PlanArtifactModal: React.FC = () => {
 
 export const StudioModals: React.FC = () => {
   const modal = useStudioStore((s) => s.modal);
+  const arrangingToolsTab = useStudioStore((s) => s.arrangingToolsTab);
   const setModal = useStudioStore((s) => s.setModal);
   const unsavedPrompt = useStudioStore((s) => s.unsavedPrompt);
   const saveConflict = useStudioStore((s) => s.saveConflict);
@@ -2433,6 +2439,11 @@ export const StudioModals: React.FC = () => {
       {modal === 'byok-ai' && (
         <Suspense fallback={null}>
           <LazyByokAiModal onClose={close} />
+        </Suspense>
+      )}
+      {modal === 'arranging-tools' && (
+        <Suspense fallback={null}>
+          <LazyArrangingToolsModal initialTab={arrangingToolsTab} onClose={close} />
         </Suspense>
       )}
       {activeArtifact && <PlanArtifactModal />}

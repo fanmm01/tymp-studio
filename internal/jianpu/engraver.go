@@ -504,7 +504,7 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 		pageNo++
 		cur.Reset()
 		cur.WriteString(fmt.Sprintf(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %.0f %.0f" width="210mm" height="297mm" style="background:#ffffff;font-family:'Noto Sans SC','Microsoft YaHei','PingFang SC',sans-serif">`, pageW, pageH))
-		cur.WriteString(`<defs><style>.jp-num{font-family:'JetBrains Mono','Consolas','Noto Sans SC',monospace;font-weight:600;fill:#111827}.jp-note{cursor:pointer}.jp-note:hover .jp-num{fill:#2563eb}.jp-note.jp-active .jp-num,.jp-note.jp-active circle,.jp-note.jp-active .jp-lyr{fill:#4f46e5 !important;font-weight:700}.jp-lyr{font-size:11px;fill:#1f2937}.jp-chd{font-family:'Inter','Segoe UI',sans-serif;font-size:10.5px;font-weight:700;fill:#374151}.jp-meta{font-size:12px;fill:#374151}.jp-bar{stroke:#111827;stroke-width:1.1}.jp-ul{stroke:#111827;stroke-width:1.15;stroke-linecap:square}.jp-tie{fill:none;stroke:#111827;stroke-width:1}</style></defs>`)
+		cur.WriteString(`<defs><style>.jp-num{font-family:'JetBrains Mono','Consolas','Noto Sans SC',monospace;font-weight:600;fill:#111827}.jp-note{cursor:pointer}.jp-note:hover .jp-num{fill:#2563eb}.jp-note.jp-active .jp-num,.jp-note.jp-active circle,.jp-note.jp-active .jp-lyr{fill:#4f46e5 !important;font-weight:700}.jp-lyr{font-size:11px;fill:#1f2937}.jp-ruby{font-size:7.5px;fill:#4b5563;font-family:'Inter','Segoe UI',sans-serif}.jp-orn{font-size:9px;font-weight:700;font-style:italic;fill:#1f2937}.jp-chd{font-family:'Inter','Segoe UI',sans-serif;font-size:10.5px;font-weight:700;fill:#374151}.jp-meta{font-size:12px;fill:#374151}.jp-bar{stroke:#111827;stroke-width:1.1}.jp-ul{stroke:#111827;stroke-width:1.15;stroke-linecap:square}.jp-tie{fill:none;stroke:#111827;stroke-width:1}</style></defs>`)
 		if pageNo == 1 {
 			cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="72" text-anchor="middle" font-size="24" font-weight="700" fill="#111827">%s</text>`, pageW/2, escXML(w.Title)))
 			if strings.TrimSpace(w.Author) != "" {
@@ -991,7 +991,7 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 					}
 					if len(obs) > 0 {
 						oy := noteY - 16 - float64(highDots)*4
-						cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" font-size="9" font-weight="700" font-style="italic" fill="#1f2937">%s</text>`,
+						cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="jp-orn">%s</text>`,
 							nx, oy, escXML(strings.Join(obs, " "))))
 					}
 				}
@@ -1010,7 +1010,7 @@ func RenderSVG(astRaw json.RawMessage, opts Options) (*Result, error) {
 							lyrY = noteY + 32
 						}
 						if nt.LyricRuby != "" {
-							cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" font-size="7.5" fill="#4b5563">%s</text>`,
+							cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="jp-ruby">%s</text>`,
 								nx, rubyY, escXML(nt.LyricRuby)))
 						}
 						cur.WriteString(fmt.Sprintf(`<text x="%.1f" y="%.1f" text-anchor="middle" class="jp-lyr">%s</text>`,

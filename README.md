@@ -428,6 +428,19 @@ Linux / macOS 用户可直接使用根目录 [`Makefile`](Makefile)：`make all`
 
 ## 版本更新日志（Changelog）
 
+### v1.7.0（2026-12-29）
+
+- **彻底修复桌面端五线谱（OSMD）与矢量简谱（SVG）预览问题并新增独立大窗预览**：
+  - **简谱矢量预览修复**：修复 Flex 列容器缺省 `flex-shrink: 0` 将 A4 页面压扁至 `19 px` 且无法滚动的致命布局缺陷，改为响应式宽度与真实比例自适应（`width="100%"` + 保留 `viewBox`，零右侧裁切），桌面端简谱抽屉默认高度提升至 `300 px`，Go 简谱引擎同步补齐 `.jp-ruby` 与 `.jp-orn` 样式类。
+  - **五线谱实时预览修复**：修复底栏内嵌五线谱固定 `minHeight` 撑破底栏并挤出状态栏的溢出问题；桌面 Wails 环境下优先直连本地原生 `/api/v1/export`（不再绕行受限的 WASM Worker）；修正 OSMD 3.0 `.Zoom` 属性缩放、新增并发加载串行队列、支持单声部/智能精简分谱筛选（15 轨交响总谱默认精简人声首屏秒出，保留一键切换全总谱），并在简谱与五线谱标签页均新增 **独立全屏大窗预览（支持 `Esc` 与点击空白收起）**。
+- **全新「编曲小工具箱（Arranging Toolkit）」四大工作台（懒加载零首屏负担）**：
+  - **提取主唱 / 和声 / 多轨分轨（Stem Separator）**：提供零下载纯端侧 DSP 引擎（Mid-Side + 立体声 RMS HPSS 能量守恒，支持 2 轨 / 主唱+和声+伴奏 3 轨 / 5 轨，三端断网即用）以及桌面端/服务端可选按需开源 ONNX 神经模型引擎（[`internal/audiotools`](internal/audiotools/manager.go) + [`audio_worker/tymp_audio_worker.py`](audio_worker/tymp_audio_worker.py)，复用轻量 Python `onnxruntime` 运行 UVR MDX-Net `Kim_Vocal_2` / `UVR_MDXNET_KARA_2` / `UVR-MDX-NET-Inst_HQ_3`，免装 PyTorch、零仓库/APK 膨胀）。
+  - **人声 / 钢琴音频生成 `.tymp` 音符组（Audio-to-Notes）**：内置人声单音 YIN 基频追踪、钢琴复音谐波和提取与和弦识别，并可选调用 Spotify `basic-pitch` ONNX 神经扒谱；提供 Canvas 钢琴卷帘预览与试听，严格遵循 `.tymp` §11 递进八度与上方附加行规范生成音符组（非 C 调 `melody-chords` 自动补 `~` 防双重移调），一键原子插入当前乐谱并支持 `Ctrl+Z` 撤销。
+  - **拍号 / 曲速 / 调号自动识别与手动敲击测速（BPM / Meter / Key + Tap Tempo）**：双频段 z-score 自相关 BPM 与拍号识别（区分 `4/4`、`3/4`、`6/8`、`2/4`、`5/4`、`7/8`）、Krumhansl-Schmuckler 24 大小调识别、同步节拍器叠加核验、键盘/触屏手动 Tap Tempo 与重拍定拍号，支持一键写入 `|vb` / `|vbr`（复合 `/8` 拍自动换算附点四分速度 `/ 1.5`）/ 拍号 / 调号至曲首或光标处。
+  - **常用编曲小工具（含实时麦克风调音器）**：高精度实时麦克风半音调音器（支持 `A4 = 432–444 Hz` 校准、音分指针、结合当前乐谱调号实时显示首调简谱与哼唱记录、标准基准音发生器）、BPM ↔ Delay / Reverb / LFO 时值换算表，以及 24 调顺阶和弦进行生成器（8 套经典模板、即时试听、支持检测 `chord_follow` 状态无损写入 `chords:` 行并自动联动平移 `@lN` 行号引用）。
+- **2 路独立对抗式 Code Review 全量闭环加固**：
+  - 发版前完成后端安全/ONNX/并发（15 项 B1–B15）与前端预览/DSP/模态生命周期（14 项 F1–F14）双路独立只读审查并 100% 闭环修复（含 Basic Pitch 三输出通道精确绑定与半窗重叠裁切、WAV 头合法性防 OOM、UTF-8 中文路径兼容、非阻塞进程回收与 `-race` 零竞态、模态键盘/焦点/麦克风轨道防泄漏、`|vbr` 1.5× 速度对齐、`@lN` 与 `|...` 保护、MusicXML DOMParser 自闭合标签/实体过滤及大音频上传重采样预检），实测前端 41 套件 295 用例、Windows & Linux `go test -race` 15 包及无头 Edge CDP 真实 DOM 回归全绿；Android `versionCode` 升级至 `19`。
+
 ### v1.6.0（2026-12-25）
 
 - **已备案 HTTPS 域名全链路切换（`https://xingxu-fz.fun`）**：

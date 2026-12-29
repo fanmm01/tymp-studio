@@ -999,3 +999,126 @@ export const svsApi = {
     return await webSvsEngine.renderPhrase(req);
   },
 };
+
+export const audioToolsApi = {
+  /** Queries Desktop/Server ONNX AudioTools status (returns unavailable gracefully in pure offline mode). */
+  async status(refresh = false): Promise<import('./types').AudioToolsStatus> {
+    if (!isWailsDesktopEnv() && (settings.mode === 'offline' || (isCapacitorNative() && !settings.activeServerId))) {
+      return {
+        available: false,
+        hasOnnxRuntime: false,
+        hasNumpy: false,
+        hasScipy: false,
+        hasSoundfile: false,
+        workerLoaded: false,
+        models: [],
+        runtimeHint: '当前处于纯离线模式，已启用内置纯前端 DSP 分轨与转谱引擎。',
+      };
+    }
+    const res = await remoteBackend.rawFetch(`/api/v1/audiotools/status${refresh ? '?refresh=1' : ''}`, {
+      method: 'GET',
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    return res.json() as Promise<import('./types').AudioToolsStatus>;
+  },
+
+  async installPreset(presetId: string): Promise<void> {
+    const res = await remoteBackend.rawFetch('/api/v1/audiotools/models/install', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ presetId }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+  },
+
+  async installFromUrl(url: string, name?: string, category?: string): Promise<{ modelId: string }> {
+    const res = await remoteBackend.rawFetch('/api/v1/audiotools/models/install', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url, name, category }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+    return data as { modelId: string };
+  },
+
+  async importOnnxFile(file: File, category = 'vocal'): Promise<import('./types').AudioToolsModelInfo> {
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('category', category);
+    const res = await remoteBackend.rawFetch('/api/v1/audiotools/models/install', {
+      method: 'POST',
+      body: fd,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+    return (data as { model: import('./types').AudioToolsModelInfo }).model;
+  },
+
+  async cancelInstall(): Promise<void> {
+    await remoteBackend.rawFetch('/api/v1/audiotools/models/cancel', { method: 'POST' });
+  },
+
+  async deleteModel(id: string): Promise<void> {
+    const res = await remoteBackend.rawFetch(`/api/v1/audiotools/models?id=${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+    }
+  },
+
+  async separateOnnx(
+    wavBytes: Uint8Array,
+    mode: 'vocal' | 'karaoke' | 'vocal_harmony' | 'instrumental' | 'custom',
+    modelId?: string,
+    signal?: AbortSignal
+  ): Promise<Uint8Array> {
+    const qs = new URLSearchParams({ mode });
+    if (modelId) qs.set('modelId', modelId);
+    const bodyBuf =
+      wavBytes.byteOffset === 0 && wavBytes.byteLength === wavBytes.buffer.byteLength
+        ? (wavBytes.buffer as ArrayBuffer)
+        : wavBytes.slice().buffer;
+    const res = await remoteBackend.rawFetch(`/api/v1/audiotools/separate?${qs.toString()}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav' },
+      body: bodyBuf,
+      signal,
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error((data as { error?: string }).error || `ONNX 分轨失败 (HTTP ${res.status})`);
+    }
+    return new Uint8Array(await res.arrayBuffer());
+  },
+
+  async transcribeBasicPitch(
+    wavBytes: Uint8Array,
+    opts?: { onset?: number; frame?: number; minMs?: number; signal?: AbortSignal }
+  ): Promise<{ notes: Array<{ startSec: number; endSec: number; midi: number; confidence: number }>; durationSec: number }> {
+    const qs = new URLSearchParams();
+    if (opts?.onset) qs.set('onset', String(opts.onset));
+    if (opts?.frame) qs.set('frame', String(opts.frame));
+    if (opts?.minMs) qs.set('minMs', String(opts.minMs));
+    const bodyBuf =
+      wavBytes.byteOffset === 0 && wavBytes.byteLength === wavBytes.buffer.byteLength
+        ? (wavBytes.buffer as ArrayBuffer)
+        : wavBytes.slice().buffer;
+    const res = await remoteBackend.rawFetch(`/api/v1/audiotools/transcribe?${qs.toString()}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav' },
+      body: bodyBuf,
+      signal: opts?.signal,
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error((data as { error?: string }).error || `Basic Pitch 转谱失败 (HTTP ${res.status})`);
+    }
+    return res.json();
+  },
+};

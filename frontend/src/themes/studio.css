@@ -713,6 +713,84 @@ button, input, select, textarea {
   background: var(--bg-panel);
   display: flex; flex-direction: column;
   min-height: 0;
+  overflow: hidden;
+}
+
+/* Jianpu & 5-line Staff live preview stages (v1.7.0 responsive, zero flex-shrink crush) */
+.jianpu-scroll-stage {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  align-items: center;
+  background: var(--bg-input);
+}
+
+.jianpu-page-card {
+  flex: 0 0 auto;
+  flex-shrink: 0;
+  width: min(calc(760px * var(--jp-zoom, 1)), 100%);
+  background: #ffffff;
+  border-radius: 6px;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.32);
+  overflow: hidden;
+  line-height: 0;
+}
+
+.jianpu-page-card > svg {
+  width: 100% !important;
+  height: auto !important;
+  display: block;
+}
+
+.staff-scroll-stage {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: #ffffff;
+  padding: 8px 14px;
+  cursor: pointer;
+  position: relative;
+}
+
+.staff-scroll-stage svg {
+  max-width: 100%;
+  display: block;
+}
+
+.preview-popout-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: rgba(8, 11, 18, 0.72);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: max(12px, env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) max(12px, env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
+}
+
+[data-pointer="coarse"] .preview-popout-card .btn-icon,
+[data-pointer="coarse"] .preview-popout-card .tab-btn,
+[data-pointer="coarse"] .modal-card .tab-btn {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+.preview-popout-card {
+  width: min(1320px, 95vw);
+  height: min(900px, 92dvh);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  min-height: 0;
 }
 
 .statusbar {
@@ -771,7 +849,7 @@ button, input, select, textarea {
 .toast-banner {
   position: fixed;
   bottom: 36px; left: 50%; transform: translateX(-50%);
-  z-index: 90;
+  z-index: 120;
   padding: 6px 14px; border-radius: 8px;
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);

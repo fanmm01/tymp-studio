@@ -143,7 +143,10 @@ export type ModalKind =
   | 'vocal-synth'
   | 'snapshots'
   | 'transpose'
-  | 'byok-ai';
+  | 'byok-ai'
+  | 'arranging-tools';
+
+export type ArrangingToolsTabKind = 'stems' | 'transcribe' | 'tempo' | 'utilities';
 
 export interface UnsavedPromptState {
   actionLabel: string;
@@ -229,6 +232,7 @@ interface StudioState {
   bottomTab: BottomTab;
   rightTab: RightTab;
   modal: ModalKind;
+  arrangingToolsTab: ArrangingToolsTabKind;
 
   // App APK auto-update (Gitee primary -> GitHub fallback)
   appUpdateResult: UpdateCheckResult | null;
@@ -376,6 +380,7 @@ interface StudioState {
   setBottomTab: (t: BottomTab) => void;
   setRightTab: (t: RightTab) => void;
   setModal: (m: ModalKind) => void;
+  openArrangingTools: (tab?: ArrangingToolsTabKind) => void;
   setAppUpdatePrefs: (patch: Partial<UpdatePreferences>) => void;
   checkAppUpdate: (opts?: { manual?: boolean; openModalOnUpdate?: boolean }) => Promise<UpdateCheckResult | null>;
   skipAppUpdateVersion: (version: string) => void;
@@ -874,6 +879,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
     bottomTab: null,
     rightTab: 'ai',
     modal: null,
+    arrangingToolsTab: 'stems',
 
     appUpdateResult: null,
     appUpdateChecking: false,
@@ -2281,6 +2287,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
         modal,
         gridFocusNonce: modal === null ? s.gridFocusNonce + 1 : s.gridFocusNonce,
       })),
+    openArrangingTools: (tab = 'stems') =>
+      set({
+        modal: 'arranging-tools',
+        arrangingToolsTab: tab,
+      }),
 
     setAppUpdatePrefs: (patch) => {
       const next = saveUpdatePrefs(patch);

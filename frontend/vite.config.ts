@@ -133,7 +133,10 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (id.includes('opensheetmusicdisplay') || id.includes('vexflow')) {
+          if (id.includes('commonjsHelpers')) {
+            return 'cjs-helpers';
+          }
+          if (id.includes('node_modules/opensheetmusicdisplay') || id.includes('node_modules/vexflow')) {
             return 'osmd';
           }
           return undefined;

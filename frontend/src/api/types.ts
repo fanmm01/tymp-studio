@@ -673,3 +673,47 @@ export interface DesktopCloudAiStatus {
   status: SystemInfo['ai'];
   error?: string;
 }
+
+export interface AudioToolsModelInfo {
+  id: string;
+  name: string;
+  category: 'vocal' | 'karaoke' | 'instrumental' | 'transcribe' | 'custom' | string;
+  approxSizeMb: number;
+  homepage?: string;
+  downloadUrl?: string;
+  mirrorUrls?: string[];
+  license: string;
+  attribution?: string;
+  description: string;
+  preset: boolean;
+  installed: boolean;
+  filePath?: string;
+  installedAt?: string;
+  sizeBytes?: number;
+  targetStem?: string;
+}
+
+export interface AudioToolsInstallProgress {
+  modelId: string;
+  state: 'idle' | 'downloading' | 'done' | 'error';
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  message?: string;
+}
+
+export interface AudioToolsStatus {
+  available: boolean;
+  workerScript?: string;
+  pythonPath?: string;
+  hasOnnxRuntime: boolean;
+  hasNumpy: boolean;
+  hasScipy: boolean;
+  hasSoundfile: boolean;
+  providers?: string[];
+  workerLoaded: boolean;
+  modelsDir?: string;
+  models: AudioToolsModelInfo[];
+  installProgress?: AudioToolsInstallProgress;
+  runtimeHint?: string;
+}

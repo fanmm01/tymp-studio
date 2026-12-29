@@ -272,6 +272,7 @@ func (s *HTTPServer) routes() {
 	s.registerAuthRoutes()
 	s.registerFileRoutes()
 	s.registerSVSRoutes()
+	s.registerAudioToolsRoutes()
 	s.registerAIRoutes()
 	s.registerCloudRoutes()
 

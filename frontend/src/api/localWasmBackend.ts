@@ -502,7 +502,11 @@ export class LocalWasmBackend implements StudioBackend {
 
   public async exportMusicXMLText(content: string, workIdx = 0): Promise<string> {
     const bytes = await wasmCore.exportMusicXML(content, { workIdx });
-    return new TextDecoder('utf-8').decode(bytes);
+    const text = new TextDecoder('utf-8').decode(bytes);
+    if (!text.trim().startsWith('<')) {
+      throw new Error(text.trim() || '离线 WASM 未返回有效的 MusicXML 文档');
+    }
+    return text;
   }
 
   public async importUpload(file: File, targetPath = '', parts = '', scopeKey?: string) {

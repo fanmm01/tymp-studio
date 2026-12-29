@@ -476,21 +476,60 @@ export class RemoteDirectBackend implements StudioBackend {
   }
 
   public async exportMusicXMLText(content: string, workIdx = 0): Promise<string> {
+    const fetchServerXml = async (): Promise<string> => {
+      const res = await this.rawFetch('/api/v1/export', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          srcPath: 'score.tymp',
+          content,
+          download: true,
+          request: { format: 'musicxml', workIdx },
+        }),
+      });
+      if (!res.ok) {
+        let detail = `MusicXML HTTP ${res.status}`;
+        try {
+          const j = await res.json();
+          if (j && typeof j.error === 'string' && j.error) detail = j.error;
+        } catch { /* ignore */ }
+        throw new Error(detail);
+      }
+      const txt = await res.text();
+      const trimmed = txt.trimStart();
+      if (!trimmed.startsWith('<')) {
+        throw new Error('服务端返回的 MusicXML 格式异常');
+      }
+      return txt;
+    };
+
+    // On Wails Desktop, prefer the local native C99 engine directly over 127.0.0.1 loopback:
+    // faster and immune to WebView2 AssetServer module-worker WASM stalls.
+    if (isWailsDesktopEnv()) {
+      try {
+        return await fetchServerXml();
+      } catch (nativeErr) {
+        if (wasmCore.isSupported()) {
+          try {
+            const bytes = await wasmCore.exportMusicXML(content, { workIdx });
+            const txt = new TextDecoder('utf-8').decode(bytes);
+            if (txt.trimStart().startsWith('<')) return txt;
+          } catch { /* rethrow native error below */ }
+        }
+        throw nativeErr;
+      }
+    }
+
     if (wasmCore.isSupported()) {
       try {
         const bytes = await wasmCore.exportMusicXML(content, { workIdx });
-        return new TextDecoder('utf-8').decode(bytes);
+        const txt = new TextDecoder('utf-8').decode(bytes);
+        if (txt.trimStart().startsWith('<')) return txt;
       } catch {
         /* fall back to server */
       }
     }
-    const res = await this.rawFetch('/api/v1/export', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ srcPath: 'score.tymp', content, download: true, request: { format: 'musicxml', workIdx } }),
-    });
-    if (!res.ok) throw new Error(`MusicXML HTTP ${res.status}`);
-    return res.text();
+    return fetchServerXml();
   }
 
   public exportToWorkspace(srcPath: string, content: string, request: Record<string, unknown>) {

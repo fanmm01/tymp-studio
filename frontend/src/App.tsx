@@ -953,10 +953,10 @@ const StudioInner: React.FC = () => {
           )}
 
           <BottomDrawer
-            height={!isPhone ? (bottomTab === 'jianpu' ? panelSizes.jianpuHeight : panelSizes.bottomHeight) : undefined}
+            height={!isPhone ? (bottomTab === 'jianpu' || bottomTab === 'staff' ? panelSizes.jianpuHeight : panelSizes.bottomHeight) : undefined}
             resizing={draggingKey === 'bottomHeight' || draggingKey === 'jianpuHeight'}
-            onResizeStart={!isPhone && bottomTab ? startBottomResize(bottomTab === 'jianpu') : undefined}
-            onResizeReset={!isPhone && bottomTab ? () => resetPanel(bottomTab === 'jianpu' ? 'jianpuHeight' : 'bottomHeight') : undefined}
+            onResizeStart={!isPhone && bottomTab ? startBottomResize(bottomTab === 'jianpu' || bottomTab === 'staff') : undefined}
+            onResizeReset={!isPhone && bottomTab ? () => resetPanel(bottomTab === 'jianpu' || bottomTab === 'staff' ? 'jianpuHeight' : 'bottomHeight') : undefined}
           />
         </main>
 
@@ -987,12 +987,14 @@ const StudioInner: React.FC = () => {
             <span
               className="status-item"
               data-testid="statusbar-tempo"
+              onClick={() => useStudioStore.getState().openArrangingTools('tempo')}
               style={{
                 flexShrink: 0,
                 fontWeight: 600,
+                cursor: 'pointer',
                 color: curTempoInfo.rampState !== 'steady' ? 'var(--mode-aux)' : 'var(--accent)',
               }}
-              title={`当前光标处实时速度（${curTempoInfo.label}，基准四分音符 ${curTempoInfo.quarterBpm.toFixed(1)} BPM${tempoScale !== 1 ? ` · 试听倍率 ${tempoScale.toFixed(2)}x` : ''}）`}
+              title={`点击打开拍号/曲速识别与手动敲击测速 · 当前光标处实时速度（${curTempoInfo.label}，基准四分音符 ${curTempoInfo.quarterBpm.toFixed(1)} BPM${tempoScale !== 1 ? ` · 试听倍率 ${tempoScale.toFixed(2)}x` : ''}）`}
             >
               {curTempoInfo.label}
               {tempoScale !== 1 ? ` ×${tempoScale.toFixed(2)}` : ''}

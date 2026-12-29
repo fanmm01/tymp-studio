@@ -30,6 +30,7 @@ import {
   Undo2,
   Upload,
   Volume2,
+  Wand2,
   X,
 } from 'lucide-react';
 import { api } from '../api/client';
@@ -491,6 +492,14 @@ export const TopBar: React.FC<TopBarProps> = ({
                   type="button"
                   className="btn btn-ghost-border"
                   style={{ minHeight: 40 }}
+                  onClick={() => { setOverflowOpen(false); useStudioStore.getState().openArrangingTools('stems'); }}
+                >
+                  <Wand2 size={14} /> 编曲工具箱（分轨 / 扒谱 / 测速 / 调音器）
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost-border"
+                  style={{ minHeight: 40 }}
                   onClick={() => { setOverflowOpen(false); setModal('vocal-synth'); }}
                 >
                   <Mic2 size={14} /> 开源歌声合成 (DiffSinger)
@@ -722,6 +731,16 @@ export const TopBar: React.FC<TopBarProps> = ({
         {!isTight && (
           <button
             className="btn"
+            onClick={() => useStudioStore.getState().openArrangingTools('stems')}
+            title="编曲小工具箱（提取主唱/和声/分轨 · 音频转音符组 · 拍号曲速测速 · 实时调音器）"
+            data-testid="topbar-arranging-tools-btn"
+          >
+            <Wand2 size={13} /> 工具箱
+          </button>
+        )}
+        {!isTight && (
+          <button
+            className="btn"
             onClick={() => setModal('vocal-synth')}
             title="开源歌声合成试听 (DiffSinger ONNX / 离线共振峰) 与声库管理"
           >
@@ -906,6 +925,13 @@ export const TopBar: React.FC<TopBarProps> = ({
                 >
                   <HelpCircle size={13} /> <span>快捷键指南</span>
                 </button>
+                  <button
+                    type="button"
+                    className="desktop-overflow-item"
+                    onClick={() => { setDesktopOverflowOpen(false); useStudioStore.getState().openArrangingTools('stems'); }}
+                  >
+                    <Wand2 size={13} /> <span>编曲工具箱（分轨/扒谱/测速/调音器）</span>
+                  </button>
                   <button
                     type="button"
                     className="desktop-overflow-item"

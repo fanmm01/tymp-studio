@@ -12,7 +12,7 @@ import {
   nativeGetActiveBundleInfo,
 } from './mobileBridge';
 
-export const APP_BUNDLE_VERSION: string = (pkg as { version?: string }).version || '1.6.0';
+export const APP_BUNDLE_VERSION: string = (pkg as { version?: string }).version || '1.7.0';
 
 export type UpdateSourcePolicy =
   | 'server-first'

@@ -3360,6 +3360,7 @@ export const OctaveGridEditor: React.FC<OctaveGridEditorProps> = ({
   const handleKeyDown = async (e: React.KeyboardEvent) => {
     if (composingRef.current || e.nativeEvent.isComposing || e.key === 'Process') return;
     const st = useStudioStore.getState();
+    if (st.modal || st.unsavedPrompt || st.saveConflict || st.activeArtifact) return;
     const curAst = st.ast;
     if (!curAst) return;
     const curCaret = st.caret;
