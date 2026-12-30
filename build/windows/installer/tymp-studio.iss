@@ -7,10 +7,10 @@
 ;   - Preserves user workspaces, settings, downloaded SVS voicebanks & ONNX models across upgrade/uninstall
 
 #ifndef AppVersion
-  #define AppVersion "1.7.3"
+  #define AppVersion "1.7.4"
 #endif
 #ifndef AppNumericVersion
-  #define AppNumericVersion "1.7.3.0"
+  #define AppNumericVersion "1.7.4.0"
 #endif
 #ifndef RepoRoot
   #define RepoRoot "..\..\.."
@@ -48,6 +48,8 @@ ArchitecturesInstallIn64BitMode=x64compatible
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+WizardImageFile={#RepoRoot}\build\windows\installer\wizard-banner.bmp
+WizardSmallImageFile={#RepoRoot}\build\windows\installer\wizard-small.bmp
 SetupIconFile={#RepoRoot}\build\windows\icon.ico
 UninstallDisplayIcon={app}\tymp-studio.exe
 UninstallDisplayName=Tymp Studio {#AppVersion}

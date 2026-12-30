@@ -428,6 +428,13 @@ Linux / macOS 用户可直接使用根目录 [`Makefile`](Makefile)：`make all`
 
 ## 版本更新日志（Changelog）
 
+### v1.7.4（2026-12-31）
+
+- **全新设计 Windows 电脑版专属桌面图标与安装向导视觉**：
+  - 彻底替换原 Wails 默认黑白 “W” 占位图标，全新精绘深邃黑曜石-靛青玻璃质感与建筑感 `T` + 极光青八分音符 `♪` 主徽标（[`build/appicon.png`](build/appicon.png)，`1024×1024` 超采样渲染，内嵌微刻五线谱与 `.tymp` 小节线细节）。
+  - 为 [`build/windows/icon.ico`](build/windows/icon.ico) 制作 **9 档独立光学精调帧**（`256/128/64/48 px` 全细节主版 + `40/32/24/20/16 px` 独立小尺寸高对比精调版），在 Windows 11 深色任务栏、浅色桌面、窗口标题栏、资源管理器及 `.tymp` 关联文件图标下均保持清晰锐利。
+  - 同步为 Windows Inno Setup 安装程序定制配套欢迎侧栏（[`wizard-banner.bmp`](build/windows/installer/wizard-banner.bmp)）与顶部徽标（[`wizard-small.bmp`](build/windows/installer/wizard-small.bmp)）。
+
 ### v1.7.3（2026-12-30）
 
 - **新增 Synthesizer V Studio 1 & 2（`.svp`）工程文件导入功能（三端离线/联网全支持）**：
