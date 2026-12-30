@@ -523,25 +523,50 @@ static void pos_to_pitch(const GroupState *g, int pos, int acc,
     *oct = o;
 }
 
-/* 音区表主入口:next_solm 为简谱级数(可含 8=高音 1);返回落点并推进由
- * 调用方写回锚点(anchor_step/anchor_oct)。 */
-int octave_lookup(Voice *v, const GroupState *g, int next_solm, int sym, int acc,
-                  char *step, int *alter, int *oct) {
+void shift_to_sym_extra(int sh, int *out_sym, int *out_extra) {
+    int sym = (sh > 0) ? 2 : (sh < 0 ? 1 : 0);
+    int extra = (sh > 1) ? (sh - 1) : ((sh < -1) ? (sh + 1) : 0);
+    if (out_sym) *out_sym = sym;
+    if (out_extra) *out_extra = extra;
+}
+
+int sym_extra_to_shift(int sym, int extra) {
+    int base = (sym == 2) ? 1 : (sym == 1 ? -1 : 0);
+    return base + extra;
+}
+
+/* 音区表主入口(带符号总移位 sh): next_solm 为简谱级数(可含 8);
+ * 8 完全等价于 1' —— 先将 8 的隐式上行八度记号并入 total_sh 再查 §11 表格,
+ * 避免前音为 4/5/6 (1 本就等价于 1') 时被查表后额外 +7 误抬为 1''! */
+int octave_lookup_shift(Voice *v, const GroupState *g, int next_solm, int sh, int acc,
+                        char *step, int *alter, int *oct) {
     int hint = 0;
     int d = next_solm;
-    while (d > 7) { d -= 7; hint++; }            /* 8 → 1 + 跨组提示(+7 步) */
+    while (d > 7) { d -= 7; hint++; }            /* 8 → 1 + 1 个隐式 ' */
+    int total_sh = sh + hint;
     if (!v->has_anchor) {
-        *oct = v->octave_base + hint;
+        int o = v->octave_base + total_sh;
+        if (o < 0) o = 0;
+        if (o > 9) o = 9;
+        *oct = o;
         degree_to_step(g, d, acc, step, alter);
         return 0;
     }
+    int eff_sym = 0, eff_extra = 0;
+    shift_to_sym_extra(total_sh, &eff_sym, &eff_extra);
     int prev_solm = solm_from_step(g, v->anchor_step);
     int prev_sci = 7 * v->anchor_oct + step_to_index(v->anchor_step);
     int N = ((d - prev_solm + 7) % 7) + 1;
-    int val = oct_deg_value(N, prev_solm, sym);
+    int val = oct_deg_value(N, prev_solm, eff_sym);
     int steps = (val > 0) ? (val - 1) : (val < 0) ? (val + 1) : 0;
-    pos_to_pitch(g, prev_sci + steps + 7 * hint, acc, step, alter, oct);
+    pos_to_pitch(g, prev_sci + steps + 7 * eff_extra, acc, step, alter, oct);
     return 0;
+}
+
+/* 兼容单记号入口(sym: 0=无 1='.' 2='*'/'') */
+int octave_lookup(Voice *v, const GroupState *g, int next_solm, int sym, int acc,
+                  char *step, int *alter, int *oct) {
+    return octave_lookup_shift(v, g, next_solm, sym_extra_to_shift(sym, 0), acc, step, alter, oct);
 }
 
 /* 绝对音(A-G 字母)八度消解:rule.md §4.3 回退——纯四度内连续、超出取
@@ -2294,12 +2319,13 @@ static int emit_paren_unit(const char *s, int len, int *pos_io,
             voice_push_mark(v, nt);
             v->anchor_step = st; v->anchor_oct = oct; v->has_anchor = 1;
         } else {
-            int sym = sh > 0 ? 2 : (sh < 0 ? 1 : 0);
-            octave_lookup(v, gs, dg, sym, al, &st, &alo, &oct);
+            int sym = 0, extra = 0;
+            shift_to_sym_extra(sh, &sym, &extra);
+            octave_lookup_shift(v, gs, dg, sh, al, &st, &alo, &oct);
             apply_mark_temp_acc(d, gs, call_deg_acc, call_let_acc, st, &alo);
             Note nt; memset(&nt, 0, sizeof(nt));
             nt.col = col; nt.dur = 1; nt.is_chord = is_chord;
-            nt.source_degree = dg; nt.src_sym = (char)sym; nt.src_acc = al;
+            nt.source_degree = dg; nt.src_sym = (char)sym; nt.extra_oct = extra; nt.src_acc = al;
             nt.step = st; nt.alter = alo; nt.octave = oct;
             voice_push_mark(v, nt);
             v->anchor_step = st; v->anchor_oct = oct; v->has_anchor = 1;
@@ -2381,13 +2407,14 @@ static int emit_unit(const char *unit, int len, const MarkDef *d, const Chord *c
                         v->anchor_step = st; v->anchor_oct = oct; v->has_anchor = 1;
                         continue;
                     }
-                    int sym = sh > 0 ? 2 : (sh < 0 ? 1 : 0);
-                    octave_lookup(v, gs, dg, sym, al, &st, &alo, &oct);
+                    int sym = 0, extra = 0;
+                    shift_to_sym_extra(sh, &sym, &extra);
+                    octave_lookup_shift(v, gs, dg, sh, al, &st, &alo, &oct);
                     apply_mark_temp_acc(d, gs, call_deg_acc, call_let_acc, st, &alo);
                     Note nt; memset(&nt, 0, sizeof(nt));
                     nt.col = col0 + consumed; nt.dur = 1; nt.is_chord = !first; first = 0;
                     nt.source_degree = dg;
-                    nt.src_sym = (char)sym; nt.src_acc = al;
+                    nt.src_sym = (char)sym; nt.extra_oct = extra; nt.src_acc = al;
                     nt.step = st; nt.alter = alo; nt.octave = oct;
                     voice_push_mark(v, nt);
                     v->anchor_step = st; v->anchor_oct = oct; v->has_anchor = 1;
@@ -2494,10 +2521,11 @@ static int emit_unit(const char *unit, int len, const MarkDef *d, const Chord *c
                         else oct += bsh[q2] + o8;
                         nt.src_sym = -1;
                     } else {
-                        int sym = bsh[q2] > 0 ? 2 : (bsh[q2] < 0 ? 1 : 0);
-                        octave_lookup(v, gs, bdg[q2], sym, bal[q2], &st, &alo, &oct);
+                        int sym = 0, extra = 0;
+                        shift_to_sym_extra(bsh[q2], &sym, &extra);
+                        octave_lookup_shift(v, gs, bdg[q2], bsh[q2], bal[q2], &st, &alo, &oct);
                         apply_mark_temp_acc(d, gs, call_deg_acc, call_let_acc, st, &alo);
-                        nt.src_sym = (char)sym; nt.src_acc = bal[q2];
+                        nt.src_sym = (char)sym; nt.extra_oct = extra; nt.src_acc = bal[q2];
                     }
                     nt.source_degree = bdg[q2];
                     nt.step = st; nt.alter = alo; nt.octave = oct;
@@ -2545,10 +2573,9 @@ static int emit_unit(const char *unit, int len, const MarkDef *d, const Chord *c
                 consumed++;
                 continue;
             }
-            int sym = sh > 0 ? 2 : (sh < 0 ? 1 : 0);
-            int extra = (sh > 1) ? (sh - 1) : ((sh < -1) ? (sh + 1) : 0);
-            octave_lookup(v, gs, dg, sym, al, &st, &alo, &oct);
-            oct += extra;
+            int sym = 0, extra = 0;
+            shift_to_sym_extra(sh, &sym, &extra);
+            octave_lookup_shift(v, gs, dg, sh, al, &st, &alo, &oct);
             apply_mark_temp_acc(d, gs, call_deg_acc, call_let_acc, st, &alo);
             Note nt; memset(&nt, 0, sizeof(nt));
             nt.col = col0 + consumed; nt.dur = 1;

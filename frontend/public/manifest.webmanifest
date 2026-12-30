@@ -34,7 +34,8 @@
     {
       "action": "/",
       "accept": {
-        "text/plain": [".tymp"]
+        "text/plain": [".tymp"],
+        "application/json": [".svp"]
       }
     }
   ]

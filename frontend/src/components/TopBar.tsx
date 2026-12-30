@@ -550,7 +550,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         <button className="btn btn-icon" onClick={() => setModal('new-score')} title="新建乐谱向导">
           <FilePlus2 size={15} />
         </button>
-        <button className="btn btn-icon" onClick={onPickImport} title="导入 MusicXML / MXL / MID / MSCZ">
+        <button className="btn btn-icon" onClick={onPickImport} title="导入 .tymp / .svp / MusicXML / MXL / MID / MSCZ">
           <Upload size={15} />
         </button>
         <button

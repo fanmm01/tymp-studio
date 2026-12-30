@@ -537,7 +537,7 @@ func (p *Pipeline) ExportToFileEx(ctx context.Context, tympText string, req Expo
 	}, nil
 }
 
-// ImportToTymp converts .musicxml / .mxl / .mid / .mscz / .mscx into .tymp text.
+// ImportToTymp converts .tymp / .txt / .svp / .musicxml / .mxl / .mid / .mscz / .mscx into .tymp text.
 func (p *Pipeline) ImportToTymp(ctx context.Context, srcPath string, parts string) (string, string, error) {
 	ext := strings.ToLower(filepath.Ext(srcPath))
 	if ext == ".tymp" || ext == ".txt" {
@@ -553,6 +553,15 @@ func (p *Pipeline) ImportToTymp(ctx context.Context, srcPath string, parts strin
 			return "", "", err
 		}
 		return txt, encNote, nil
+	}
+	if ext == ".svp" {
+		res, err := p.ImportSvpFile(srcPath, SvpImportOptions{
+			TrackIndices: ParsePartsOption(parts),
+		})
+		if err != nil {
+			return "", "", err
+		}
+		return res.TympText, res.Log, nil
 	}
 	tmpDir, err := os.MkdirTemp("", "tymp-imp-*")
 	if err != nil {

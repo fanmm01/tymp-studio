@@ -24,7 +24,7 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
-            <!-- Direct ".tymp" file-open association (file managers, WeChat, QQ, downloads) -->
+            <!-- Direct ".tymp" and ".svp" file-open association (file managers, WeChat, QQ, downloads) -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -36,6 +36,9 @@
                 <data android:pathPattern=".*\\.tymp" />
                 <data android:pathPattern=".*\\..*\\.tymp" />
                 <data android:pathPattern=".*\\..*\\..*\\.tymp" />
+                <data android:pathPattern=".*\\.svp" />
+                <data android:pathPattern=".*\\..*\\.svp" />
+                <data android:pathPattern=".*\\..*\\..*\\.svp" />
             </intent-filter>
 
             <intent-filter>

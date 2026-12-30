@@ -376,8 +376,12 @@ void   degree_to_step_oct(const GroupState *g, int degree, int alter,
 int    step_is_diatonic(int fifths, char step, int alter);
 int    resolve_octave(char prev_step, int prev_oct, char step, int *oct, int shift);
 int    resolve_letter_octave(char prev_step, int prev_oct, char step, int *oct);
-/* 音区表(rule_0_3.txt 第 11 节,唯一规范):next_solm 简谱级数(可含 8);
+/* 音区表(rule_0_3.txt 第 11 节,唯一规范):next_solm 简谱级数(可含 8, 严格等价于 1');
  * sym: 0=无 1='.' 2='*'/'';acc = 附加变音;返回落点 step/alter/oct */
+void   shift_to_sym_extra(int sh, int *out_sym, int *out_extra);
+int    sym_extra_to_shift(int sym, int extra);
+int    octave_lookup_shift(Voice *v, const GroupState *g, int next_solm, int sh, int acc,
+                           char *step, int *alter, int *oct);
 int    octave_lookup(Voice *v, const GroupState *g, int next_solm, int sym, int acc,
                      char *step, int *alter, int *oct);
 int    solm_from_step(const GroupState *g, char step);   /* 字母 → 调内唱名 1..7 */

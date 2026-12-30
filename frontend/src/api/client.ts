@@ -64,6 +64,9 @@ declare global {
           GetLocalConfig: () => Promise<DesktopConfig>;
           PickImportFile: () => Promise<string>;
           PickAndImportFile: (parts: string) => Promise<{ file: FileReadResult; log: string } | null>;
+          ImportLocalFilePath?: (absPath: string, parts: string) => Promise<{ file: FileReadResult; log: string } | null>;
+          InspectSvpLocal?: (absPath: string) => Promise<import('../import/svpToTymp').SvpInspectResult>;
+          ImportSvpLocal?: (absPath: string, optsJSON: string) => Promise<{ file: FileReadResult; log: string }>;
           PickWorkspaceDir: () => Promise<string>;
           PickOpenExternalTymp?: () => Promise<FileReadResult | null>;
           PickSaveAsExternalTymp?: (defaultName: string, content: string, metaJSON?: string) => Promise<FileReadResult | null>;
@@ -445,6 +448,33 @@ export const api = {
     activeBackend().exportDownload(srcPath, content, request, fallbackName),
 
   /** Native OS dialog import in Wails desktop mode. */
+  pickImportFileDesktop: async (): Promise<string> => {
+    const da = window.go?.main?.DesktopApp;
+    if (!da?.PickImportFile) return '';
+    return da.PickImportFile();
+  },
+
+  importLocalFileDesktop: async (absPath: string, parts = ''): Promise<{ file: FileReadResult; log: string } | null> => {
+    const da = window.go?.main?.DesktopApp;
+    if (!da?.ImportLocalFilePath) return null;
+    return da.ImportLocalFilePath(absPath, parts);
+  },
+
+  inspectSvpDesktop: async (absPath: string): Promise<import('../import/svpToTymp').SvpInspectResult> => {
+    const da = window.go?.main?.DesktopApp;
+    if (!da?.InspectSvpLocal) throw new Error('当前桌面宿主不支持 .svp 工程预检');
+    return da.InspectSvpLocal(absPath);
+  },
+
+  importSvpDesktop: async (
+    absPath: string,
+    opts: import('../import/svpToTymp').SvpImportOptions
+  ): Promise<{ file: FileReadResult; log: string }> => {
+    const da = window.go?.main?.DesktopApp;
+    if (!da?.ImportSvpLocal) throw new Error('当前桌面宿主不支持 .svp 导入');
+    return da.ImportSvpLocal(absPath, JSON.stringify(opts ?? {}));
+  },
+
   pickAndImportDesktop: async (parts = ''): Promise<{ file: FileReadResult; log: string } | null> => {
     const da = window.go?.main?.DesktopApp;
     if (!da?.PickAndImportFile) return null;
@@ -458,7 +488,12 @@ export const api = {
     return da.PickWorkspaceDir();
   },
 
-  importUpload: (file: File, targetPath = '', parts = '') => activeBackend().importUpload(file, targetPath, parts),
+  importUpload: (
+    file: File,
+    targetPath = '',
+    parts = '',
+    svpOptions?: import('../import/svpToTymp').SvpImportOptions
+  ) => activeBackend().importUpload(file, targetPath, parts, svpOptions),
 
   sv2Instances: () => activeBackend().sv2Instances(),
   sv2SetBridgeDir: (dir: string) => activeBackend().sv2SetBridgeDir ? activeBackend().sv2SetBridgeDir!(dir) : Promise.reject(new Error('仅桌面端支持设置 SV2 桥梁目录')),

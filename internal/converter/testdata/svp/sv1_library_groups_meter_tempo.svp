@@ -1,0 +1,75 @@
+{
+  "version": 132,
+  "time": {
+    "meter": [
+      { "index": 0, "numerator": 4, "denominator": 4 },
+      { "index": 1, "numerator": 6, "denominator": 8 },
+      { "index": 2, "numerator": 3, "denominator": 4 }
+    ],
+    "tempo": [
+      { "position": 0, "bpm": 120.0 },
+      { "position": 705600000, "bpm": 120.2 },
+      { "position": 2822400000, "bpm": 138.0 },
+      { "position": 4939200000, "bpm": 108.5 }
+    ]
+  },
+  "library": [
+    {
+      "uuid": "lib-chorus-motif",
+      "name": "ChorusMotif",
+      "notes": [
+        { "onset": 0, "duration": 705600000, "pitch": 67, "lyrics": "风", "phonemes": "" },
+        { "onset": 705600000, "duration": 705600000, "pitch": 69, "lyrics": "吹", "phonemes": "" },
+        { "onset": 1411200000, "duration": 705600000, "pitch": 71, "lyrics": "过", "phonemes": "" },
+        { "onset": 2116800000, "duration": 705600000, "pitch": 74, "lyrics": "被裁掉", "phonemes": "" }
+      ]
+    }
+  ],
+  "tracks": [
+    {
+      "name": "Vocal SV1",
+      "dispOrder": 0,
+      "mainGroup": {
+        "uuid": "sv1-main",
+        "name": "main",
+        "notes": [
+          { "onset": 0, "duration": 705600000, "pitch": 67, "lyrics": "春", "phonemes": "" },
+          { "onset": 705600000, "duration": 705600000, "pitch": 71, "lyrics": "天", "phonemes": "" },
+          { "onset": 1411200000, "duration": 705600000, "pitch": 74, "lyrics": "来", "phonemes": "" },
+          { "onset": 2116800000, "duration": 705600000, "pitch": 78, "lyrics": "了", "phonemes": "" }
+        ]
+      },
+      "mainRef": {
+        "groupID": "sv1-main",
+        "blickAbsoluteBegin": 0,
+        "blickAbsoluteEnd": -1,
+        "blickOffset": 0,
+        "pitchOffset": 0,
+        "isInstrumental": false
+      },
+      "groups": [
+        {
+          "groupID": "lib-chorus-motif",
+          "blickAbsoluteBegin": 2822400000,
+          "blickAbsoluteEnd": 4939200000,
+          "blickOffset": 2822400000,
+          "pitchOffset": 0,
+          "mute": false,
+          "isInstrumental": false
+        },
+        {
+          "groupID": "lib-chorus-motif",
+          "blickAbsoluteBegin": 4939200000,
+          "blickAbsoluteEnd": 7056000000,
+          "blickOffset": 4939200000,
+          "pitchOffset": 12,
+          "mute": false,
+          "isInstrumental": false
+        }
+      ]
+    }
+  ],
+  "renderConfig": {
+    "filename": "SV1分块变拍测试"
+  }
+}

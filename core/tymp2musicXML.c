@@ -901,7 +901,7 @@ static void emit_eq_unit(Voice *v, const GroupState *gs, const char *body,
          * 成员时值 = 组 tick 均分(二级差分组),D 放大后仍精确。 */
         int dbl = (lo + 1 <= hi && body[lo + 1] == '%');
         (void)subdiv;
-        int digits[8], als[8], syms[8]; int nd = 0;
+        int digits[8], als[8], shifts[8]; int nd = 0;
         for (int k = lo + (dbl ? 2 : 1); k <= hi && nd < 8; ) {
             if (body[k] >= '1' && body[k] <= '8') {
                 digits[nd] = body[k] - '0';
@@ -917,7 +917,7 @@ static void emit_eq_unit(Voice *v, const GroupState *gs, const char *body,
                     else if (body[k] == '.') sh--;
                     k++;
                 }
-                syms[nd] = sh > 0 ? 2 : (sh < 0 ? 1 : 0);
+                shifts[nd] = sh;
                 nd++;
             } else {
                 k++;
@@ -930,8 +930,10 @@ static void emit_eq_unit(Voice *v, const GroupState *gs, const char *body,
             int den_eff = den * nd;
             int dt_base = tick / nd, dt_rem = tick % nd;
             for (int q = 0; q < nd; q++) {
+                int sym = 0, extra = 0;
+                shift_to_sym_extra(shifts[q], &sym, &extra);
                 char st; int alo; int oct;
-                octave_lookup(v, gs, digits[q], syms[q], als[q], &st, &alo, &oct);
+                octave_lookup_shift(v, gs, digits[q], shifts[q], als[q], &st, &alo, &oct);
                 Note nt; memset(&nt, 0, sizeof(nt));
                 nt.col = col; nt.dur = (q == 0) ? dcols : 1;
                 nt.dur_tick = dt_base + (q < dt_rem ? 1 : 0);
@@ -942,7 +944,7 @@ static void emit_eq_unit(Voice *v, const GroupState *gs, const char *body,
                 nt.type_cols = tcols;
                 nt.pct = 1;
                 nt.source_degree = digits[q];
-                nt.src_sym = (char)syms[q]; nt.src_acc = als[q];
+                nt.src_sym = (char)sym; nt.extra_oct = extra; nt.src_acc = als[q];
                 nt.step = st; nt.alter = alo; nt.octave = oct;
                 voice_push(v, nt);
                 v->anchor_step = st; v->anchor_oct = oct; v->has_anchor = 1;
@@ -996,16 +998,17 @@ static void emit_eq_unit(Voice *v, const GroupState *gs, const char *body,
             else if (t == '*' || t == '\'') sh++;
             else if (t == '.') sh--;
         }
-        int sym = sh > 0 ? 2 : (sh < 0 ? 1 : 0);
-        char st; int alo; int oct;
-        octave_lookup(v, gs, dg, sym, al, &st, &alo, &oct);
-        Note nt; memset(&nt, 0, sizeof(nt));
-        nt.col = col; nt.dur = dcols;
-        nt.dur_tick = tick; nt.type_cols = tcols;
-        nt.dur_num = num; nt.dur_den = den;
-        nt.grp_id = gid; nt.grp_ord = ord;
-        nt.source_degree = dg;
-        nt.src_sym = (char)sym; nt.src_acc = al;
+                int sym = 0, extra = 0;
+                shift_to_sym_extra(sh, &sym, &extra);
+                char st; int alo; int oct;
+                octave_lookup_shift(v, gs, dg, sh, al, &st, &alo, &oct);
+                Note nt; memset(&nt, 0, sizeof(nt));
+                nt.col = col; nt.dur = dcols;
+                nt.dur_tick = tick; nt.type_cols = tcols;
+                nt.dur_num = num; nt.dur_den = den;
+                nt.grp_id = gid; nt.grp_ord = ord;
+                nt.source_degree = dg;
+                nt.src_sym = (char)sym; nt.extra_oct = extra; nt.src_acc = al;
         nt.step = st; nt.alter = alo; nt.octave = oct;
         voice_push(v, nt);
         v->anchor_step = st; v->anchor_oct = oct; v->has_anchor = 1;
@@ -1525,12 +1528,11 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                             else if (*p == '*' || *p == '\'') sh++; else if (*p == '.') sh--;
                             p++;
                         }
-                        int sym = sh > 0 ? 2 : (sh < 0 ? 1 : 0);
-                        int extra = (sh > 1) ? (sh - 1) : ((sh < -1) ? (sh + 1) : 0);
+                        int sym = 0, extra = 0;
+                        shift_to_sym_extra(sh, &sym, &extra);
                         int fa = cf ? 0 : v->fixed_alter[dg == 8 ? 1 : dg];
                         char st; int alo; int oct;
-                        octave_lookup(v, gs, dg, sym, al + fa, &st, &alo, &oct);
-                        oct += extra;
+                        octave_lookup_shift(v, gs, dg, sh, al + fa, &st, &alo, &oct);
                         Note nt; memset(&nt, 0, sizeof(nt));
                         nt.col = it->col; nt.dur = note_span; nt.is_chord = !first; first = 0;
                         nt.source_degree = dg;
@@ -1661,12 +1663,11 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                                     else if (*p == '*' || *p == '\'') sh++; else if (*p == '.') sh--;
                                     p++;
                                 }
-                                int sym = sh > 0 ? 2 : (sh < 0 ? 1 : 0);
-                                int extra = (sh > 1) ? (sh - 1) : ((sh < -1) ? (sh + 1) : 0);
+                                int sym = 0, extra = 0;
+                                shift_to_sym_extra(sh, &sym, &extra);
                                 int fa = cf ? 0 : v->fixed_alter[dg == 8 ? 1 : dg];
                                 char st; int alo; int oct;
-                                octave_lookup(v, gs, dg, sym, al + fa, &st, &alo, &oct);
-                                oct += extra;
+                                octave_lookup_shift(v, gs, dg, sh, al + fa, &st, &alo, &oct);
                                 Note nt; memset(&nt, 0, sizeof(nt));
                                 nt.col = c0; nt.dur = 1; nt.is_chord = !first_c; first_c = 0;
                                 nt.source_degree = dg; nt.src_sym = (char)sym; nt.extra_oct = extra;
@@ -1692,12 +1693,11 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                         v->anchor_step = st; v->anchor_oct = oct; v->has_anchor = 1;
                     } else {
                         int dg = nx->degree;
-                        int fa = (!nx->clear_fixed && dg >= 1 && dg <= 7) ? v->fixed_alter[dg] : 0;
-                        int sym = nx->shift > 0 ? 2 : (nx->shift < 0 ? 1 : 0);
-                        int extra = (nx->shift > 1) ? (nx->shift - 1) : ((nx->shift < -1) ? (nx->shift + 1) : 0);
+                        int fa = (!nx->clear_fixed && dg >= 1 && dg <= 8) ? v->fixed_alter[dg == 8 ? 1 : dg] : 0;
+                        int sym = 0, extra = 0;
+                        shift_to_sym_extra(nx->shift, &sym, &extra);
                         char st; int alo; int oct;
-                        octave_lookup(v, gs, dg, sym, nx->alter + fa, &st, &alo, &oct);
-                        oct += extra;
+                        octave_lookup_shift(v, gs, dg, nx->shift, nx->alter + fa, &st, &alo, &oct);
                         Note nt; memset(&nt, 0, sizeof(nt));
                         nt.col = c0; nt.dur = 1;
                         nt.source_degree = dg;
@@ -1835,12 +1835,11 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                                     else if (*p == '*' || *p == '\'') sh++; else if (*p == '.') sh--;
                                     p++;
                                 }
-                                int sym = sh > 0 ? 2 : (sh < 0 ? 1 : 0);
-                                int extra = (sh > 1) ? (sh - 1) : ((sh < -1) ? (sh + 1) : 0);
+                                int sym = 0, extra = 0;
+                                shift_to_sym_extra(sh, &sym, &extra);
                                 int fa = cf ? 0 : v->fixed_alter[dg == 8 ? 1 : dg];
                                 char st; int alo; int oct;
-                                octave_lookup(v, gs, dg, sym, al + fa, &st, &alo, &oct);
-                                oct += extra;
+                                octave_lookup_shift(v, gs, dg, sh, al + fa, &st, &alo, &oct);
                                 Note nt; memset(&nt, 0, sizeof(nt));
                                 nt.col = it->col; nt.dur = cols; nt.is_chord = !first_c; first_c = 0;
                                 nt.source_degree = dg; nt.src_sym = (char)sym; nt.extra_oct = extra;
@@ -1865,12 +1864,11 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                             else if (*p == '*' || *p == '\'') sh++; else if (*p == '.') sh--;
                             p++;
                         }
-                        int sym = sh > 0 ? 2 : (sh < 0 ? 1 : 0);
-                        int extra = (sh > 1) ? (sh - 1) : ((sh < -1) ? (sh + 1) : 0);
+                        int sym = 0, extra = 0;
+                        shift_to_sym_extra(sh, &sym, &extra);
                         int fa = cf ? 0 : v->fixed_alter[dg == 8 ? 1 : dg];
                         char st; int alo; int oct;
-                        octave_lookup(v, gs, dg, sym, al + fa, &st, &alo, &oct);
-                        oct += extra;
+                        octave_lookup_shift(v, gs, dg, sh, al + fa, &st, &alo, &oct);
                         Note nt; memset(&nt, 0, sizeof(nt));
                         nt.col = it->col; nt.dur = cols;
                         nt.source_degree = dg; nt.src_sym = (char)sym; nt.extra_oct = extra;
@@ -1917,14 +1915,13 @@ static void row_to_voice(Ctx *ctx, const ItemList *items, Voice *v, int start_co
                     nt.step = st; nt.alter = 0;
                     nt.src_sym = -1;
                 } else {
-                    /* 音区表驱动:支持同向叠置 extra_oct 与固定变音快照 */
-                    int sym = it->shift > 0 ? 2 : (it->shift < 0 ? 1 : 0);
-                    int extra = (it->shift > 1) ? (it->shift - 1) : ((it->shift < -1) ? (it->shift + 1) : 0);
+                    /* 音区表驱动:支持同向叠置 extra_oct、8===1' 与固定变音快照 */
+                    int sym = 0, extra = 0;
+                    shift_to_sym_extra(it->shift, &sym, &extra);
                     if (it->shift > 0) g_up_cnt++;
                     else if (it->shift < 0) g_dn_cnt++;
-                    int fa = (!it->clear_fixed && dg >= 1 && dg <= 7) ? v->fixed_alter[dg] : 0;
-                    octave_lookup(v, gs, dg, sym, it->alter + fa, &st, &alo, &oct);
-                    oct += extra;
+                    int fa = (!it->clear_fixed && dg >= 1 && dg <= 8) ? v->fixed_alter[dg == 8 ? 1 : dg] : 0;
+                    octave_lookup_shift(v, gs, dg, it->shift, it->alter + fa, &st, &alo, &oct);
                     nt.step = st; nt.alter = alo;
                     nt.src_sym = (char)sym; nt.extra_oct = extra;
                     nt.src_acc = it->alter; nt.src_fixed_alter = fa;
@@ -2658,12 +2655,9 @@ static int dump_pick_degree(const Note *nt, Voice *sim, const GroupState *simg,
     *al = nt->alter - alo;
     *octm = nt->octave - octc;
     /* 新解析器语义:记号参与查表且锚点跟随最终音高——
-     * 模拟链须按记号(sym)与同向叠置 extra_oct 重查落点并以其推进 */
+     * 模拟链须按总移位 sh 重查落点并以其推进 */
     if (*octm != 0) {
-        int sym2 = *octm > 0 ? 2 : 1;
-        int ex2 = (*octm > 1) ? (*octm - 1) : ((*octm < -1) ? (*octm + 1) : 0);
-        octave_lookup(&tv, simg, d, sym2, 0, &st, &alo, &oct);
-        oct += ex2;
+        octave_lookup_shift(&tv, simg, d, *octm, 0, &st, &alo, &oct);
     }
     sim->anchor_step = st;
     sim->anchor_oct = oct;
@@ -2865,15 +2859,12 @@ static void resolve_note_graces(const GroupState *gs, Note *nt) {
             resolve_letter_octave(tmpv.anchor_step, tmpv.anchor_oct, st, &oct);
             oct += gn->oct_delta;
         } else {
-            int sym = gn->oct_delta > 0 ? 2 : (gn->oct_delta < 0 ? 1 : 0);
-            int extra = (gn->oct_delta > 1) ? (gn->oct_delta - 1) : ((gn->oct_delta < -1) ? (gn->oct_delta + 1) : 0);
             int acc = gn->is_natural ? 0 : gn->acc_mode;
-            octave_lookup(&tmpv, gs, gn->degree, sym, acc, &st, &alo, &oct);
+            octave_lookup_shift(&tmpv, gs, gn->degree, gn->oct_delta, acc, &st, &alo, &oct);
             if (gn->is_natural) {
                 /* 显式 ~ 还原至当前调式自然音 */
                 degree_to_step_oct(gs, gn->degree, 0, &st, &alo, NULL);
             }
-            oct += extra;
         }
         if (oct < 0) oct = 0;
         if (oct > 9) oct = 9;
@@ -2959,9 +2950,9 @@ static void rechain_voice(Ctx *ctx, Voice *v, int from) {
             continue;
         }
         int dg = nt->source_degree;
+        int sh = sym_extra_to_shift(nt->src_sym, nt->extra_oct);
         char st; int alo, oct;
-        octave_lookup(v, gs, dg, nt->src_sym, nt->src_acc + nt->src_fixed_alter, &st, &alo, &oct);
-        oct += nt->extra_oct;
+        octave_lookup_shift(v, gs, dg, sh, nt->src_acc + nt->src_fixed_alter, &st, &alo, &oct);
         if (oct < 0) oct = 0;
         if (oct > 9) oct = 9;
         nt->step = st; nt->alter = alo; nt->octave = oct;
@@ -3228,7 +3219,11 @@ static void apply_segment(Ctx *ctx, Voice *v, const char *text, int base_col) {
             for (int k = 0; k < v->n; k++) {
                 if (v->notes[k].is_rest || v->notes[k].col < base_col) continue;
                 int hint = (v->notes[k].source_degree > 7) ? 1 : 0;
-                v->notes[k].octave = new_oct + hint;
+                int sh = (v->notes[k].src_sym >= 0) ? sym_extra_to_shift(v->notes[k].src_sym, v->notes[k].extra_oct) : 0;
+                int o = new_oct + sh + hint;
+                if (o < 0) o = 0;
+                if (o > 9) o = 9;
+                v->notes[k].octave = o;
                 v->notes[k].src_oct_base = new_oct;
                 rechain_voice(ctx, v, k);
                 break;
@@ -3253,7 +3248,12 @@ static void apply_segment(Ctx *ctx, Voice *v, const char *text, int base_col) {
             if (it->degree == (int)'>' && it->alter >= 1 && it->alter <= 9) {
                 for (int q = 0; q < v->n; q++) {
                     if (v->notes[q].is_rest || v->notes[q].col < it->col) continue;
-                    v->notes[q].octave = it->alter + (v->notes[q].source_degree > 7 ? 1 : 0);
+                    int hint = (v->notes[q].source_degree > 7) ? 1 : 0;
+                    int sh = (v->notes[q].src_sym >= 0) ? sym_extra_to_shift(v->notes[q].src_sym, v->notes[q].extra_oct) : 0;
+                    int o = it->alter + sh + hint;
+                    if (o < 0) o = 0;
+                    if (o > 9) o = 9;
+                    v->notes[q].octave = o;
                     v->notes[q].src_oct_base = it->alter;
                     rechain_voice(ctx, v, q);
                     break;

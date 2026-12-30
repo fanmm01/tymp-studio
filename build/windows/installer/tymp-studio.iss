@@ -7,10 +7,10 @@
 ;   - Preserves user workspaces, settings, downloaded SVS voicebanks & ONNX models across upgrade/uninstall
 
 #ifndef AppVersion
-  #define AppVersion "1.7.2"
+  #define AppVersion "1.7.3"
 #endif
 #ifndef AppNumericVersion
-  #define AppNumericVersion "1.7.2.0"
+  #define AppNumericVersion "1.7.3.0"
 #endif
 #ifndef RepoRoot
   #define RepoRoot "..\..\.."

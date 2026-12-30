@@ -692,12 +692,12 @@ function shiftVoiceWrittenNotes(
   const visitedCols = new Set<number>();
 
   for (const n of sortedNotes) {
-    if (n.isRest || n.midi <= 0 || n.degree < 1 || n.degree > 7) continue;
+    if (n.isRest || n.midi <= 0 || n.degree < 1 || n.degree > 8) continue;
     const sc = noteSourceCol(n);
     if (sc < 0 || visitedCols.has(sc)) continue;
 
     const existingCh = sc < voiceEntry.chars.length ? voiceEntry.chars[sc] : '';
-    const isDirectDigit = existingCh >= '1' && existingCh <= '7' && !isInsidePipeSpan(ast, voice.line, sc);
+    const isDirectDigit = existingCh >= '1' && existingCh <= '8' && !isInsidePipeSpan(ast, voice.line, sc);
     const inRange = sc >= minCol && sc <= maxCol;
 
     if (!inRange) {
@@ -708,7 +708,9 @@ function shiftVoiceWrittenNotes(
         const fifths = activeFifthsAtCol(ast, voice.workIdx, n.col);
         const existingDelta = n.alter - keyRootAlter(fifths, n.step);
         clearNoteMarksAt(sc);
-        const octSyms = solveTympOctaveSyms(n.degree, n.octave, fifths, voice.octaveBase || 4, anchor);
+        if (existingCh === '8') setCharAt(voiceEntry.chars, sc, '1');
+        const effDeg = n.degree === 8 ? 1 : n.degree;
+        const octSyms = solveTympOctaveSyms(effDeg, n.octave, fifths, voice.octaveBase || 4, anchor);
         for (const sym of octSyms) placeSymbol(sc, sym, false);
         if (existingDelta > 0) {
           for (let i = 0; i < Math.min(2, existingDelta); i++) placeSymbol(sc, '+', true);

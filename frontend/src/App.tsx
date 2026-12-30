@@ -1,5 +1,5 @@
 import { describeKey, isPlayKey } from './editor/gridKeys';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   ArrowUpDown,
   Check,
@@ -53,7 +53,17 @@ import {
   syncNativeStatusBar,
 } from './platform/mobileBridge';
 import { CrashRecoveryPanel } from './components/CrashRecoveryPanel';
+import { inspectSvpBytes, type SvpImportOptions, type SvpInspectResult } from './import/svpToTymp';
 import { shouldAutoCheckNow } from './platform/appUpdater';
+
+const LazySvpImportModal = lazy(() => import('./components/modals/SvpImportModal'));
+
+interface PendingSvpImport {
+  source: 'desktop' | 'file';
+  absPath?: string;
+  file?: File;
+  inspect: SvpInspectResult;
+}
 import { getPresetMeta, subscribeSystemColorScheme } from './themes/themeCatalog';
 import { useStudioStore } from './store/studioStore';
 
@@ -348,6 +358,8 @@ const StudioInner: React.FC = () => {
   const requestGridFocus = useStudioStore((s) => s.requestGridFocus);
 
   const importInputRef = useRef<HTMLInputElement>(null);
+  const [pendingSvpImport, setPendingSvpImport] = useState<PendingSvpImport | null>(null);
+  const [svpImporting, setSvpImporting] = useState(false);
 
   const {
     sizes: panelSizes,
@@ -446,7 +458,7 @@ const StudioInner: React.FC = () => {
     return () => window.removeEventListener('tymp:sw-update', onSw);
   }, [showToast]);
 
-  // Handle "Open With" (.tymp / .musicxml) from Android Intent / iOS Document / PWA launchQueue
+  // Handle "Open With" (.tymp / .svp / .musicxml) from Android Intent / iOS Document / PWA launchQueue
   useEffect(() => {
     if (!booted) return;
     return registerOpenWithHandler((name, bytes) => {
@@ -457,6 +469,11 @@ const StudioInner: React.FC = () => {
           const copy = new Uint8Array(bytes.byteLength);
           copy.set(bytes);
           const f = new File([copy], name);
+          if (name.toLowerCase().endsWith('.svp')) {
+            const inspect = inspectSvpBytes(copy, name);
+            setPendingSvpImport({ source: 'file', file: f, inspect });
+            return;
+          }
           await flushPendingMeta();
           const res = await api.importUpload(f);
           await refreshFiles();
@@ -615,6 +632,28 @@ const StudioInner: React.FC = () => {
   const handlePickImport = async () => {
     const proceed = await guardUnsavedChanges('导入乐谱');
     if (!proceed) return;
+    if (isWailsDesktop() && window.go?.main?.DesktopApp?.PickImportFile && window.go?.main?.DesktopApp?.InspectSvpLocal) {
+      try {
+        const picked = await api.pickImportFileDesktop();
+        if (!picked) return; // cancelled
+        if (picked.toLowerCase().endsWith('.svp')) {
+          const inspect = await api.inspectSvpDesktop(picked);
+          setPendingSvpImport({ source: 'desktop', absPath: picked, inspect });
+          return;
+        }
+        const res = window.go.main.DesktopApp.ImportLocalFilePath
+          ? await api.importLocalFileDesktop(picked, '')
+          : await api.pickAndImportDesktop('');
+        if (!res || !res.file) return;
+        await flushPendingMeta();
+        await refreshFiles();
+        loadOpenedResult(res.file);
+        showToast(res.log || `导入成功: ${res.file.path}（${res.file.content.length} 字符）`, 'success');
+      } catch (ex) {
+        showToast(`导入失败: ${ex instanceof Error ? ex.message : String(ex)}`, 'danger');
+      }
+      return;
+    }
     if (isWailsDesktop() && window.go?.main?.DesktopApp?.PickAndImportFile) {
       try {
         const res = await api.pickAndImportDesktop('');
@@ -622,13 +661,39 @@ const StudioInner: React.FC = () => {
         await flushPendingMeta();
         await refreshFiles();
         loadOpenedResult(res.file);
-        showToast(`导入成功: ${res.file.path}（${res.file.content.length} 字符）`, 'success');
+        showToast(res.log || `导入成功: ${res.file.path}（${res.file.content.length} 字符）`, 'success');
       } catch (ex) {
         showToast(`导入失败: ${ex instanceof Error ? ex.message : String(ex)}`, 'danger');
       }
       return;
     }
     importInputRef.current?.click();
+  };
+
+  const handleConfirmSvpImport = async (opts: SvpImportOptions) => {
+    const pending = pendingSvpImport;
+    if (!pending) return;
+    setSvpImporting(true);
+    try {
+      await flushPendingMeta();
+      const res =
+        pending.source === 'desktop' && pending.absPath
+          ? await api.importSvpDesktop(pending.absPath, opts)
+          : pending.file
+          ? await api.importUpload(pending.file, opts.targetPath ?? '', '', opts)
+          : null;
+      if (!res || !res.file) {
+        throw new Error('未返回有效的导入结果');
+      }
+      setPendingSvpImport(null);
+      await refreshFiles();
+      loadOpenedResult(res.file);
+      showToast(res.log || `导入成功: ${res.file.path}`, 'success');
+    } catch (ex) {
+      showToast(`导入 .svp 失败: ${ex instanceof Error ? ex.message : String(ex)}`, 'danger');
+    } finally {
+      setSvpImporting(false);
+    }
   };
 
   if (!booted) {
@@ -687,7 +752,7 @@ const StudioInner: React.FC = () => {
       <input
         ref={importInputRef}
         type="file"
-        accept=".tymp,.txt,.musicxml,.xml,.mxl,.mid,.midi,.mscz,.mscx"
+        accept=".tymp,.txt,.svp,.musicxml,.xml,.mxl,.mid,.midi,.mscz,.mscx"
         style={{ display: 'none' }}
         onChange={async (e) => {
           const f = e.target.files?.[0];
@@ -696,12 +761,18 @@ const StudioInner: React.FC = () => {
           try {
             const ok = await guardUnsavedChanges(`导入文件 ${f.name}`);
             if (!ok) return;
+            if (f.name.toLowerCase().endsWith('.svp')) {
+              const bytes = new Uint8Array(await f.arrayBuffer());
+              const inspect = inspectSvpBytes(bytes, f.name);
+              setPendingSvpImport({ source: 'file', file: f, inspect });
+              return;
+            }
             showToast(`正在导入 ${f.name}…`, 'info');
             await flushPendingMeta();
             const res = await api.importUpload(f);
             await refreshFiles();
             loadOpenedResult(res.file);
-            showToast(`导入成功: ${res.file.path}（${res.file.content.length} 字符）`, 'success');
+            showToast(res.log || `导入成功: ${res.file.path}（${res.file.content.length} 字符）`, 'success');
           } catch (ex) {
             showToast(`导入失败: ${ex instanceof Error ? ex.message : String(ex)}`, 'danger');
           }
@@ -1068,7 +1139,20 @@ const StudioInner: React.FC = () => {
         </div>
       </footer>
 
-      <StudioModals />
+      <StudioModals onPickImport={() => void handlePickImport()} />
+
+      {pendingSvpImport && (
+        <Suspense fallback={null}>
+          <LazySvpImportModal
+            inspect={pendingSvpImport.inspect}
+            busy={svpImporting}
+            onCancel={() => {
+              if (!svpImporting) setPendingSvpImport(null);
+            }}
+            onConfirm={(opts) => void handleConfirmSvpImport(opts)}
+          />
+        </Suspense>
+      )}
 
       {toast && (
         <div

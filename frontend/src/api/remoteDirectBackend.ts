@@ -581,7 +581,12 @@ export class RemoteDirectBackend implements StudioBackend {
     return exportNativeFile(dlName, bytes, ctype);
   }
 
-  public async importUpload(file: File, targetPath = '', parts = '') {
+  public async importUpload(
+    file: File,
+    targetPath = '',
+    parts = '',
+    svpOptions?: import('../import/svpToTymp').SvpImportOptions
+  ) {
     const buf = await file.arrayBuffer();
     if (buf.byteLength === 0) {
       throw new Error(`文件 "${file.name}" 为空（0 字节），已拒绝导入`);
@@ -591,7 +596,9 @@ export class RemoteDirectBackend implements StudioBackend {
       'X-Filename': encodeURIComponent(file.name),
     };
     if (parts) headers['X-Parts'] = parts;
-    if (targetPath) headers['X-Target-Path'] = encodeURIComponent(targetPath);
+    const effectiveTarget = targetPath || svpOptions?.targetPath || '';
+    if (effectiveTarget) headers['X-Target-Path'] = encodeURIComponent(effectiveTarget);
+    if (svpOptions) headers['X-Svp-Options'] = encodeURIComponent(JSON.stringify(svpOptions));
 
     const res = await this.rawFetch('/api/v1/import', {
       method: 'POST',

@@ -639,7 +639,7 @@ func (s *HTTPServer) registerFileRoutes() {
 		}
 		defer os.RemoveAll(tmpDir)
 
-		var rawName, parts, targetRel string
+		var rawName, parts, targetRel, svpOptsRaw string
 		var upPath string
 		var copied int64
 
@@ -697,6 +697,7 @@ func (s *HTTPServer) registerFileRoutes() {
 			rawName = filepath.Base(hdr.Filename)
 			parts = r.FormValue("parts")
 			targetRel = r.FormValue("targetPath")
+			svpOptsRaw = r.FormValue("svpOptions")
 			upPath = filepath.Join(tmpDir, rawName)
 			var status int
 			copied, status, err = copyBounded(upPath, f)
@@ -717,6 +718,13 @@ func (s *HTTPServer) registerFileRoutes() {
 			if dec, err := url.QueryUnescape(r.Header.Get("X-Target-Path")); err == nil {
 				targetRel = dec
 			}
+			if rawHdr := r.Header.Get("X-Svp-Options"); rawHdr != "" {
+				if dec, err := url.QueryUnescape(rawHdr); err == nil {
+					svpOptsRaw = dec
+				} else {
+					svpOptsRaw = rawHdr
+				}
+			}
 			upPath = filepath.Join(tmpDir, rawName)
 			var status int
 			copied, status, err = copyBounded(upPath, r.Body)
@@ -733,7 +741,23 @@ func (s *HTTPServer) registerFileRoutes() {
 
 		ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 		defer cancel()
-		imp, err := usvc.ImportLocalFile(ctx, upPath, targetRel, parts)
+		var imp *app.ImportResult
+		if strings.EqualFold(filepath.Ext(upPath), ".svp") && strings.TrimSpace(svpOptsRaw) != "" {
+			var svpOpts converter.SvpImportOptions
+			if err := json.Unmarshal([]byte(svpOptsRaw), &svpOpts); err != nil {
+				writeErr(w, 400, fmt.Errorf("解析 SVP 导入选项失败: %w", err))
+				return
+			}
+			if strings.TrimSpace(svpOpts.TargetPath) == "" && strings.TrimSpace(targetRel) != "" {
+				svpOpts.TargetPath = targetRel
+			}
+			if len(svpOpts.TrackIndices) == 0 && strings.TrimSpace(parts) != "" {
+				svpOpts.TrackIndices = converter.ParsePartsOption(parts)
+			}
+			imp, err = usvc.ImportSvpLocal(ctx, upPath, svpOpts)
+		} else {
+			imp, err = usvc.ImportLocalFile(ctx, upPath, targetRel, parts)
+		}
 		if err != nil {
 			writeErr(w, 500, err)
 			return

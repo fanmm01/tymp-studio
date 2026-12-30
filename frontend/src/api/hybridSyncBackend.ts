@@ -1056,7 +1056,12 @@ export class HybridSyncBackend implements StudioBackend {
     }
   }
 
-  public async importUpload(file: File, targetPath = '', parts = '') {
+  public async importUpload(
+    file: File,
+    targetPath = '',
+    parts = '',
+    svpOptions?: import('../import/svpToTymp').SvpImportOptions
+  ) {
     const ctx = await this.pinContext();
     const low = file.name.toLowerCase();
     if (low.endsWith('.mid') || low.endsWith('.midi') || low.endsWith('.mscz') || low.endsWith('.mscx')) {
@@ -1076,7 +1081,9 @@ export class HybridSyncBackend implements StudioBackend {
       );
       return r;
     }
-    const r = await this.local.importUpload(file, targetPath, parts, ctx.scopeKey);
+    const r = svpOptions
+      ? await this.local.importUpload(file, targetPath, parts, ctx.scopeKey, svpOptions)
+      : await this.local.importUpload(file, targetPath, parts, ctx.scopeKey);
     await this.saveFileWithContext(ctx, r.file.path, r.file.content, 'import', { createOnly: true }).catch(() => {});
     return r;
   }

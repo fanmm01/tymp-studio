@@ -1,0 +1,88 @@
+{
+  "version": 196,
+  "uuid": "00000000-0000-4000-8000-000000000001",
+  "time": {
+    "meter": [
+      { "index": 0, "numerator": 4, "denominator": 4 }
+    ],
+    "tempo": [
+      { "position": 0, "bpm": 96.0 }
+    ]
+  },
+  "library": [],
+  "tracks": [
+    {
+      "name": "伴奏音频 Backing",
+      "dispOrder": 0,
+      "mixer": { "gainDecibel": -3.0, "pan": 0.0, "mute": false, "solo": false },
+      "mainGroup": { "name": "main", "uuid": "audio-grp-1", "notes": [] },
+      "mainRef": {
+        "groupID": "audio-grp-1",
+        "blickAbsoluteBegin": 0,
+        "blickAbsoluteEnd": -1,
+        "blickOffset": 0,
+        "pitchOffset": 0,
+        "isInstrumental": true,
+        "audio": { "filename": "backing.wav" }
+      },
+      "groups": []
+    },
+    {
+      "name": "主唱 Lead",
+      "dispOrder": 1,
+      "mixer": { "gainDecibel": -1.5, "pan": 0.0, "mute": false, "solo": false },
+      "mainGroup": {
+        "name": "main",
+        "uuid": "lead-grp-1",
+        "musicalScale": { "type": "Major", "root": "Ab" },
+        "notes": [
+          { "onset": 0, "duration": 176400000, "pitch": 60, "lyrics": "br", "phonemes": "", "attributes": { "muted": false } },
+          { "onset": 176400000, "duration": 529200000, "pitch": 68, "lyrics": "夜", "phonemes": "", "attributes": { "muted": false } },
+          { "onset": 705600000, "duration": 705600000, "pitch": 70, "lyrics": "褪", "phonemes": "t u i", "attributes": { "muted": false } },
+          { "onset": 1411200000, "duration": 705600000, "pitch": 72, "lyrics": "-", "phonemes": "", "attributes": { "muted": false } },
+          { "onset": 2116800000, "duration": 352800000, "pitch": 75, "lyrics": "雾", "phonemes": "", "attributes": { "muted": true } },
+          { "onset": 2469600000, "duration": 352800000, "pitch": 75, "lyrics": "光", "phonemes": "", "attributes": { "muted": false } },
+          { "onset": 2822400000, "duration": 705600000, "pitch": 80, "lyrics": "明", "phonemes": "", "attributes": { "muted": false } }
+        ]
+      },
+      "mainRef": {
+        "groupID": "lead-grp-1",
+        "blickAbsoluteBegin": 0,
+        "blickAbsoluteEnd": -1,
+        "blickOffset": 0,
+        "pitchOffset": 0,
+        "isInstrumental": false,
+        "database": { "name": "Qing Su", "language": "mandarin", "phoneset": "xsampa" }
+      },
+      "groups": []
+    },
+    {
+      "name": "和声上三度",
+      "dispOrder": 2,
+      "mixer": { "gainDecibel": -12.0, "pan": -0.3, "mute": false, "solo": false },
+      "mainGroup": {
+        "name": "main",
+        "uuid": "harm-grp-1",
+        "musicalScale": { "type": "Major", "root": "Ab" },
+        "notes": [
+          { "onset": 705600000, "duration": 705600000, "pitch": 73, "lyrics": "褪", "phonemes": "", "attributes": { "muted": false } },
+          { "onset": 1411200000, "duration": 705600000, "pitch": 75, "lyrics": "-", "phonemes": "", "attributes": { "muted": false } },
+          { "onset": 2822400000, "duration": 705600000, "pitch": 84, "lyrics": "明", "phonemes": "", "attributes": { "muted": false } }
+        ]
+      },
+      "mainRef": {
+        "groupID": "harm-grp-1",
+        "blickAbsoluteBegin": 0,
+        "blickAbsoluteEnd": -1,
+        "blickOffset": 0,
+        "pitchOffset": 0,
+        "isInstrumental": false,
+        "database": { "name": "Mo Chen", "language": "mandarin", "phoneset": "xsampa" }
+      },
+      "groups": []
+    }
+  ],
+  "renderConfig": {
+    "filename": "夜光测试曲"
+  }
+}

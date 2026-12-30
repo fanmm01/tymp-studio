@@ -428,6 +428,15 @@ Linux / macOS 用户可直接使用根目录 [`Makefile`](Makefile)：`make all`
 
 ## 版本更新日志（Changelog）
 
+### v1.7.3（2026-12-30）
+
+- **新增 Synthesizer V Studio 1 & 2（`.svp`）工程文件导入功能（三端离线/联网全支持）**：
+  - 实现 Go（[`internal/converter/svp2tymp.go`](internal/converter/svp2tymp.go)）与 TypeScript（[`frontend/src/import/svpToTymp.ts`](frontend/src/import/svpToTymp.ts)）双端同构 `.svp` 转换引擎（共享 3 套黄金夹具通过 100% 逐字节一致性与 `.tymp → .svp → .tymp` 真核心往返校验），无缝兼容桌面端 Wails、自托管 Web/PWA、混合模式及纯离线 Android 移动端。
+  - 自动剥离 UTF-8 BOM 及 Synthesizer V 保存时常见的文件尾随 `\x00` 字节；完整展开 `library[]` + `tracks[].groups[]`（含 `blickOffset` / `pitchOffset` 与 `[blickAbsoluteBegin, blickAbsoluteEnd)` 裁切）；自动识别并跳过 `isInstrumental` / 参考音频伴奏轨、跳过静音音符；精准还原中途多段变拍与变速（含同列连写与密集微幅抽稀）、Krumhansl 自动测调、1/2 拍三连音（`%` / `%%` 含 `_` 延音与 `0` 休止）、超两小节长持音自动拆音续唱（歌词 `-`）、四行标准人声槽位、`br`/`sil`/`sp`/`AP` 呼吸过滤以及自定义音素 `[p:...]` 无损往返。
+  - 新增懒加载 **`SvpImportModal`** 预览选轨弹窗（支持多轨勾选、一键「设为主旋律 LV」、工程声明调号与自动测调一键切换、24 大小调与量化/歌词偏好记忆）；接入桌面文件对话框、`Ctrl+K`、PWA `file_handlers` 及 Android `.svp` 外部打开方式（Windows 安装包不抢占系统 `.svp` 双击关联）。
+- **修复核心音区规则缺陷：唱名 `8` 严格完全等价于 `1'`**：
+  - 修复 `core/tympUtils.c` `octave_lookup` 原先在 §11 查表后再无条件追加 `+7` 步导致的严重跨组偏差——当紧邻前音为 `4`、`5` 或 `6`（`1` 本就与 `1'` 同落高音 `1`）时，`8` 不再错误抬升为 `1''`，现与 `1'` 完全等价；同步统一 `8'`（`=== 1''`）、`8.`（`=== 1`）、`8..`（`=== 1.`）、首音 `8`、机动行八度叠加、`rechain_voice`、`|@[1+]` 固定变音与前端移调/锚点查找，并重编 5 个原生 C99 核心与 `tymp-core.wasm`；Android `versionCode` 升级至 `22`。
+
 ### v1.7.2（2026-12-30）
 
 - **热修复：根治 Windows 安装到 `C:\Program Files\Tymp Studio` 后启动失败与安装后启动卡死**：

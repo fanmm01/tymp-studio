@@ -9,6 +9,7 @@ import { unzipSync, zipSync } from 'fflate';
 import { renderJianpuSVG } from '../export/jianpuSvg';
 import { buildSmfFromAst } from '../export/smfBuilder';
 import { APP_BUNDLE_VERSION } from '../platform/appUpdater';
+import { convertSvpBytesToTymp, parsePartsOption, type SvpImportOptions } from '../import/svpToTymp';
 import { exportNativeFile } from '../platform/mobileBridge';
 import { localWorkspace, normalizeRelPath } from '../storage/opfsStore';
 import { wasmCore } from '../workers/tympCoreClient';
@@ -509,7 +510,15 @@ export class LocalWasmBackend implements StudioBackend {
     return text;
   }
 
-  public async importUpload(file: File, targetPath = '', parts = '', scopeKey?: string) {
+  public async importUpload(
+    file: File,
+    targetPath = '',
+    parts = '',
+    scopeKeyOrOpts?: string | SvpImportOptions,
+    svpOptionsArg?: SvpImportOptions
+  ) {
+    const scopeKey = typeof scopeKeyOrOpts === 'string' ? scopeKeyOrOpts : undefined;
+    const svpOptions = typeof scopeKeyOrOpts === 'object' && scopeKeyOrOpts !== null ? scopeKeyOrOpts : svpOptionsArg;
     const buf = new Uint8Array(await file.arrayBuffer());
     if (buf.byteLength === 0) {
       throw new Error(`文件 "${file.name}" 为空（0 字节），已拒绝导入`);
@@ -521,6 +530,14 @@ export class LocalWasmBackend implements StudioBackend {
       const dec = decodeTextBuffer(buf);
       tympText = dec.text;
       log = dec.note;
+    } else if (low.endsWith('.svp')) {
+      const mergedOpts: SvpImportOptions = { ...(svpOptions ?? {}) };
+      if ((!mergedOpts.trackIndices || mergedOpts.trackIndices.length === 0) && parts.trim()) {
+        mergedOpts.trackIndices = parsePartsOption(parts);
+      }
+      const res = convertSvpBytesToTymp(buf, file.name, mergedOpts);
+      tympText = res.tympText;
+      log = res.log;
     } else if (low.endsWith('.musicxml') || low.endsWith('.xml')) {
       tympText = await wasmCore.importMusicXML(decodeTextBuffer(buf).text, parts);
       log = '离线 WASM musicxml2tymp 导入成功';
@@ -531,7 +548,10 @@ export class LocalWasmBackend implements StudioBackend {
     } else {
       throw makeOfflineErr(`导入 ${file.name}（.mid / .mscz 转码）`);
     }
-    const base = targetPath.trim() || file.name.replace(/\.[^.]+$/, '') + '.tymp';
+    const base =
+      targetPath.trim() ||
+      (svpOptions?.targetPath ?? '').trim() ||
+      file.name.replace(/\.[^.]+$/, '') + '.tymp';
     const norm = normalizeRelPath(base.toLowerCase().endsWith('.tymp') ? base : `${base}.tymp`);
     const saved = await localWorkspace.writeFile(norm, tympText, 'import', true, scopeKey);
     const meta = await localWorkspace.readMeta(norm, scopeKey);

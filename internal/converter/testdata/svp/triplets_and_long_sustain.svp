@@ -1,0 +1,70 @@
+{
+  "version": 196,
+  "time": {
+    "meter": [
+      { "index": 0, "numerator": 4, "denominator": 4 }
+    ],
+    "tempo": [
+      { "position": 0, "bpm": 110.0 }
+    ]
+  },
+  "library": [],
+  "tracks": [
+    {
+      "name": "Triplet & Long Sustain",
+      "dispOrder": 0,
+      "mainGroup": {
+        "uuid": "trip-main",
+        "name": "main",
+        "musicalScale": { "type": "Major", "root": "C" },
+        "notes": [
+          { "onset": 0, "duration": 235200000, "pitch": 60, "lyrics": "一", "phonemes": "" },
+          { "onset": 235200000, "duration": 235200000, "pitch": 62, "lyrics": "二", "phonemes": "" },
+          { "onset": 470400000, "duration": 235200000, "pitch": 64, "lyrics": "三", "phonemes": "" },
+          { "onset": 705600000, "duration": 940800000, "pitch": 65, "lyrics": "延", "phonemes": "" },
+          { "onset": 1646400000, "duration": 235200000, "pitch": 67, "lyrics": "尾", "phonemes": "" },
+          { "onset": 1881600000, "duration": 235200000, "pitch": 69, "lyrics": "音", "phonemes": "" },
+          { "onset": 2822400000, "duration": 470400000, "pitch": 72, "lyrics": "大", "phonemes": "" },
+          { "onset": 3292800000, "duration": 470400000, "pitch": 71, "lyrics": "三", "phonemes": "" },
+          { "onset": 3763200000, "duration": 470400000, "pitch": 69, "lyrics": "连", "phonemes": "" },
+          { "onset": 5644800000, "duration": 7056000000, "pitch": 67, "lyrics": "长", "phonemes": "" }
+        ]
+      },
+      "mainRef": {
+        "groupID": "trip-main",
+        "blickAbsoluteBegin": 0,
+        "blickAbsoluteEnd": -1,
+        "blickOffset": 0,
+        "pitchOffset": 0,
+        "isInstrumental": false
+      },
+      "groups": []
+    },
+    {
+      "name": "ASCII Edge Lyrics",
+      "dispOrder": 1,
+      "mainGroup": {
+        "uuid": "ascii-main",
+        "name": "main",
+        "musicalScale": { "type": "Major", "root": "C" },
+        "notes": [
+          { "onset": 0, "duration": 705600000, "pitch": 60, "lyrics": "1st", "phonemes": "" },
+          { "onset": 705600000, "duration": 705600000, "pitch": 64, "lyrics": "a", "phonemes": "" },
+          { "onset": 1411200000, "duration": 705600000, "pitch": 67, "lyrics": "+", "phonemes": "" }
+        ]
+      },
+      "mainRef": {
+        "groupID": "ascii-main",
+        "blickAbsoluteBegin": 0,
+        "blickAbsoluteEnd": -1,
+        "blickOffset": 0,
+        "pitchOffset": 0,
+        "isInstrumental": false
+      },
+      "groups": []
+    }
+  ],
+  "renderConfig": {
+    "filename": "连音长音测试"
+  }
+}

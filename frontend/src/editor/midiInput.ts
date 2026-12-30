@@ -52,7 +52,7 @@ function findPrecedingAnchor(voice: AstVoice, beforeCol: number): TympOctaveAnch
   let best: TympOctaveAnchor | null = null;
   let bestCol = -1;
   for (const n of voice.notes ?? []) {
-    if (n.isRest || n.midi <= 0 || n.degree < 1 || n.degree > 7) continue;
+    if (n.isRest || n.midi <= 0 || n.degree < 1 || n.degree > 8) continue;
     const sc = noteSourceCol(n);
     if (sc >= 0 && sc < beforeCol && sc >= bestCol) {
       bestCol = sc;

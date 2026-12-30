@@ -199,7 +199,8 @@ func (d *DesktopApp) PickImportFile() (string, error) {
 	return runtime.OpenFileDialog(d.ctx, runtime.OpenDialogOptions{
 		Title: "导入乐谱文件",
 		Filters: []runtime.FileFilter{
-			{DisplayName: "乐谱文件 (*.tymp;*.txt;*.musicxml;*.xml;*.mxl;*.mid;*.midi;*.mscz;*.mscx)", Pattern: "*.tymp;*.txt;*.musicxml;*.xml;*.mxl;*.mid;*.midi;*.mscz;*.mscx"},
+			{DisplayName: "乐谱与工程文件 (*.tymp;*.txt;*.svp;*.musicxml;*.xml;*.mxl;*.mid;*.midi;*.mscz;*.mscx)", Pattern: "*.tymp;*.txt;*.svp;*.musicxml;*.xml;*.mxl;*.mid;*.midi;*.mscz;*.mscx"},
+			{DisplayName: "Synthesizer V 工程 (*.svp)", Pattern: "*.svp"},
 			{DisplayName: "所有文件 (*.*)", Pattern: "*.*"},
 		},
 	})
@@ -218,6 +219,40 @@ func (d *DesktopApp) PickAndImportFile(parts string) (*app.ImportResult, error) 
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	return d.svc.ImportLocalFile(ctx, picked, "", parts)
+}
+
+// ImportLocalFilePath converts a previously picked local file path into the active workspace.
+func (d *DesktopApp) ImportLocalFilePath(absPath, parts string) (*app.ImportResult, error) {
+	if strings.TrimSpace(absPath) == "" {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	return d.svc.ImportLocalFile(ctx, absPath, "", parts)
+}
+
+// InspectSvpLocal inspects a local `.svp` file directly on disk and returns lightweight track/key metadata.
+func (d *DesktopApp) InspectSvpLocal(absPath string) (*converter.SvpInspectResult, error) {
+	if strings.TrimSpace(absPath) == "" {
+		return nil, fmt.Errorf("未指定 .svp 文件路径")
+	}
+	return d.svc.InspectSvpLocal(absPath)
+}
+
+// ImportSvpLocal imports a local `.svp` file with explicit JSON options into the active workspace.
+func (d *DesktopApp) ImportSvpLocal(absPath, optsJSON string) (*app.ImportResult, error) {
+	if strings.TrimSpace(absPath) == "" {
+		return nil, fmt.Errorf("未指定 .svp 文件路径")
+	}
+	var opts converter.SvpImportOptions
+	if strings.TrimSpace(optsJSON) != "" {
+		if err := json.Unmarshal([]byte(optsJSON), &opts); err != nil {
+			return nil, fmt.Errorf("解析 SVP 导入选项失败: %w", err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	return d.svc.ImportSvpLocal(ctx, absPath, opts)
 }
 
 // PickWorkspaceDir opens a native folder picker and switches the active workspace root in place.

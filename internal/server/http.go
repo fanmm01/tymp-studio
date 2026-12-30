@@ -138,7 +138,7 @@ func (s *HTTPServer) Handler() http.Handler {
 			if orig := r.Header.Get("Origin"); isAllowedDesktopOrigin(orig) {
 				w.Header().Set("Access-Control-Allow-Origin", orig)
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, If-Match, If-None-Match, X-Tymp-Desktop-Token, X-Filename, X-Parts, X-Target-Path, Range")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, If-Match, If-None-Match, X-Tymp-Desktop-Token, X-Filename, X-Parts, X-Target-Path, X-Svp-Options, Range")
 				w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, Content-Length, Content-Range, Accept-Ranges, ETag, X-Tymp-SVS-Cache, X-Tymp-SVS-Singer")
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
 				w.Header().Set("Vary", "Origin")
@@ -167,7 +167,7 @@ func (s *HTTPServer) Handler() http.Handler {
 			if s.svc.Auth.CheckOrigin(r) {
 				w.Header().Set("Access-Control-Allow-Origin", orig)
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, If-Match, If-None-Match, X-Filename, X-Parts, X-Target-Path, Range")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, If-Match, If-None-Match, X-Filename, X-Parts, X-Target-Path, X-Svp-Options, Range")
 				w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, Content-Length, Content-Range, Accept-Ranges, ETag, X-Tymp-SVS-Cache, X-Tymp-SVS-Singer")
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
 				w.Header().Set("Vary", "Origin")

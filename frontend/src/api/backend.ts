@@ -104,7 +104,12 @@ export interface StudioBackend {
 
   exportToWorkspace(srcPath: string, content: string, request: Record<string, unknown>): Promise<{ ok: boolean; outPath: string; log: string; cancelled?: boolean }>;
   exportDownload(srcPath: string, content: string, request: Record<string, unknown>, fallbackName: string): Promise<string>;
-  importUpload(file: File, targetPath?: string, parts?: string): Promise<{ file: FileReadResult; log: string }>;
+  importUpload(
+    file: File,
+    targetPath?: string,
+    parts?: string,
+    svpOptions?: import('../import/svpToTymp').SvpImportOptions
+  ): Promise<{ file: FileReadResult; log: string }>;
 
   sv2Instances(): Promise<Sv2InstancesResponse>;
   sv2SetBridgeDir?(dir: string): Promise<Sv2InstancesResponse>;

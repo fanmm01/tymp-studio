@@ -1732,7 +1732,7 @@ const ElevateModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
 };
 
 /* ── 7. Command Palette (Ctrl+K) ────────────────────────────────────────── */
-const CommandPalette: React.FC<{ onClose: () => void }> = ({ onClose }) => {
+const CommandPalette: React.FC<{ onClose: () => void; onPickImport?: () => void }> = ({ onClose, onPickImport }) => {
   const st = useStudioStore();
   const [q, setQ] = useState('');
   const [idx, setIdx] = useState(0);
@@ -1754,6 +1754,9 @@ const CommandPalette: React.FC<{ onClose: () => void }> = ({ onClose }) => {
           ]
         : []),
       { label: '导出中心 (C99 .svp / MusicXML / PDF / 简谱 / MIDI / 端侧 WAV)', kbd: '', run: () => st.setModal('export') },
+      ...(onPickImport
+        ? [{ label: '导入乐谱 / Synthesizer V 工程 (.svp / MusicXML / MID / MSCZ)', kbd: '', run: () => onPickImport() }]
+        : []),
       { label: '原子移调 / 小节批量复制插删', kbd: 'Ctrl+Shift+T', run: () => st.setModal('transpose') },
       { label: '乐谱查找（歌词 / 和弦 / 记号 / 音符）', kbd: 'Ctrl+F', run: () => st.setFindBarMode('find') },
       { label: '乐谱查找并替换', kbd: 'Ctrl+H', run: () => st.setFindBarMode('replace') },
@@ -2401,7 +2404,7 @@ const PlanArtifactModal: React.FC = () => {
   );
 };
 
-export const StudioModals: React.FC = () => {
+export const StudioModals: React.FC<{ onPickImport?: () => void }> = ({ onPickImport }) => {
   const modal = useStudioStore((s) => s.modal);
   const arrangingToolsTab = useStudioStore((s) => s.arrangingToolsTab);
   const setModal = useStudioStore((s) => s.setModal);
@@ -2418,7 +2421,7 @@ export const StudioModals: React.FC = () => {
       {modal === 'remeter' && <RemeterModal onClose={close} />}
       {modal === 'add-track' && <AddTrackModal onClose={close} />}
       {modal === 'elevate' && <ElevateModal onClose={close} />}
-      {modal === 'palette' && <CommandPalette onClose={close} />}
+      {modal === 'palette' && <CommandPalette onClose={close} onPickImport={onPickImport} />}
       {modal === 'keymap' && <KeymapHelpModal onClose={close} />}
       {modal === 'settings' && <EditorSettingsModal onClose={close} />}
       {modal === 'server-pair' && <ServerPairModal onClose={close} />}

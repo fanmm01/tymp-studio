@@ -27,7 +27,7 @@ import (
 )
 
 // Version identifies the Tymp Studio / tymp-server application release version.
-const Version = "1.7.2"
+const Version = "1.7.3"
 
 type Options struct {
 	WorkspaceDir      string
@@ -667,6 +667,38 @@ func (s *Service) ImportLocalFile(ctx context.Context, absPath, targetRel, parts
 		return nil, err
 	}
 	return &ImportResult{File: res, Log: logStr}, nil
+}
+
+// InspectSvpLocal inspects a local `.svp` project file without modifying the workspace.
+func (s *Service) InspectSvpLocal(absPath string) (*converter.SvpInspectResult, error) {
+	return s.Converter.InspectSvpFile(absPath)
+}
+
+// ImportSvpLocal converts a local `.svp` file with explicit options, saves it into the workspace, and opens it.
+func (s *Service) ImportSvpLocal(ctx context.Context, absPath string, opts converter.SvpImportOptions) (*ImportResult, error) {
+	convRes, err := s.Converter.ImportSvpFile(absPath, opts)
+	if err != nil {
+		return nil, err
+	}
+	if len(convRes.TympText) == 0 {
+		return nil, fmt.Errorf("SVP 转换结果为空（0 字节），已拒绝覆盖工作区")
+	}
+	targetRel := strings.TrimSpace(opts.TargetPath)
+	if targetRel == "" {
+		base := filepath.Base(absPath)
+		targetRel = strings.TrimSuffix(base, filepath.Ext(base)) + ".tymp"
+	}
+	if !strings.HasSuffix(strings.ToLower(targetRel), ".tymp") {
+		targetRel += ".tymp"
+	}
+	if _, err := s.SaveScore(targetRel, convRes.TympText, "import"); err != nil {
+		return nil, err
+	}
+	res, err := s.OpenScore(ctx, targetRel)
+	if err != nil {
+		return nil, err
+	}
+	return &ImportResult{File: res, Log: convRes.Log}, nil
 }
 
 // SwitchWorkspace switches the active workspace root directory (desktop mode only).
