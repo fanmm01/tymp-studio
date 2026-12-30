@@ -341,18 +341,20 @@ func main() {
 	}
 
 	svc, err := app.NewService(app.Options{
-		WorkspaceDir:      f.workspaceDir,
-		CoreDir:           f.coreDir,
-		MuseScore4Path:    f.ms4Path,
-		SoundFontPath:     f.sfPath,
-		Sv2BridgeDir:      f.sv2BridgeDir,
-		AgyPath:           f.agyPath,
-		SVSDir:            f.svsDir,
-		SVSPython:         f.svsPython,
-		AllowAIFullAccess: true,
-		IsDesktop:         true,
+		WorkspaceDir:       f.workspaceDir,
+		CoreDir:            f.coreDir,
+		MuseScore4Path:     f.ms4Path,
+		SoundFontPath:      f.sfPath,
+		Sv2BridgeDir:       f.sv2BridgeDir,
+		AgyPath:            f.agyPath,
+		SVSDir:             f.svsDir,
+		SVSPython:          f.svsPython,
+		WorkspaceStatePath: desktopwin.DefaultWorkspaceStatePath(),
+		AllowAIFullAccess:  true,
+		IsDesktop:          true,
 	})
 	if err != nil {
+		desktopwin.ShowFatalError("Tymp Studio 启动失败", fmt.Sprintf("初始化本地桌面服务失败：\n%v\n\n工作区路径：%s", err, f.workspaceDir))
 		log.Fatalf("init desktop service failed: %v", err)
 	}
 
@@ -368,6 +370,7 @@ func main() {
 	// large score responses, and local --mcp staging callbacks (avoids WebView2 AssetServer quirks).
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
+		desktopwin.ShowFatalError("Tymp Studio 启动失败", fmt.Sprintf("无法绑定本地回环端口：\n%v", err))
 		log.Fatalf("loopback listen failed: %v", err)
 	}
 	baseURL := fmt.Sprintf("http://%s", ln.Addr().String())
@@ -413,6 +416,7 @@ func main() {
 		Windows: &winoptions.Options{
 			Theme:                winoptions.SystemDefault,
 			IsZoomControlEnabled: true,
+			WebviewUserDataPath:  desktopwin.ElevatedWebViewDataPath(),
 		},
 		OnStartup:     dapp.startup,
 		OnBeforeClose: dapp.beforeClose,
@@ -420,6 +424,7 @@ func main() {
 		Bind:          []any{dapp},
 	})
 	if err != nil {
+		desktopwin.ShowFatalError("Tymp Studio 界面初始化失败", fmt.Sprintf("WebView2 窗口启动失败：\n%v", err))
 		log.Fatal(err)
 	}
 }

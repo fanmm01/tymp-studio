@@ -428,6 +428,13 @@ Linux / macOS 用户可直接使用根目录 [`Makefile`](Makefile)：`make all`
 
 ## 版本更新日志（Changelog）
 
+### v1.7.2（2026-12-30）
+
+- **热修复：根治 Windows 安装到 `C:\Program Files\Tymp Studio` 后启动失败与安装后启动卡死**：
+  - **修复只读安装目录默认工作区权限崩溃**：重构桌面端默认工作区解析（[`internal/desktopwin/workspace_state.go`](internal/desktopwin/workspace_state.go)），优先恢复用户上次选择的工作区（持久化于 `%APPDATA%\TympStudio\workspace_state.json`），其次探测可写开发目录 `sample_workspace`，在已安装环境下自动回落至用户可写的 **`%USERPROFILE%\Documents\Tymp Studio`**（彻底避免尝试在只读 `C:\Program Files\Tymp Studio\` 下创建 `sample_workspace` 导致 `Access is denied` 无声退出）。
+  - **修复管理员模式安装完毕启动 WebView2 卡死**：为 Inno Setup `[Run]` 启动项补齐 `runasoriginaluser`（并设置工作目录为 `{userdocs}`），确保「为所有用户安装」完成后自动降权以普通用户身份启动 Tymp Studio；同时在 `main_desktop.go` 中为手动以管理员身份运行的场景自动隔离 `WebviewUserDataPath`（`%LOCALAPPDATA%\TympStudio\WebView2-Admin`），防止提权 WebView2 与普通用户 `EBWebView` 配置死锁。
+  - **启动异常可见化**：桌面端启动失败时现弹出原生 Windows 错误提示框并写入 `%LOCALAPPDATA%\TympStudio\startup_error.log`，不再静默退出；Android `versionCode` 升级至 `21`。
+
 ### v1.7.1（2026-12-30）
 
 - **新增 Windows 标准安装程序（`tymp-studio-v1.7.1-windows-amd64-setup.exe`）**：

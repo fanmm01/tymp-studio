@@ -17,6 +17,7 @@ import (
 	"tymp-studio/internal/auth"
 	"tymp-studio/internal/converter"
 	"tymp-studio/internal/desktopupdater"
+	"tymp-studio/internal/desktopwin"
 	"tymp-studio/internal/engine"
 	"tymp-studio/internal/jianpu"
 	"tymp-studio/internal/sv2"
@@ -26,7 +27,7 @@ import (
 )
 
 // Version identifies the Tymp Studio / tymp-server application release version.
-const Version = "1.7.1"
+const Version = "1.7.2"
 
 type Options struct {
 	WorkspaceDir      string
@@ -43,6 +44,7 @@ type Options struct {
 	IsDesktop          bool
 	CloudConfigPath    string // optional override for desktop cloud_sync.json (used in tests)
 	ExternalConfigPath string // optional override for desktop external_recent.json (used in tests)
+	WorkspaceStatePath string // optional desktop workspace_state.json path for remembering chosen workspace
 	UpdatesDir         string // optional override for desktop updater cache dir (used in tests)
 	BrainBaseDir       string // optional override for ~/.gemini/antigravity-cli/brain (used in tests)
 	AuthConfig         auth.Config
@@ -682,6 +684,9 @@ func (s *Service) SwitchWorkspace(absDir string) (string, error) {
 	s.storeMu.Unlock()
 	if s.AI != nil {
 		s.AI.SetStore(st)
+	}
+	if s.Opts.IsDesktop && s.Opts.WorkspaceStatePath != "" {
+		_ = desktopwin.SaveLastWorkspace(s.Opts.WorkspaceStatePath, st.Root())
 	}
 	s.Broadcast(Event{Topic: "workspace_changed", Data: map[string]string{"root": st.Root()}})
 	return st.Root(), nil

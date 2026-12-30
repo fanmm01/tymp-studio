@@ -13,7 +13,7 @@ import {
 } from './mobileBridge';
 import { desktopFetchReleaseText } from './desktopUpdaterBridge';
 
-export const APP_BUNDLE_VERSION: string = (pkg as { version?: string }).version || '1.7.1';
+export const APP_BUNDLE_VERSION: string = (pkg as { version?: string }).version || '1.7.2';
 
 export type UpdateSourcePolicy =
   | 'server-first'

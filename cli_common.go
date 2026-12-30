@@ -13,6 +13,7 @@ import (
 	"time"
 	"tymp-studio/internal/app"
 	"tymp-studio/internal/auth"
+	"tymp-studio/internal/desktopwin"
 	"tymp-studio/internal/mcp"
 	"tymp-studio/internal/server"
 )
@@ -97,35 +98,17 @@ func parseFlags() cliFlags {
 	return f
 }
 
-// resolveDefaultWorkspace locates an existing sample_workspace relative to cwd or executable
-// so double-clicking dist/tymp-studio.exe or build/bin/tymp-studio.exe opens real sample scores
-// instead of silently creating an empty folder inside dist/.
+// resolveDefaultWorkspace selects a guaranteed-writable workspace directory:
+// 1. User's last chosen workspace (persisted in %APPDATA%/TympStudio/workspace_state.json)
+// 2. Existing writable sample_workspace near cwd or executable (dev repo / portable mode)
+// 3. Per-user Documents/Tymp Studio (safe when installed under read-only C:\Program Files).
 func resolveDefaultWorkspace() string {
-	var candidates []string
-	if wd, err := os.Getwd(); err == nil {
-		candidates = append(candidates,
-			filepath.Join(wd, "sample_workspace"),
-			filepath.Join(wd, "..", "sample_workspace"),
-			filepath.Join(wd, "..", "..", "sample_workspace"),
-		)
-	}
+	wd, _ := os.Getwd()
+	exeDir := ""
 	if exe, err := os.Executable(); err == nil {
-		ed := filepath.Dir(exe)
-		candidates = append(candidates,
-			filepath.Join(ed, "sample_workspace"),
-			filepath.Join(ed, "..", "sample_workspace"),
-			filepath.Join(ed, "..", "..", "sample_workspace"),
-		)
+		exeDir = filepath.Dir(exe)
 	}
-	for _, c := range candidates {
-		if st, err := os.Stat(c); err == nil && st.IsDir() {
-			if abs, err := filepath.Abs(c); err == nil {
-				return abs
-			}
-			return c
-		}
-	}
-	return "./sample_workspace"
+	return desktopwin.ResolveDesktopDefaultWorkspace(wd, exeDir, desktopwin.DefaultWorkspaceStatePath())
 }
 
 func runSharedCLI(f cliFlags) (handled bool, code int) {

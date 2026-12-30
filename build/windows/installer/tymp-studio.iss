@@ -7,10 +7,10 @@
 ;   - Preserves user workspaces, settings, downloaded SVS voicebanks & ONNX models across upgrade/uninstall
 
 #ifndef AppVersion
-  #define AppVersion "1.7.1"
+  #define AppVersion "1.7.2"
 #endif
 #ifndef AppNumericVersion
-  #define AppNumericVersion "1.7.1.0"
+  #define AppNumericVersion "1.7.2.0"
 #endif
 #ifndef RepoRoot
   #define RepoRoot "..\..\.."
@@ -86,9 +86,9 @@ Name: "assoc_tymp"; Description: "{cm:AssocTympTask}"; GroupDescription: "{cm:Ad
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\Tymp Studio"; Filename: "{app}\tymp-studio.exe"; WorkingDir: "{app}"
+Name: "{autoprograms}\Tymp Studio"; Filename: "{app}\tymp-studio.exe"; WorkingDir: "{userdocs}"
 Name: "{autoprograms}\{cm:UninstallTymp}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\Tymp Studio"; Filename: "{app}\tymp-studio.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autodesktop}\Tymp Studio"; Filename: "{app}\tymp-studio.exe"; WorkingDir: "{userdocs}"; Tasks: desktopicon
 
 [Registry]
 ; HKA resolves to HKCU in per-user mode and HKLM in all-users admin mode (zero UAC mismatch)
@@ -98,7 +98,8 @@ Root: HKA; Subkey: "Software\Classes\TympStudio.Score\DefaultIcon"; ValueType: s
 Root: HKA; Subkey: "Software\Classes\TympStudio.Score\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\tymp-studio.exe"" ""%1"""; Tasks: assoc_tymp
 
 [Run]
-Filename: "{app}\tymp-studio.exe"; Description: "{cm:LaunchProgram,Tymp Studio}"; Flags: nowait postinstall; Check: ShouldLaunchAfterInstall
+; Always launch as the non-elevated desktop user so WebView2 never deadlocks under Admin elevation
+Filename: "{app}\tymp-studio.exe"; Description: "{cm:LaunchProgram,Tymp Studio}"; WorkingDir: "{userdocs}"; Flags: nowait postinstall runasoriginaluser; Check: ShouldLaunchAfterInstall
 
 [Code]
 function ShouldLaunchAfterInstall: Boolean;
