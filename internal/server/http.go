@@ -275,6 +275,7 @@ func (s *HTTPServer) routes() {
 	s.registerAudioToolsRoutes()
 	s.registerAIRoutes()
 	s.registerCloudRoutes()
+	s.registerDesktopUpdateRoutes()
 
 	if s.staticFS != nil {
 		fserv := http.FileServer(http.FS(s.staticFS))

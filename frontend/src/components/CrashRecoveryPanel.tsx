@@ -25,6 +25,14 @@ import {
   subscribeCapacitorAppStateChange,
   type ApkDownloadProgress,
 } from '../platform/mobileBridge';
+import {
+  desktopCancelUpdateDownload,
+  desktopDownloadUpdate,
+  desktopLaunchInstaller,
+  desktopRevealDownloadedUpdate,
+  isDesktopUpdateSupported,
+  subscribeDesktopUpdateProgress,
+} from '../platform/desktopUpdaterBridge';
 
 const FALLBACK_GITEE_RELEASES = `https://gitee.com/${GITEE_OWNER}/tymp-studio/releases`;
 const FALLBACK_GITHUB_RELEASES = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases`;
@@ -94,6 +102,13 @@ export const CrashRecoveryPanel: React.FC<CrashRecoveryPanelProps> = ({ error, o
       return false;
     }
   })();
+  const desktopUpdater = (() => {
+    try {
+      return isDesktopUpdateSupported();
+    } catch {
+      return false;
+    }
+  })();
 
   useEffect(() => {
     mountedRef.current = true;
@@ -130,15 +145,22 @@ export const CrashRecoveryPanel: React.FC<CrashRecoveryPanelProps> = ({ error, o
   }, []);
 
   useEffect(() => {
-    if (!nativeUpdater) return;
+    if (!nativeUpdater && !desktopUpdater) return;
     try {
+      if (desktopUpdater) {
+        return subscribeDesktopUpdateProgress((ev) => {
+          if (mountedRef.current && (ev.phase === 'connecting' || ev.phase === 'downloading' || ev.phase === 'verifying' || ev.phase === 'ready')) {
+            setProgress({ phase: ev.phase, downloaded: ev.downloaded, total: ev.total, percent: ev.percent });
+          }
+        });
+      }
       return subscribeApkDownloadProgress((ev) => {
         if (mountedRef.current) setProgress(ev);
       });
     } catch {
       return undefined;
     }
-  }, [nativeUpdater]);
+  }, [nativeUpdater, desktopUpdater]);
 
   useEffect(() => {
     if (!needPermission || !pendingApkFile) return;
@@ -162,7 +184,11 @@ export const CrashRecoveryPanel: React.FC<CrashRecoveryPanelProps> = ({ error, o
   }, [needPermission, pendingApkFile]);
 
   const handleOpenExternal = async (url?: string | null) => {
-    const target = url || result?.apkUrl || result?.releasePageUrl || FALLBACK_GITEE_RELEASES;
+    const target =
+      url ||
+      (desktopUpdater ? result?.windowsUrl : result?.apkUrl) ||
+      result?.releasePageUrl ||
+      FALLBACK_GITEE_RELEASES;
     try {
       await openExternalHttpsUrl(target);
     } catch {
@@ -175,6 +201,38 @@ export const CrashRecoveryPanel: React.FC<CrashRecoveryPanelProps> = ({ error, o
   };
 
   const handleDownloadAndInstall = async () => {
+    if (desktopUpdater) {
+      if (!result?.windowsUrl) {
+        await handleOpenExternal(result?.releasePageUrl || FALLBACK_GITEE_RELEASES);
+        return;
+      }
+      setDownloading(true);
+      setDownloadErr('');
+      setStatusNote('');
+      setProgress({ phase: 'connecting', downloaded: 0, total: result.windowsSize ?? -1, percent: 0 });
+      try {
+        const res = await desktopDownloadUpdate({
+          url: result.windowsUrl,
+          version: result.latestVersion || result.releaseTag || 'latest',
+          fileName: result.windowsName || undefined,
+          expectedSha256: result.windowsExpectedSha256 || undefined,
+        });
+        if (!mountedRef.current) return;
+        if (res.kind === 'installer') {
+          await desktopLaunchInstaller({ fileName: res.fileName, silent: false, quitAfterLaunch: true });
+          setStatusNote('安装包校验通过，已启动 Windows 安装程序，当前窗口即将关闭。');
+        } else {
+          await desktopRevealDownloadedUpdate(res.fileName);
+          setStatusNote('便携版修复包已下载并校验完成，已在资源管理器中为您打开所在目录。');
+        }
+      } catch (e) {
+        if (!mountedRef.current) return;
+        setDownloadErr(friendlyDownloadError(e instanceof Error ? e.message : String(e)));
+      } finally {
+        if (mountedRef.current) setDownloading(false);
+      }
+      return;
+    }
     if (!result?.apkUrl) {
       await handleOpenExternal(result?.releasePageUrl || FALLBACK_GITEE_RELEASES);
       return;
@@ -209,7 +267,8 @@ export const CrashRecoveryPanel: React.FC<CrashRecoveryPanelProps> = ({ error, o
 
   const handleCancelDownload = async () => {
     try {
-      await nativeCancelApkDownload();
+      if (desktopUpdater) await desktopCancelUpdateDownload();
+      else await nativeCancelApkDownload();
     } catch {
       /* ignore */
     }
@@ -407,7 +466,9 @@ export const CrashRecoveryPanel: React.FC<CrashRecoveryPanelProps> = ({ error, o
               </strong>
               <span style={{ fontSize: 11.5, color: 'var(--text-secondary, #cbd5e1)' }}>
                 源：{formatSourceLabel(result.source, result.fallbackUsed)}
-                {result.apkSize ? ` · ${formatBytesCompact(result.apkSize)}` : ''}
+                {(desktopUpdater ? result.windowsSize : result.apkSize)
+                  ? ` · ${formatBytesCompact(desktopUpdater ? result.windowsSize : result.apkSize)}`
+                  : ''}
               </span>
             </div>
             {result.releaseNotes && (
@@ -461,7 +522,7 @@ export const CrashRecoveryPanel: React.FC<CrashRecoveryPanelProps> = ({ error, o
                   ⚡ 拉取前端热修复 {result.webBundle.size ? `(${formatBytesCompact(result.webBundle.size)})` : '(~1.5 MB)'}
                 </button>
               )}
-              {nativeUpdater && result.apkUrl ? (
+              {(desktopUpdater && result.windowsUrl) || (nativeUpdater && result.apkUrl) ? (
                 <>
                   <button
                     type="button"
@@ -470,7 +531,13 @@ export const CrashRecoveryPanel: React.FC<CrashRecoveryPanelProps> = ({ error, o
                     onClick={() => void handleDownloadAndInstall()}
                     style={{ height: 34, padding: '0 14px', fontSize: 13, borderRadius: 6 }}
                   >
-                    {downloading ? '下载中…' : '⬇ 下载并安装修复版 APK'}
+                    {downloading
+                      ? '下载中…'
+                      : desktopUpdater
+                        ? result.windowsKind === 'installer'
+                          ? '⬇ 下载并安装修复版 (.exe)'
+                          : '⬇ 下载修复版便携包 (.zip)'
+                        : '⬇ 下载并安装修复版 APK'}
                   </button>
                   {downloading && (
                     <button
@@ -487,7 +554,9 @@ export const CrashRecoveryPanel: React.FC<CrashRecoveryPanelProps> = ({ error, o
                 <button
                   type="button"
                   className="btn btn-primary"
-                  onClick={() => void handleOpenExternal(result.apkUrl || result.releasePageUrl)}
+                  onClick={() =>
+                    void handleOpenExternal((desktopUpdater ? result.windowsUrl : result.apkUrl) || result.releasePageUrl)
+                  }
                   style={{ height: 34, padding: '0 14px', fontSize: 13, borderRadius: 6 }}
                 >
                   ↗ 前往下载修复版
@@ -496,7 +565,9 @@ export const CrashRecoveryPanel: React.FC<CrashRecoveryPanelProps> = ({ error, o
               <button
                 type="button"
                 className="btn btn-ghost-border"
-                onClick={() => void handleOpenExternal(result.apkUrl || result.releasePageUrl)}
+                onClick={() =>
+                  void handleOpenExternal((desktopUpdater ? result.windowsUrl : result.apkUrl) || result.releasePageUrl)
+                }
                 style={{ height: 34, padding: '0 12px', fontSize: 12.5, borderRadius: 6 }}
               >
                 浏览器打开下载

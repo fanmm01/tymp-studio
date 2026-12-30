@@ -2191,7 +2191,7 @@ const EditorSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose }) => 
           }}
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-            <span style={{ fontWeight: 600, fontSize: 12.5 }}>应用版本与 APK 自动更新</span>
+            <span style={{ fontWeight: 600, fontSize: 12.5 }}>应用版本与自动更新</span>
             <button
               type="button"
               className="btn btn-sm btn-ghost-border"
@@ -2214,7 +2214,7 @@ const EditorSettingsModal: React.FC<{ onClose: () => void }> = ({ onClose }) => 
                 checked={appUpdatePrefs.autoCheckOnLaunch}
                 onChange={(e) => setAppUpdatePrefs({ autoCheckOnLaunch: e.target.checked })}
               />
-              <span>启动 APK 时自动检查更新</span>
+              <span>启动时自动检查更新</span>
             </label>
             <select
               value={appUpdatePrefs.sourcePolicy}

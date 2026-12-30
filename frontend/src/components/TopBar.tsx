@@ -798,6 +798,18 @@ export const TopBar: React.FC<TopBarProps> = ({
             >
               <Settings size={14} />
             </button>
+            <button
+              className={`btn ${hasAppUpdate ? 'btn-primary btn-sm' : 'btn-icon'}`}
+              onClick={() => {
+                setModal('app-update');
+                void checkAppUpdate({ manual: true, openModalOnUpdate: false });
+              }}
+              title={hasAppUpdate ? `发现新版本 v${appUpdateResult?.latestVersion}，点击查看更新` : '检查应用更新'}
+              data-testid="topbar-check-update-btn"
+            >
+              <Download size={14} />
+              {hasAppUpdate && <span>v{appUpdateResult?.latestVersion}</span>}
+            </button>
             <button className="btn btn-icon" onClick={() => setModal('keymap')} title="快捷键指南">
               <HelpCircle size={14} />
             </button>
@@ -917,6 +929,19 @@ export const TopBar: React.FC<TopBarProps> = ({
                   data-testid="desktop-overflow-settings"
                 >
                   <Settings size={13} /> <span>编辑器设置</span>
+                </button>
+                <button
+                  type="button"
+                  className={`desktop-overflow-item ${hasAppUpdate ? 'active' : ''}`}
+                  onClick={() => {
+                    setDesktopOverflowOpen(false);
+                    setModal('app-update');
+                    void checkAppUpdate({ manual: true, openModalOnUpdate: false });
+                  }}
+                  data-testid="desktop-overflow-update"
+                >
+                  <Download size={13} /> <span>检查更新</span>
+                  {hasAppUpdate && <span className="desktop-overflow-hint">v{appUpdateResult?.latestVersion}</span>}
                 </button>
                 <button
                   type="button"

@@ -7,6 +7,7 @@ import {
   isNewerVersion,
   loadUpdatePrefs,
   pickPreferredApkAsset,
+  pickPreferredWindowsAsset,
   saveUpdatePrefs,
   shouldAutoCheckNow,
   type FetchTextFn,
@@ -348,5 +349,66 @@ describe('appUpdater (Gitee primary + GitHub silent fallback)', () => {
     unsub();
     expect(seen).toEqual([50]);
     expect(removeFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('picks Windows Setup .exe installer over portable ZIP, ignores server binaries, and resolves dual APK + Windows SHA-256', async () => {
+    const pickedSetup = pickPreferredWindowsAsset([
+      { name: 'tymp-server.exe', downloadUrl: 'https://github.com/fanmm01/tymp-studio/releases/download/v1.7.1/tymp-server.exe', size: 10_000_000 },
+      { name: 'tymp-studio-server.exe', downloadUrl: 'https://github.com/fanmm01/tymp-studio/releases/download/v1.7.1/tymp-studio-server.exe', size: 11_000_000 },
+      { name: 'tymp-studio-v1.7.1-windows-amd64.zip', downloadUrl: 'https://github.com/fanmm01/tymp-studio/releases/download/v1.7.1/tymp-studio-v1.7.1-windows-amd64.zip', size: 25_000_000 },
+      { name: 'tymp-studio-v1.7.1-windows-amd64-setup.exe', downloadUrl: 'https://github.com/fanmm01/tymp-studio/releases/download/v1.7.1/tymp-studio-v1.7.1-windows-amd64-setup.exe', size: 22_000_000 },
+      { name: 'tymp-studio-1.7.1-release.apk', downloadUrl: 'https://github.com/fanmm01/tymp-studio/releases/download/v1.7.1/tymp-studio-1.7.1-release.apk', size: 41_000_000 },
+    ]);
+    expect(pickedSetup?.kind).toBe('installer');
+    expect(pickedSetup?.asset.name).toBe('tymp-studio-v1.7.1-windows-amd64-setup.exe');
+
+    const pickedZip = pickPreferredWindowsAsset([
+      { name: 'tymp-server.exe', downloadUrl: 'https://github.com/fanmm01/tymp-studio/releases/download/v1.7.0/tymp-server.exe', size: 10_000_000 },
+      { name: 'tymp-studio-v1.7.0-windows-amd64.zip', downloadUrl: 'https://github.com/fanmm01/tymp-studio/releases/download/v1.7.0/tymp-studio-v1.7.0-windows-amd64.zip', size: 25_000_000 },
+    ]);
+    expect(pickedZip?.kind).toBe('portable-zip');
+    expect(pickedZip?.asset.name).toBe('tymp-studio-v1.7.0-windows-amd64.zip');
+
+    const apkSha = 'a'.repeat(64);
+    const winSha = 'b'.repeat(64);
+    const res = await checkForAppUpdate({
+      policy: 'server-only',
+      currentVersion: '1.7.0',
+      serverBaseUrls: ['https://xingxu-fz.fun'],
+      fetchText: async (url) => {
+        if (url === 'https://xingxu-fz.fun/api/v1/releases/latest') {
+          return {
+            status: 200,
+            text: JSON.stringify({
+              tag_name: 'v1.7.1',
+              name: 'Tymp Studio v1.7.1',
+              body: '- Windows 安装包与桌面端自动检查更新',
+              assets: [
+                {
+                  name: 'tymp-studio-1.7.1-release.apk',
+                  browser_download_url: '/api/v1/releases/download/tymp-studio-1.7.1-release.apk',
+                  size: 41_500_000,
+                  sha256: apkSha,
+                },
+                {
+                  name: 'tymp-studio-v1.7.1-windows-amd64-setup.exe',
+                  browser_download_url: '/api/v1/releases/download/tymp-studio-v1.7.1-windows-amd64-setup.exe',
+                  size: 23_000_000,
+                  sha256: winSha,
+                },
+              ],
+            }),
+          };
+        }
+        return { status: 404, text: '' };
+      },
+    });
+    expect(res.status).toBe('update-available');
+    expect(res.apkUrl).toBe('https://xingxu-fz.fun/api/v1/releases/download/tymp-studio-1.7.1-release.apk');
+    expect(res.expectedSha256).toBe(apkSha);
+    expect(res.windowsUrl).toBe('https://xingxu-fz.fun/api/v1/releases/download/tymp-studio-v1.7.1-windows-amd64-setup.exe');
+    expect(res.windowsName).toBe('tymp-studio-v1.7.1-windows-amd64-setup.exe');
+    expect(res.windowsKind).toBe('installer');
+    expect(res.windowsExpectedSha256).toBe(winSha);
   });
 });

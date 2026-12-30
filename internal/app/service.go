@@ -16,6 +16,7 @@ import (
 	"tymp-studio/internal/audiotools"
 	"tymp-studio/internal/auth"
 	"tymp-studio/internal/converter"
+	"tymp-studio/internal/desktopupdater"
 	"tymp-studio/internal/engine"
 	"tymp-studio/internal/jianpu"
 	"tymp-studio/internal/sv2"
@@ -25,7 +26,7 @@ import (
 )
 
 // Version identifies the Tymp Studio / tymp-server application release version.
-const Version = "1.7.0"
+const Version = "1.7.1"
 
 type Options struct {
 	WorkspaceDir      string
@@ -42,6 +43,7 @@ type Options struct {
 	IsDesktop          bool
 	CloudConfigPath    string // optional override for desktop cloud_sync.json (used in tests)
 	ExternalConfigPath string // optional override for desktop external_recent.json (used in tests)
+	UpdatesDir         string // optional override for desktop updater cache dir (used in tests)
 	BrainBaseDir       string // optional override for ~/.gemini/antigravity-cli/brain (used in tests)
 	AuthConfig         auth.Config
 }
@@ -79,8 +81,9 @@ type Service struct {
 	SVS        *svs.Manager
 	AudioTools *audiotools.Manager
 	AI         *ai.Orchestrator
-	Cloud     *syncclient.Manager   // non-nil strictly in desktop GUI mode (IsDesktop=true)
-	ExtFiles  *ExternalFileRegistry // non-nil strictly in desktop GUI mode (IsDesktop=true)
+	Cloud          *syncclient.Manager      // non-nil strictly in desktop GUI mode (IsDesktop=true)
+	ExtFiles       *ExternalFileRegistry    // non-nil strictly in desktop GUI mode (IsDesktop=true)
+	DesktopUpdater *desktopupdater.Manager  // non-nil strictly in desktop GUI mode (IsDesktop=true)
 
 	subMu sync.RWMutex
 	subs  map[int]func(Event)
@@ -215,6 +218,9 @@ func NewService(opts Options) (*Service, error) {
 	})
 	if opts.IsDesktop {
 		s.ExtFiles = NewExternalFileRegistry(opts.ExternalConfigPath)
+		s.DesktopUpdater = desktopupdater.New(opts.UpdatesDir, func(ev desktopupdater.ProgressEvent) {
+			s.Broadcast(Event{Topic: "desktop_update_progress", Data: ev})
+		})
 		s.Cloud = syncclient.NewManager(opts.CloudConfigPath, func(path, source, sha string) {
 			s.Broadcast(Event{Topic: "file_changed", Data: map[string]string{
 				"path":          path,
@@ -292,6 +298,9 @@ func (s *Service) Close() {
 	s.userMu.Unlock()
 	if s.Cloud != nil {
 		s.Cloud.Close()
+	}
+	if s.DesktopUpdater != nil {
+		s.DesktopUpdater.Close()
 	}
 	if s.SVS != nil {
 		s.SVS.Close()

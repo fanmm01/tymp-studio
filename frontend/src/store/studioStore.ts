@@ -2309,8 +2309,10 @@ export const useStudioStore = create<StudioState>((set, get) => {
       if (get().appUpdateChecking) return get().appUpdateResult;
       set({ appUpdateChecking: true });
       try {
+        const sysVer = isWailsDesktop() ? get().system?.version : undefined;
         const res = await checkForAppUpdate({
           policy: get().appUpdatePrefs.sourcePolicy,
+          currentVersion: sysVer && sysVer.trim() ? sysVer.trim() : undefined,
           recordTimestamp: true,
         });
         const updatedPrefs = loadUpdatePrefs();

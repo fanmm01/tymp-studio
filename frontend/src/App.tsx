@@ -266,10 +266,12 @@ const StudioInner: React.FC = () => {
     };
   }, []);
 
-  // Android APK startup auto-update check (default Gitee primary -> silent GitHub fallback, throttled 12h)
+  // Startup auto-update check on Android APK and Windows Wails Desktop (server-first -> Gitee -> GitHub, throttled 12h)
   useEffect(() => {
-    if (!booted || isWailsDesktop()) return;
-    if (!isCapacitorNative() || getPlatformKind() !== 'android') return;
+    if (!booted) return;
+    const isDesktop = isWailsDesktop();
+    const isAndroid = isCapacitorNative() && getPlatformKind() === 'android';
+    if (!isDesktop && !isAndroid) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     const st = useStudioStore.getState();
     if (!shouldAutoCheckNow(st.appUpdatePrefs)) return;

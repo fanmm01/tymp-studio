@@ -428,6 +428,17 @@ Linux / macOS 用户可直接使用根目录 [`Makefile`](Makefile)：`make all`
 
 ## 版本更新日志（Changelog）
 
+### v1.7.1（2026-12-30）
+
+- **新增 Windows 标准安装程序（`tymp-studio-v1.7.1-windows-amd64-setup.exe`）**：
+  - 新增基于 Inno Setup 6 的简体中文 / 英文双语现代安装向导（[`build/windows/installer/tymp-studio.iss`](build/windows/installer/tymp-studio.iss) 与 [`scripts/build_windows_installer.ps1`](scripts/build_windows_installer.ps1)），采用 LZMA2 高压缩单文件分发。
+  - 默认以当前用户模式安装至 `%LOCALAPPDATA%\Programs\Tymp Studio`（免 UAC 弹窗），同时支持管理员选择「为所有用户安装」；自动记忆旧安装目录与附加选项以实现无缝覆盖升级，并严格保留个人乐谱工作区、设置及已下载声库/模型。
+  - 内置桌面与开始菜单快捷方式、控制面板标准卸载项以及可选 **`.tymp` 文件双击关联**（关联后双击电脑任意 `.tymp` 乐谱即可直接用 Tymp Studio 打开编辑）；打包完整涵盖桌面主程序、`tymp-studio-server.exe`、`tymp-server.exe`、`core/*.exe`、`svs_worker/` 与 `audio_worker/`。
+- **桌面端全面支持自动检查更新与应用内一键下载安装**：
+  - 新增桌面专属 Go 原生更新引擎（[`internal/desktopupdater`](internal/desktopupdater/updater.go) + [`routes_desktop_update.go`](internal/server/routes_desktop_update.go)，仅桌面回环会话可用、远端服务端恒返回 404），彻底绕过 WebView2 CORS 限制并复用与 Android 端一致的 **官方服务器（`https://xingxu-fz.fun`）→ Gitee → GitHub** 静默回退链及 HTTPS 主机白名单 / 防降级 / SSRF 防护。
+  - 支持流式实时进度条下载、可中断取消、Windows PE (`MZ`) / ZIP (`PK`) 魔数与 HTML 登录墙拦截、强制 **SHA-256 完整性校验**（不匹配自动清理临时文件），并在启动安装程序前进行**未保存乐谱守护**（若当前有未保存编辑，提供「保存乐谱并立即安装」/「保留当前窗口启动安装」/「在文件夹中显示」），无未保存改动时自动关闭旧进程并在安装完成后重新启动新版。
+  - 桌面端启动后每 12 小时静默检查一次更新（可在设置或更新窗一键关闭），顶栏及 `···` 溢出菜单、设置面板、`Ctrl+K` 命令面板与崩溃恢复页（`CrashRecoveryPanel`）均全面接入桌面端检查与修复更新；官方自动更新源同步分发 Windows 安装包 `.exe`（含内嵌 SHA-256）与 Android APK / Web OTA；Android `versionCode` 升级至 `20`。
+
 ### v1.7.0（2026-12-29）
 
 - **彻底修复桌面端五线谱（OSMD）与矢量简谱（SVG）预览问题并新增独立大窗预览**：

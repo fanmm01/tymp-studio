@@ -1,0 +1,737 @@
+// Package desktopupdater implements the Desktop-only CORS-free update checker,
+// verified installer downloader, and Windows Setup launcher for Tymp Studio.
+// It is wired strictly when app.Options.IsDesktop == true and never exposed on remote servers.
+package desktopupdater
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	MaxTextBytes       = 2 << 20   // 2 MiB for Release JSON / SHA256SUMS text
+	MaxInstallerBytes  = 300 << 20 // 300 MiB hard cap for Windows installer / ZIP
+	MaxRedirectHops    = 8
+	progressThrottleMs = 120
+)
+
+var (
+	safeFileNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	sha256HexRe    = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+)
+
+// ProgressEvent is emitted over Wails/SSE during installer downloads.
+type ProgressEvent struct {
+	Phase      string `json:"phase"` // idle | connecting | downloading | verifying | ready | error | cancelled
+	Downloaded int64  `json:"downloaded"`
+	Total      int64  `json:"total"`
+	Percent    int    `json:"percent"`
+	FileName   string `json:"fileName,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// TextResponse mirrors Capacitor TympAppUpdater.fetchText for frontend parity.
+type TextResponse struct {
+	Status      int    `json:"status"`
+	ContentType string `json:"contentType"`
+	FinalURL    string `json:"finalUrl"`
+	Text        string `json:"text"`
+}
+
+// DownloadRequest describes a Desktop installer or portable ZIP download.
+type DownloadRequest struct {
+	URL            string `json:"url"`
+	Version        string `json:"version"`
+	FileName       string `json:"fileName,omitempty"`
+	ExpectedSHA256 string `json:"expectedSha256,omitempty"`
+}
+
+// DownloadResult describes a completed and verified Desktop update file.
+type DownloadResult struct {
+	Status         string `json:"status"` // ready
+	FileName       string `json:"fileName"`
+	FilePath       string `json:"filePath"`
+	Kind           string `json:"kind"` // installer | portable-zip
+	Bytes          int64  `json:"bytes"`
+	SHA256         string `json:"sha256"`
+	SHA256Verified bool   `json:"sha256Verified"`
+	Version        string `json:"version"`
+}
+
+// StatusSnapshot reports live Desktop updater state.
+type StatusSnapshot struct {
+	Platform    string          `json:"platform"`
+	Arch        string          `json:"arch"`
+	CanInstall  bool            `json:"canInstall"`
+	Downloading bool            `json:"downloading"`
+	Progress    ProgressEvent   `json:"progress"`
+	ReadyFile   *DownloadResult `json:"readyFile,omitempty"`
+}
+
+// Manager coordinates CORS-free update metadata fetches, streaming verified downloads,
+// and detached Windows installer execution.
+type Manager struct {
+	updatesDir string
+	onProgress func(ProgressEvent)
+
+	// AllowTestHTTP permits loopback httptest.Server URLs strictly inside unit tests.
+	AllowTestHTTP bool
+
+	mu          sync.Mutex
+	downloading bool
+	cancelFn    context.CancelFunc
+	progress    ProgressEvent
+	lastReady   *DownloadResult
+}
+
+// DefaultUpdatesDir returns the OS user cache directory for Desktop updates.
+func DefaultUpdatesDir() string {
+	if base, err := os.UserCacheDir(); err == nil && strings.TrimSpace(base) != "" {
+		return filepath.Join(base, "TympStudio", "updates")
+	}
+	return filepath.Join(os.TempDir(), "TympStudio-updates")
+}
+
+// New creates a Desktop updater manager storing verified downloads in updatesDir.
+func New(updatesDir string, onProgress func(ProgressEvent)) *Manager {
+	if strings.TrimSpace(updatesDir) == "" {
+		updatesDir = DefaultUpdatesDir()
+	}
+	return &Manager{
+		updatesDir: updatesDir,
+		onProgress: onProgress,
+		progress:   ProgressEvent{Phase: "idle"},
+	}
+}
+
+// Close cancels any active download cleanly during desktop shutdown.
+func (m *Manager) Close() {
+	m.Cancel()
+}
+
+// Status returns a race-free snapshot of current download progress and ready file.
+func (m *Manager) Status() StatusSnapshot {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var readyCopy *DownloadResult
+	if m.lastReady != nil {
+		cp := *m.lastReady
+		readyCopy = &cp
+	}
+	return StatusSnapshot{
+		Platform:    runtime.GOOS,
+		Arch:        runtime.GOARCH,
+		CanInstall:  runtime.GOOS == "windows",
+		Downloading: m.downloading,
+		Progress:    m.progress,
+		ReadyFile:   readyCopy,
+	}
+}
+
+// Cancel aborts an in-flight download if any.
+func (m *Manager) Cancel() bool {
+	m.mu.Lock()
+	cancel := m.cancelFn
+	active := m.downloading
+	m.mu.Unlock()
+	if active && cancel != nil {
+		cancel()
+		return true
+	}
+	return false
+}
+
+// IsAllowedDefaultServerHTTPReleaseURL permits ONLY the exact emergency fallback IP release endpoint.
+func IsAllowedDefaultServerHTTPReleaseURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme != "http" || u.User != nil {
+		return false
+	}
+	return u.Hostname() == "154.8.155.71" &&
+		u.Port() == "27865" &&
+		strings.HasPrefix(u.Path, "/api/v1/releases/")
+}
+
+// IsAllowedReleaseURL enforces the exact same host allowlist as Android TympAppUpdaterPlugin.java.
+func IsAllowedReleaseURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	if IsAllowedDefaultServerHTTPReleaseURL(trimmed) {
+		return true
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme != "https" || u.User != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return false
+	}
+	return host == "xingxu-fz.fun" ||
+		strings.HasSuffix(host, ".xingxu-fz.fun") ||
+		host == "gitee.com" ||
+		strings.HasSuffix(host, ".gitee.com") ||
+		strings.HasSuffix(host, ".giteeusercontent.com") ||
+		strings.HasSuffix(host, ".gitcdn.gitee.com") ||
+		host == "api.github.com" ||
+		host == "github.com" ||
+		strings.HasSuffix(host, ".github.com") ||
+		host == "objects.githubusercontent.com" ||
+		host == "release-assets.githubusercontent.com" ||
+		strings.HasSuffix(host, ".githubusercontent.com")
+}
+
+// IsAllowedOpenExternalURL validates URLs before opening them in the system browser.
+func IsAllowedOpenExternalURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	if IsAllowedDefaultServerHTTPReleaseURL(trimmed) {
+		return true
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+		return false
+	}
+	return true
+}
+
+func isDisallowedRemoteIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+		// CGNAT 100.64.0.0/10 & 0.0.0.0/8
+		if v4[0] == 0 || (v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127) {
+			return true
+		}
+	}
+	return ip.IsLoopback() ||
+		ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() ||
+		ip.IsUnspecified()
+}
+
+func (m *Manager) validateURL(raw string) error {
+	if m.AllowTestHTTP {
+		u, err := url.Parse(strings.TrimSpace(raw))
+		if err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
+			h := strings.ToLower(u.Hostname())
+			if h == "127.0.0.1" || h == "localhost" || h == "::1" {
+				return nil
+			}
+		}
+	}
+	if !IsAllowedReleaseURL(raw) {
+		return errors.New("ERR_UNTRUSTED_URL: URL must use trusted official server, Gitee, or GitHub HTTPS host")
+	}
+	return nil
+}
+
+func (m *Manager) newHTTPClient(timeout time.Duration) *http.Client {
+	dialer := &net.Dialer{Timeout: 12 * time.Second, KeepAlive: 30 * time.Second}
+	tr := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   12 * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if m.AllowTestHTTP {
+				return dialer.DialContext(ctx, network, addr)
+			}
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			if host == "154.8.155.71" && port == "27865" {
+				return dialer.DialContext(ctx, network, addr)
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			var safeIP string
+			for _, ipAddr := range ips {
+				if !isDisallowedRemoteIP(ipAddr.IP) {
+					safeIP = ipAddr.IP.String()
+					break
+				}
+			}
+			if safeIP == "" {
+				return nil, errors.New("ERR_UNTRUSTED_URL: resolved address is private or loopback")
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(safeIP, port))
+		},
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= MaxRedirectHops {
+				return errors.New("ERR_UNTRUSTED_REDIRECT: too many redirects")
+			}
+			prev := via[len(via)-1].URL
+			next := req.URL
+			// Forbid HTTPS -> HTTP downgrade
+			if prev.Scheme == "https" && next.Scheme != "https" {
+				return errors.New("ERR_INSECURE_REDIRECT: refused HTTPS to HTTP downgrade")
+			}
+			if err := m.validateURL(next.String()); err != nil {
+				return fmt.Errorf("ERR_UNTRUSTED_REDIRECT: %w", err)
+			}
+			return nil
+		},
+	}
+}
+
+// FetchText performs a CORS-free GET against an allowlisted release metadata or checksum endpoint.
+func (m *Manager) FetchText(ctx context.Context, rawURL string) (*TextResponse, error) {
+	if err := m.validateURL(rawURL); err != nil {
+		return nil, err
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimSpace(rawURL), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json, application/json, text/plain;q=0.9")
+	req.Header.Set("User-Agent", "TympStudio-DesktopUpdater/1.7")
+
+	client := m.newHTTPClient(15 * time.Second)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxTextBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > MaxTextBytes {
+		return nil, errors.New("release metadata exceeds 2 MiB limit")
+	}
+	return &TextResponse{
+		Status:      resp.StatusCode,
+		ContentType: resp.Header.Get("Content-Type"),
+		FinalURL:    resp.Request.URL.String(),
+		Text:        string(body),
+	}, nil
+}
+
+func sanitizeDownloadFileName(rawName, rawURL, version string) (name string, kind string) {
+	candidate := strings.TrimSpace(rawName)
+	if candidate == "" {
+		if u, err := url.Parse(strings.TrimSpace(rawURL)); err == nil {
+			base := filepath.Base(u.Path)
+			if base != "" && base != "." && base != "/" {
+				candidate = base
+			}
+		}
+	}
+	candidate = filepath.Base(strings.ReplaceAll(candidate, "\\", "/"))
+	low := strings.ToLower(candidate)
+	switch {
+	case strings.HasSuffix(low, ".exe"):
+		kind = "installer"
+	case strings.HasSuffix(low, ".zip"):
+		kind = "portable-zip"
+	default:
+		kind = "installer"
+		cleanVer := regexp.MustCompile(`[^A-Za-z0-9._-]`).ReplaceAllString(strings.TrimSpace(version), "_")
+		if cleanVer == "" {
+			cleanVer = "latest"
+		}
+		candidate = fmt.Sprintf("tymp-studio-%s-windows-amd64-setup.exe", cleanVer)
+	}
+	if !safeFileNameRe.MatchString(candidate) {
+		cleanVer := regexp.MustCompile(`[^A-Za-z0-9._-]`).ReplaceAllString(strings.TrimSpace(version), "_")
+		if cleanVer == "" {
+			cleanVer = "latest"
+		}
+		ext := ".exe"
+		if kind == "portable-zip" {
+			ext = ".zip"
+		}
+		candidate = fmt.Sprintf("tymp-studio-%s-update%s", cleanVer, ext)
+	}
+	return candidate, kind
+}
+
+func (m *Manager) setProgress(ev ProgressEvent) {
+	m.mu.Lock()
+	m.progress = ev
+	cb := m.onProgress
+	m.mu.Unlock()
+	if cb != nil {
+		cb(ev)
+	}
+}
+
+func looksLikeHTML(head []byte, contentType string) bool {
+	ct := strings.ToLower(strings.TrimSpace(contentType))
+	if strings.Contains(ct, "text/html") || strings.Contains(ct, "application/xhtml") {
+		return true
+	}
+	trim := bytes.ToLower(bytes.TrimSpace(head))
+	return bytes.HasPrefix(trim, []byte("<!doctype html")) ||
+		bytes.HasPrefix(trim, []byte("<html")) ||
+		bytes.HasPrefix(trim, []byte("<!--"))
+}
+
+// Download streams a Windows installer (.exe) or portable archive (.zip) into updatesDir,
+// validates file magic bytes & optional SHA-256, and atomically commits it for LaunchInstaller.
+func (m *Manager) Download(ctx context.Context, req DownloadRequest) (*DownloadResult, error) {
+	if err := m.validateURL(req.URL); err != nil {
+		return nil, err
+	}
+	wantSha := strings.ToLower(strings.TrimSpace(req.ExpectedSHA256))
+	if wantSha != "" && !sha256HexRe.MatchString(wantSha) {
+		return nil, errors.New("invalid expectedSha256 format")
+	}
+
+	fileName, kind := sanitizeDownloadFileName(req.FileName, req.URL, req.Version)
+
+	dlCtx, cancel := context.WithCancel(ctx)
+	m.mu.Lock()
+	if m.downloading {
+		m.mu.Unlock()
+		cancel()
+		return nil, errors.New("已有更新包正在下载中，请等待或先取消")
+	}
+	m.downloading = true
+	m.cancelFn = cancel
+	m.progress = ProgressEvent{Phase: "connecting", Total: -1, Percent: 0, FileName: fileName}
+	m.mu.Unlock()
+
+	defer func() {
+		cancel()
+		m.mu.Lock()
+		m.downloading = false
+		m.cancelFn = nil
+		m.mu.Unlock()
+	}()
+
+	m.setProgress(ProgressEvent{Phase: "connecting", Total: -1, Percent: 0, FileName: fileName})
+
+	if err := os.MkdirAll(m.updatesDir, 0o755); err != nil {
+		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+		return nil, err
+	}
+
+	httpReq, err := http.NewRequestWithContext(dlCtx, http.MethodGet, strings.TrimSpace(req.URL), nil)
+	if err != nil {
+		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+		return nil, err
+	}
+	httpReq.Header.Set("User-Agent", "TympStudio-DesktopUpdater/1.7")
+
+	client := m.newHTTPClient(10 * time.Minute)
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		if errors.Is(dlCtx.Err(), context.Canceled) {
+			m.setProgress(ProgressEvent{Phase: "cancelled", FileName: fileName})
+			return nil, errors.New("ERR_CANCELLED: download cancelled")
+		}
+		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		err = fmt.Errorf("下载服务器返回 HTTP %d", resp.StatusCode)
+		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+		return nil, err
+	}
+	if resp.ContentLength > MaxInstallerBytes {
+		err = fmt.Errorf("安装包体积超限 (%d bytes)", resp.ContentLength)
+		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+		return nil, err
+	}
+
+	var rnd [8]byte
+	_, _ = rand.Read(rnd[:])
+	tmpPath := filepath.Join(m.updatesDir, ".tmp-"+hex.EncodeToString(rnd[:])+"-"+fileName)
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+		return nil, err
+	}
+	cleanupTmp := true
+	defer func() {
+		_ = f.Close()
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	hasher := sha256.New()
+	total := resp.ContentLength
+	var downloaded int64
+	var headBuf []byte
+	buf := make([]byte, 32*1024)
+	lastEmit := time.Now()
+
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			if len(headBuf) < 512 {
+				need := 512 - len(headBuf)
+				if need > len(chunk) {
+					need = len(chunk)
+				}
+				headBuf = append(headBuf, chunk[:need]...)
+				if len(headBuf) >= 16 && looksLikeHTML(headBuf, resp.Header.Get("Content-Type")) {
+					err = errors.New("ERR_HTML_RESPONSE: download returned HTML page instead of binary package")
+					m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+					return nil, err
+				}
+			}
+			downloaded += int64(n)
+			if downloaded > MaxInstallerBytes {
+				err = errors.New("下载体积超过 300 MiB 安全上限")
+				m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+				return nil, err
+			}
+			if _, werr := f.Write(chunk); werr != nil {
+				m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: werr.Error()})
+				return nil, werr
+			}
+			_, _ = hasher.Write(chunk)
+
+			if time.Since(lastEmit) >= time.Duration(progressThrottleMs)*time.Millisecond {
+				pct := -1
+				if total > 0 {
+					pct = int((downloaded * 100) / total)
+					if pct > 99 {
+						pct = 99
+					}
+				}
+				m.setProgress(ProgressEvent{
+					Phase:      "downloading",
+					Downloaded: downloaded,
+					Total:      total,
+					Percent:    pct,
+					FileName:   fileName,
+				})
+				lastEmit = time.Now()
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			if errors.Is(dlCtx.Err(), context.Canceled) {
+				m.setProgress(ProgressEvent{Phase: "cancelled", Downloaded: downloaded, Total: total, FileName: fileName})
+				return nil, errors.New("ERR_CANCELLED: download cancelled")
+			}
+			m.setProgress(ProgressEvent{Phase: "error", Downloaded: downloaded, Total: total, FileName: fileName, Error: rerr.Error()})
+			return nil, rerr
+		}
+	}
+
+	m.setProgress(ProgressEvent{
+		Phase:      "verifying",
+		Downloaded: downloaded,
+		Total:      total,
+		Percent:    99,
+		FileName:   fileName,
+	})
+
+	if downloaded < 64 || looksLikeHTML(headBuf, resp.Header.Get("Content-Type")) {
+		err = errors.New("ERR_HTML_RESPONSE: downloaded file is empty or HTML")
+		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+		return nil, err
+	}
+	if kind == "installer" && (len(headBuf) < 2 || headBuf[0] != 'M' || headBuf[1] != 'Z') {
+		err = errors.New("ERR_NOT_INSTALLER: downloaded .exe does not start with valid Windows PE (MZ) header")
+		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+		return nil, err
+	}
+	if kind == "portable-zip" && (len(headBuf) < 4 || headBuf[0] != 'P' || headBuf[1] != 'K' || headBuf[2] != 0x03 || headBuf[3] != 0x04) {
+		err = errors.New("ERR_NOT_ARCHIVE: downloaded .zip does not start with valid ZIP header")
+		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+		return nil, err
+	}
+
+	gotSha := hex.EncodeToString(hasher.Sum(nil))
+	verified := false
+	if wantSha != "" {
+		if subtle.ConstantTimeCompare([]byte(gotSha), []byte(wantSha)) != 1 {
+			err = fmt.Errorf("ERR_SHA256_MISMATCH: expected %s, got %s", wantSha, gotSha)
+			m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+			return nil, err
+		}
+		verified = true
+	}
+
+	if err := f.Sync(); err != nil {
+		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+		return nil, err
+	}
+
+	dstPath := filepath.Join(m.updatesDir, fileName)
+	_ = os.Remove(dstPath)
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+		return nil, err
+	}
+	cleanupTmp = false
+	m.pruneOldFiles(fileName)
+
+	res := &DownloadResult{
+		Status:         "ready",
+		FileName:       fileName,
+		FilePath:       dstPath,
+		Kind:           kind,
+		Bytes:          downloaded,
+		SHA256:         gotSha,
+		SHA256Verified: verified,
+		Version:        strings.TrimSpace(req.Version),
+	}
+	m.mu.Lock()
+	m.lastReady = res
+	m.progress = ProgressEvent{
+		Phase:      "ready",
+		Downloaded: downloaded,
+		Total:      downloaded,
+		Percent:    100,
+		FileName:   fileName,
+	}
+	cb := m.onProgress
+	ev := m.progress
+	m.mu.Unlock()
+	if cb != nil {
+		cb(ev)
+	}
+	cp := *res
+	return &cp, nil
+}
+
+func (m *Manager) pruneOldFiles(keepName string) {
+	entries, err := os.ReadDir(m.updatesDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		n := e.Name()
+		if n == keepName || strings.HasPrefix(n, ".tmp-") {
+			continue
+		}
+		_ = os.Remove(filepath.Join(m.updatesDir, n))
+	}
+}
+
+func (m *Manager) resolveVerifiedFile(fileName string) (string, error) {
+	name := strings.TrimSpace(fileName)
+	if name == "" {
+		m.mu.Lock()
+		if m.lastReady != nil {
+			name = m.lastReady.FileName
+		}
+		m.mu.Unlock()
+	}
+	if !safeFileNameRe.MatchString(name) || strings.Contains(name, "..") {
+		return "", errors.New("invalid update file name")
+	}
+	absRoot, err := filepath.Abs(m.updatesDir)
+	if err != nil {
+		return "", err
+	}
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return "", err
+	}
+	candidate := filepath.Join(realRoot, name)
+	realTarget, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(realRoot, realTarget)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || strings.ContainsAny(rel, `/\`) {
+		return "", errors.New("update file escapes updates directory")
+	}
+	fi, err := os.Stat(realTarget)
+	if err != nil || !fi.Mode().IsRegular() {
+		return "", os.ErrNotExist
+	}
+	return realTarget, nil
+}
+
+// LaunchInstaller starts a previously downloaded, verified Windows .exe installer detached from this process.
+func (m *Manager) LaunchInstaller(fileName string, silent bool) (string, error) {
+	absPath, err := m.resolveVerifiedFile(fileName)
+	if err != nil {
+		return "", err
+	}
+	if !strings.HasSuffix(strings.ToLower(absPath), ".exe") {
+		return "", errors.New("only verified .exe installers can be launched directly")
+	}
+	hdr := make([]byte, 2)
+	f, err := os.Open(absPath)
+	if err != nil {
+		return "", err
+	}
+	_, rerr := io.ReadFull(f, hdr)
+	_ = f.Close()
+	if rerr != nil || hdr[0] != 'M' || hdr[1] != 'Z' {
+		return "", errors.New("ERR_NOT_INSTALLER: target file is not a valid Windows executable")
+	}
+	if err := launchWindowsInstaller(absPath, silent); err != nil {
+		return "", err
+	}
+	return absPath, nil
+}
+
+// RevealInFolder opens the OS file manager highlighting the downloaded update package.
+func (m *Manager) RevealInFolder(fileName string) (string, error) {
+	absPath, err := m.resolveVerifiedFile(fileName)
+	if err != nil {
+		return "", err
+	}
+	if err := revealFileInOS(absPath); err != nil {
+		return "", err
+	}
+	return absPath, nil
+}
+
+// OpenExternalURL opens an allowlisted release URL in the user's default system browser.
+func (m *Manager) OpenExternalURL(rawURL string) error {
+	if !IsAllowedOpenExternalURL(rawURL) {
+		return errors.New("only https:// or official release URLs can be opened externally")
+	}
+	return openURLInOS(strings.TrimSpace(rawURL))
+}

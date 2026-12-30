@@ -4,6 +4,8 @@
  * cleanly across Desktop Wails, Self-Hosted Web, PWA, Android APK, and iOS IPA with zero bundler bloat.
  */
 
+import { desktopOpenExternalUrl, isDesktopUpdateSupported } from './desktopUpdaterBridge';
+
 type CapListenerHandle = { remove: () => Promise<void> | void };
 type CapListenerResult = CapListenerHandle | Promise<CapListenerHandle> | void;
 
@@ -661,6 +663,10 @@ export async function openExternalHttpsUrl(url: string): Promise<void> {
   const updater = getCap()?.Plugins?.TympAppUpdater;
   if (isCapacitorNative() && updater?.openExternalUrl) {
     await updater.openExternalUrl({ url });
+    return;
+  }
+  if (isDesktopUpdateSupported()) {
+    await desktopOpenExternalUrl(url);
     return;
   }
   if (typeof window !== 'undefined' && typeof window.open === 'function') {

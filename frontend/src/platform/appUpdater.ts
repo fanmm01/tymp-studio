@@ -11,8 +11,9 @@ import {
   nativeFetchReleaseText,
   nativeGetActiveBundleInfo,
 } from './mobileBridge';
+import { desktopFetchReleaseText } from './desktopUpdaterBridge';
 
-export const APP_BUNDLE_VERSION: string = (pkg as { version?: string }).version || '1.7.0';
+export const APP_BUNDLE_VERSION: string = (pkg as { version?: string }).version || '1.7.1';
 
 export type UpdateSourcePolicy =
   | 'server-first'
@@ -60,6 +61,11 @@ export interface UpdateCheckResult {
   apkName: string | null;
   apkSize: number | null;
   expectedSha256: string | null;
+  windowsUrl?: string | null;
+  windowsName?: string | null;
+  windowsSize?: number | null;
+  windowsKind?: 'installer' | 'portable-zip' | null;
+  windowsExpectedSha256?: string | null;
   webBundle?: WebBundleUpdateInfo | null;
   releasePageUrl: string;
   errorMessage: string | null;
@@ -258,6 +264,41 @@ export function pickPreferredApkAsset(assets: ReleaseAssetInfo[]): ReleaseAssetI
   return [...apks].sort((a, b) => score(b.name) - score(a.name))[0];
 }
 
+export interface PreferredWindowsAsset {
+  asset: ReleaseAssetInfo;
+  kind: 'installer' | 'portable-zip';
+}
+
+/**
+ * Picks the best Windows desktop update package from a Release asset list:
+ * 1. Dedicated Windows Setup installer (.exe) such as `tymp-studio-vX.Y.Z-windows-amd64-setup.exe`
+ * 2. Portable Windows desktop archive (.zip) such as `tymp-studio-vX.Y.Z-windows-amd64.zip`
+ * Strictly ignores headless/web server binaries (`tymp-server.exe`, `tymp-studio-server.exe`).
+ */
+export function pickPreferredWindowsAsset(assets: ReleaseAssetInfo[]): PreferredWindowsAsset | null {
+  const candidates: Array<{ asset: ReleaseAssetInfo; kind: 'installer' | 'portable-zip'; score: number }> = [];
+  for (const a of assets) {
+    if (!isSafeReleaseDownloadUrl(a.downloadUrl)) continue;
+    const n = a.name.toLowerCase();
+    if (n.includes('tymp-server') || n.includes('studio-server')) continue;
+    if (/\.exe$/i.test(n) && (n.includes('setup') || n.includes('installer') || n.includes('windows'))) {
+      let score = 100;
+      if (n.includes('setup') || n.includes('installer')) score += 40;
+      if (n.includes('amd64') || n.includes('x64') || n.includes('win64')) score += 20;
+      if (n.includes('tymp-studio')) score += 15;
+      candidates.push({ asset: a, kind: 'installer', score });
+    } else if (/\.zip$/i.test(n) && (n.includes('windows') || n.includes('win64') || n.includes('win-')) && !n.includes('web')) {
+      let score = 50;
+      if (n.includes('amd64') || n.includes('x64')) score += 15;
+      if (n.includes('tymp-studio')) score += 10;
+      candidates.push({ asset: a, kind: 'portable-zip', score });
+    }
+  }
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => b.score - a.score);
+  return { asset: candidates[0].asset, kind: candidates[0].kind };
+}
+
 export function extractSha256FromText(text: string, targetFileName?: string | null): string | null {
   if (!text) return null;
   const lines = text.split(/\r?\n/);
@@ -289,6 +330,10 @@ async function defaultFetchText(url: string): Promise<HttpTextResponse> {
   const nativeRes = await nativeFetchReleaseText(url);
   if (nativeRes) {
     return { status: nativeRes.status, text: nativeRes.text };
+  }
+  const desktopRes = await desktopFetchReleaseText(url);
+  if (desktopRes) {
+    return { status: desktopRes.status, text: desktopRes.text };
   }
   const ctrl = new AbortController();
   const timer = globalThis.setTimeout(() => ctrl.abort(), 10_000);
@@ -730,6 +775,11 @@ export async function checkForAppUpdate(opts?: {
       apkName: null,
       apkSize: null,
       expectedSha256: null,
+      windowsUrl: null,
+      windowsName: null,
+      windowsSize: null,
+      windowsKind: null,
+      windowsExpectedSha256: null,
       releasePageUrl: defaultReleasePage,
       errorMessage:
         errMsg ||
@@ -742,7 +792,13 @@ export async function checkForAppUpdate(opts?: {
 
   const newer = isNewerVersion(resolved.version, currentVersion);
   const apkAsset = pickPreferredApkAsset(resolved.assets);
-  const expectedSha256 = newer ? await resolveExpectedSha256(resolved, apkAsset, fetchText) : null;
+  const winPicked = pickPreferredWindowsAsset(resolved.assets);
+  const [expectedSha256, windowsExpectedSha256] = newer
+    ? await Promise.all([
+        resolveExpectedSha256(resolved, apkAsset, fetchText),
+        resolveExpectedSha256(resolved, winPicked?.asset ?? null, fetchText),
+      ])
+    : [null, null];
 
   let webBundle: WebBundleUpdateInfo | null = resolved.webBundle ?? null;
   if (!webBundle && newer) {
@@ -776,6 +832,11 @@ export async function checkForAppUpdate(opts?: {
     apkName: apkAsset?.name ?? null,
     apkSize: apkAsset?.size ?? null,
     expectedSha256,
+    windowsUrl: winPicked?.asset.downloadUrl ?? null,
+    windowsName: winPicked?.asset.name ?? null,
+    windowsSize: winPicked?.asset.size ?? null,
+    windowsKind: winPicked?.kind ?? null,
+    windowsExpectedSha256,
     webBundle,
     releasePageUrl: resolved.releasePageUrl,
     errorMessage: null,
