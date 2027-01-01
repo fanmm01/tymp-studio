@@ -124,3 +124,82 @@ func TestServerHostedReleasesEndpoints(t *testing.T) {
 		t.Fatalf("expected 404 when releasesDir unset, got %d", noRec.Code)
 	}
 }
+
+func TestServerHostedReleasesDeltaAssetsAndManifest(t *testing.T) {
+	wsDir := t.TempDir()
+	relDir := t.TempDir()
+
+	deltaBytes := append([]byte("TYMPDLT1"), []byte(strings.Repeat("D", 96))...)
+	webDeltaBytes := append([]byte{'P', 'K', 0x03, 0x04}, []byte(strings.Repeat("W", 80))...)
+	if err := os.WriteFile(filepath.Join(relDir, "tymp-studio-1.7.4-to-1.7.5.apkdelta"), deltaBytes, 0o644); err != nil {
+		t.Fatalf("write apkdelta: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(relDir, "tymp-studio-v1.7.4-to-1.7.5-web-ota-delta.zip"), webDeltaBytes, 0o644); err != nil {
+		t.Fatalf("write web delta: %v", err)
+	}
+	manifestJSON := `{
+		"tag_name": "v1.7.5",
+		"versionCode": 24,
+		"apkDeltas": [{
+			"fromVersionCode": 23,
+			"fromVersion": "1.7.4",
+			"fromSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			"name": "tymp-studio-1.7.4-to-1.7.5.apkdelta",
+			"patchSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			"targetSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+			"targetSize": 41500000
+		}],
+		"webBundleDeltas": [{
+			"fromVersion": "1.7.4",
+			"toVersion": "1.7.5",
+			"name": "tymp-studio-v1.7.4-to-1.7.5-web-ota-delta.zip",
+			"sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+			"minNativeVersionCode": 23
+		}],
+		"assets": []
+	}`
+	if err := os.WriteFile(filepath.Join(relDir, "latest.json"), []byte(manifestJSON), 0o644); err != nil {
+		t.Fatalf("write latest.json: %v", err)
+	}
+
+	svc, err := app.NewService(app.Options{
+		WorkspaceDir: wsDir,
+		CoreDir:      "none",
+		DisableAI:    true,
+		AuthConfig:   auth.Config{BindAddr: "127.0.0.1:0"},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close()
+
+	hs := New(svc, nil)
+	defer hs.Close()
+	hs.SetReleasesDir(relDir)
+	hs.SetPublicBaseURL("https://xingxu-fz.fun")
+
+	rec := httptest.NewRecorder()
+	hs.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/releases/latest", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("latest status %d: %s", rec.Code, rec.Body.String())
+	}
+	var parsed hostedReleaseManifest
+	if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(parsed.ApkDeltas) != 1 || parsed.ApkDeltas[0].PatchSize != int64(len(deltaBytes)) {
+		t.Fatalf("unexpected apkDeltas: %+v", parsed.ApkDeltas)
+	}
+	if parsed.ApkDeltas[0].URL != "https://xingxu-fz.fun/api/v1/releases/download/tymp-studio-1.7.4-to-1.7.5.apkdelta" {
+		t.Fatalf("unexpected apkDelta URL: %q", parsed.ApkDeltas[0].URL)
+	}
+	if len(parsed.WebBundleDeltas) != 1 || parsed.WebBundleDeltas[0].Size != int64(len(webDeltaBytes)) {
+		t.Fatalf("unexpected webBundleDeltas: %+v", parsed.WebBundleDeltas)
+	}
+
+	dlRec := httptest.NewRecorder()
+	hs.Handler().ServeHTTP(dlRec, httptest.NewRequest(http.MethodGet, "/api/v1/releases/download/tymp-studio-1.7.4-to-1.7.5.apkdelta", nil))
+	if dlRec.Code != http.StatusOK || dlRec.Body.Len() != len(deltaBytes) {
+		t.Fatalf("expected 200 and %d delta bytes, got %d (%d B)", len(deltaBytes), dlRec.Code, dlRec.Body.Len())
+	}
+}

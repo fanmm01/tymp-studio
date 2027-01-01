@@ -13,7 +13,7 @@ import {
 } from './mobileBridge';
 import { desktopFetchReleaseText } from './desktopUpdaterBridge';
 
-export const APP_BUNDLE_VERSION: string = (pkg as { version?: string }).version || '1.7.4';
+export const APP_BUNDLE_VERSION: string = (pkg as { version?: string }).version || '1.7.5';
 
 export type UpdateSourcePolicy =
   | 'server-first'
@@ -26,6 +26,8 @@ export type ResolvedUpdateSource = 'server' | 'gitee' | 'github';
 export interface UpdatePreferences {
   sourcePolicy: UpdateSourcePolicy;
   autoCheckOnLaunch: boolean;
+  preferIncrementalUpdate: boolean;
+  allowBackgroundDownload: boolean;
   skippedVersion: string | null;
   lastCheckedAt: number;
   policyVersion?: number;
@@ -46,10 +48,33 @@ export interface WebBundleUpdateInfo {
   minNativeVersionCode: number;
 }
 
+export interface ApkDeltaUpdateInfo {
+  fromVersionCode: number;
+  fromVersion: string;
+  fromSha256: string;
+  name: string;
+  url: string;
+  patchSha256: string;
+  patchSize: number | null;
+  targetSha256: string;
+  targetSize: number | null;
+}
+
+export interface WebBundleDeltaUpdateInfo {
+  fromVersion: string;
+  toVersion: string;
+  name: string;
+  url: string;
+  sha256: string;
+  size: number | null;
+  minNativeVersionCode: number;
+}
+
 export interface UpdateCheckResult {
   status: 'update-available' | 'up-to-date' | 'no-release' | 'error';
   currentVersion: string;
   currentVersionCode: number | null;
+  installedApkSha256?: string | null;
   latestVersion: string | null;
   releaseTag: string | null;
   releaseName: string | null;
@@ -61,12 +86,14 @@ export interface UpdateCheckResult {
   apkName: string | null;
   apkSize: number | null;
   expectedSha256: string | null;
+  apkDelta?: ApkDeltaUpdateInfo | null;
   windowsUrl?: string | null;
   windowsName?: string | null;
   windowsSize?: number | null;
   windowsKind?: 'installer' | 'portable-zip' | null;
   windowsExpectedSha256?: string | null;
   webBundle?: WebBundleUpdateInfo | null;
+  webBundleDelta?: WebBundleDeltaUpdateInfo | null;
   releasePageUrl: string;
   errorMessage: string | null;
   checkedAt: number;
@@ -86,6 +113,8 @@ export const GITHUB_REPO = 'tymp-studio';
 const DEFAULT_PREFS: UpdatePreferences = {
   sourcePolicy: 'server-first',
   autoCheckOnLaunch: true,
+  preferIncrementalUpdate: true,
+  allowBackgroundDownload: true,
   skippedVersion: null,
   lastCheckedAt: 0,
   policyVersion: CURRENT_POLICY_VERSION,
@@ -118,6 +147,8 @@ export function loadUpdatePrefs(): UpdatePreferences {
     return {
       sourcePolicy: policy,
       autoCheckOnLaunch: parsed.autoCheckOnLaunch !== false,
+      preferIncrementalUpdate: parsed.preferIncrementalUpdate !== false,
+      allowBackgroundDownload: parsed.allowBackgroundDownload !== false,
       skippedVersion: typeof parsed.skippedVersion === 'string' && parsed.skippedVersion.trim() ? parsed.skippedVersion.trim() : null,
       lastCheckedAt: typeof parsed.lastCheckedAt === 'number' && Number.isFinite(parsed.lastCheckedAt) ? parsed.lastCheckedAt : 0,
       policyVersion: CURRENT_POLICY_VERSION,
@@ -367,6 +398,26 @@ interface RawReleaseRecord {
     size?: number;
     minNativeVersionCode?: number;
   };
+  apkDeltas?: Array<{
+    fromVersionCode?: number;
+    fromVersion?: string;
+    fromSha256?: string;
+    name?: string;
+    url?: string;
+    patchSha256?: string;
+    patchSize?: number;
+    targetSha256?: string;
+    targetSize?: number;
+  }>;
+  webBundleDeltas?: Array<{
+    fromVersion?: string;
+    toVersion?: string;
+    name?: string;
+    url?: string;
+    sha256?: string;
+    size?: number;
+    minNativeVersionCode?: number;
+  }>;
   assets?: Array<{
     name?: string;
     browser_download_url?: string;
@@ -385,6 +436,8 @@ interface ParsedSourceRelease {
   releasePageUrl: string;
   assets: ReleaseAssetInfo[];
   webBundle?: WebBundleUpdateInfo | null;
+  apkDeltas?: ApkDeltaUpdateInfo[];
+  webBundleDeltas?: WebBundleDeltaUpdateInfo[];
 }
 
 function resolveMaybeRelativeUrl(rawUrl: string, baseUrl?: string): string {
@@ -486,6 +539,52 @@ async function fetchLatestFromServer(
               };
             }
           }
+          const parsedApkDeltas: ApkDeltaUpdateInfo[] = [];
+          if (Array.isArray(rec.apkDeltas)) {
+            for (const d of rec.apkDeltas) {
+              const dUrl = typeof d?.url === 'string' ? resolveMaybeRelativeUrl(d.url, base) : '';
+              const fromSha = typeof d?.fromSha256 === 'string' ? d.fromSha256.trim().toLowerCase() : '';
+              const patchSha = typeof d?.patchSha256 === 'string' ? d.patchSha256.trim().toLowerCase() : '';
+              const targetSha = typeof d?.targetSha256 === 'string' ? d.targetSha256.trim().toLowerCase() : '';
+              if (
+                isSafeReleaseDownloadUrl(dUrl) &&
+                /^[0-9a-f]{64}$/.test(fromSha) &&
+                /^[0-9a-f]{64}$/.test(patchSha) &&
+                /^[0-9a-f]{64}$/.test(targetSha)
+              ) {
+                parsedApkDeltas.push({
+                  fromVersionCode: typeof d.fromVersionCode === 'number' ? d.fromVersionCode : 0,
+                  fromVersion: normalizeVersionTag(d.fromVersion || ''),
+                  fromSha256: fromSha,
+                  name: typeof d.name === 'string' && d.name.trim() ? d.name.trim() : dUrl.split('/').pop() || 'update.apkdelta',
+                  url: dUrl,
+                  patchSha256: patchSha,
+                  patchSize: typeof d.patchSize === 'number' && Number.isFinite(d.patchSize) ? d.patchSize : null,
+                  targetSha256: targetSha,
+                  targetSize: typeof d.targetSize === 'number' && Number.isFinite(d.targetSize) ? d.targetSize : null,
+                });
+              }
+            }
+          }
+          const parsedWebDeltas: WebBundleDeltaUpdateInfo[] = [];
+          if (Array.isArray(rec.webBundleDeltas)) {
+            for (const d of rec.webBundleDeltas) {
+              const dUrl = typeof d?.url === 'string' ? resolveMaybeRelativeUrl(d.url, base) : '';
+              const dSha = typeof d?.sha256 === 'string' ? d.sha256.trim().toLowerCase() : '';
+              const fromVer = normalizeVersionTag(d?.fromVersion || '');
+              if (isSafeReleaseDownloadUrl(dUrl) && /^[0-9a-f]{64}$/.test(dSha) && fromVer) {
+                parsedWebDeltas.push({
+                  fromVersion: fromVer,
+                  toVersion: normalizeVersionTag(d.toVersion || tag),
+                  name: typeof d.name === 'string' && d.name.trim() ? d.name.trim() : dUrl.split('/').pop() || 'web-ota-delta.zip',
+                  url: dUrl,
+                  sha256: dSha,
+                  size: typeof d.size === 'number' && Number.isFinite(d.size) ? d.size : null,
+                  minNativeVersionCode: typeof d.minNativeVersionCode === 'number' ? d.minNativeVersionCode : 0,
+                });
+              }
+            }
+          }
           return {
             release: {
               source: 'server',
@@ -497,6 +596,8 @@ async function fetchLatestFromServer(
               releasePageUrl: htmlUrl,
               assets: normalizeAssets(rec.assets, base),
               webBundle: parsedWebBundle,
+              apkDeltas: parsedApkDeltas,
+              webBundleDeltas: parsedWebDeltas,
             },
             noRelease: false,
             error: null,
@@ -648,6 +749,7 @@ export async function checkForAppUpdate(opts?: {
   policy?: UpdateSourcePolicy;
   currentVersion?: string;
   currentVersionCode?: number | null;
+  installedApkSha256?: string | null;
   fetchText?: FetchTextFn;
   recordTimestamp?: boolean;
   serverBaseUrls?: string[];
@@ -659,18 +761,22 @@ export async function checkForAppUpdate(opts?: {
 
   let currentVersion = opts?.currentVersion ?? APP_BUNDLE_VERSION;
   let currentVersionCode = opts?.currentVersionCode ?? null;
-  if (!opts?.currentVersion) {
+  let installedApkSha256 = opts?.installedApkSha256 ?? null;
+  if (!opts?.currentVersion || !installedApkSha256) {
     const [nativeInfo, otaInfo] = await Promise.all([
       getNativeAppInfo().catch(() => null),
       nativeGetActiveBundleInfo().catch(() => null),
     ]);
     if (nativeInfo) {
-      currentVersionCode = nativeInfo.versionCode;
-      if (nativeInfo.versionName && compareSemver(nativeInfo.versionName, currentVersion) > 0) {
+      if (currentVersionCode === null) currentVersionCode = nativeInfo.versionCode;
+      if (!installedApkSha256 && nativeInfo.installedApkSha256 && /^[0-9a-f]{64}$/i.test(nativeInfo.installedApkSha256)) {
+        installedApkSha256 = nativeInfo.installedApkSha256.toLowerCase();
+      }
+      if (!opts?.currentVersion && nativeInfo.versionName && compareSemver(nativeInfo.versionName, currentVersion) > 0) {
         currentVersion = nativeInfo.versionName;
       }
     }
-    if (otaInfo?.isOtaActive && otaInfo.activeVersion && compareSemver(otaInfo.activeVersion, currentVersion) > 0) {
+    if (!opts?.currentVersion && otaInfo?.isOtaActive && otaInfo.activeVersion && compareSemver(otaInfo.activeVersion, currentVersion) > 0) {
       currentVersion = otaInfo.activeVersion;
     }
   }
@@ -817,10 +923,44 @@ export async function checkForAppUpdate(opts?: {
     }
   }
 
+  // Match an eligible APK binary delta strictly by installed base APK SHA-256 (and versionCode when present)
+  let matchedApkDelta: ApkDeltaUpdateInfo | null = null;
+  if (newer && installedApkSha256 && Array.isArray(resolved.apkDeltas) && resolved.apkDeltas.length > 0) {
+    const found = resolved.apkDeltas.find((d) => {
+      if (d.fromSha256 !== installedApkSha256) return false;
+      if (d.fromVersionCode > 0 && currentVersionCode !== null && d.fromVersionCode !== currentVersionCode) {
+        return false;
+      }
+      if (apkAsset?.size && d.patchSize && d.patchSize >= apkAsset.size) {
+        return false;
+      }
+      return true;
+    });
+    if (found) matchedApkDelta = found;
+  }
+
+  // Match an eligible incremental Web OTA delta by current active web version
+  let matchedWebDelta: WebBundleDeltaUpdateInfo | null = null;
+  if (newer && Array.isArray(resolved.webBundleDeltas) && resolved.webBundleDeltas.length > 0) {
+    const curNorm = normalizeVersionTag(currentVersion);
+    const found = resolved.webBundleDeltas.find((d) => {
+      if (normalizeVersionTag(d.fromVersion) !== curNorm) return false;
+      if (d.minNativeVersionCode > 0 && currentVersionCode !== null && currentVersionCode < d.minNativeVersionCode) {
+        return false;
+      }
+      if (webBundle?.size && d.size && d.size >= webBundle.size) {
+        return false;
+      }
+      return true;
+    });
+    if (found) matchedWebDelta = found;
+  }
+
   return {
     status: newer ? 'update-available' : 'up-to-date',
     currentVersion,
     currentVersionCode,
+    installedApkSha256,
     latestVersion: resolved.version,
     releaseTag: resolved.tag,
     releaseName: resolved.name,
@@ -832,12 +972,14 @@ export async function checkForAppUpdate(opts?: {
     apkName: apkAsset?.name ?? null,
     apkSize: apkAsset?.size ?? null,
     expectedSha256,
+    apkDelta: matchedApkDelta,
     windowsUrl: winPicked?.asset.downloadUrl ?? null,
     windowsName: winPicked?.asset.name ?? null,
     windowsSize: winPicked?.asset.size ?? null,
     windowsKind: winPicked?.kind ?? null,
     windowsExpectedSha256,
     webBundle,
+    webBundleDelta: matchedWebDelta,
     releasePageUrl: resolved.releasePageUrl,
     errorMessage: null,
     checkedAt,

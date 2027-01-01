@@ -12,6 +12,8 @@ export interface DesktopUpdateProgress {
   total: number;
   percent: number;
   fileName?: string;
+  version?: string;
+  resumed?: boolean;
   error?: string;
 }
 
@@ -152,6 +154,18 @@ export async function desktopDownloadUpdate(req: {
     throw new Error('当前环境不支持桌面原生下载更新');
   }
   return desktopUpdateRequest<DesktopDownloadResult>('/api/v1/desktop/update/download', 'POST', req, 0);
+}
+
+export async function desktopStartBackgroundDownload(req: {
+  url: string;
+  version: string;
+  fileName?: string;
+  expectedSha256?: string;
+}): Promise<DesktopUpdaterStatus> {
+  if (!isDesktopUpdateSupported()) {
+    throw new Error('当前环境不支持桌面后台下载更新');
+  }
+  return desktopUpdateRequest<DesktopUpdaterStatus>('/api/v1/desktop/update/download-start', 'POST', req, 15_000);
 }
 
 export async function desktopCancelUpdateDownload(): Promise<void> {

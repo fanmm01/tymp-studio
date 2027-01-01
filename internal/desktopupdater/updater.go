@@ -6,10 +6,10 @@ package desktopupdater
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -44,6 +45,8 @@ type ProgressEvent struct {
 	Total      int64  `json:"total"`
 	Percent    int    `json:"percent"`
 	FileName   string `json:"fileName,omitempty"`
+	Version    string `json:"version,omitempty"`
+	Resumed    bool   `json:"resumed,omitempty"`
 	Error      string `json:"error,omitempty"`
 }
 
@@ -85,8 +88,8 @@ type StatusSnapshot struct {
 	ReadyFile   *DownloadResult `json:"readyFile,omitempty"`
 }
 
-// Manager coordinates CORS-free update metadata fetches, streaming verified downloads,
-// and detached Windows installer execution.
+// Manager coordinates CORS-free update metadata fetches, streaming verified downloads
+// (foreground or detached background with HTTP Range resume), and Windows installer launch.
 type Manager struct {
 	updatesDir string
 	onProgress func(ProgressEvent)
@@ -94,12 +97,17 @@ type Manager struct {
 	// AllowTestHTTP permits loopback httptest.Server URLs strictly inside unit tests.
 	AllowTestHTTP bool
 
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+
 	mu          sync.Mutex
 	downloading bool
 	cancelFn    context.CancelFunc
 	progress    ProgressEvent
 	lastReady   *DownloadResult
 }
+
+const readyMetaFileName = "ready.json"
 
 // DefaultUpdatesDir returns the OS user cache directory for Desktop updates.
 func DefaultUpdatesDir() string {
@@ -114,16 +122,74 @@ func New(updatesDir string, onProgress func(ProgressEvent)) *Manager {
 	if strings.TrimSpace(updatesDir) == "" {
 		updatesDir = DefaultUpdatesDir()
 	}
-	return &Manager{
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	m := &Manager{
 		updatesDir: updatesDir,
 		onProgress: onProgress,
+		bgCtx:      bgCtx,
+		bgCancel:   bgCancel,
 		progress:   ProgressEvent{Phase: "idle"},
 	}
+	m.restorePersistedReady()
+	return m
+}
+
+func (m *Manager) restorePersistedReady() {
+	raw, err := os.ReadFile(filepath.Join(m.updatesDir, readyMetaFileName))
+	if err != nil || len(raw) == 0 || len(raw) > 64*1024 {
+		return
+	}
+	var saved DownloadResult
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		return
+	}
+	if !safeFileNameRe.MatchString(saved.FileName) {
+		return
+	}
+	p, err := m.resolveVerifiedFile(saved.FileName)
+	if err != nil {
+		return
+	}
+	fi, err := os.Stat(p)
+	if err != nil || !fi.Mode().IsRegular() || (saved.Bytes > 0 && fi.Size() != saved.Bytes) {
+		return
+	}
+	saved.FilePath = p
+	saved.Status = "ready"
+	m.lastReady = &saved
+	m.progress = ProgressEvent{
+		Phase:      "ready",
+		Downloaded: fi.Size(),
+		Total:      fi.Size(),
+		Percent:    100,
+		FileName:   saved.FileName,
+		Version:    saved.Version,
+	}
+}
+
+func (m *Manager) persistReady(res *DownloadResult) {
+	if res == nil {
+		return
+	}
+	data, err := json.MarshalIndent(res, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := filepath.Join(m.updatesDir, ".tmp-ready.json")
+	dst := filepath.Join(m.updatesDir, readyMetaFileName)
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return
+	}
+	_ = os.Remove(dst)
+	_ = os.Rename(tmp, dst)
 }
 
 // Close cancels any active download cleanly during desktop shutdown.
 func (m *Manager) Close() {
 	m.Cancel()
+	if m.bgCancel != nil {
+		m.bgCancel()
+	}
 }
 
 // Status returns a race-free snapshot of current download progress and ready file.
@@ -404,8 +470,75 @@ func looksLikeHTML(head []byte, contentType string) bool {
 		bytes.HasPrefix(trim, []byte("<!--"))
 }
 
+func isMatchingContentRange(header string, expectedStart int64) bool {
+	if expectedStart <= 0 {
+		return false
+	}
+	h := strings.ToLower(strings.TrimSpace(header))
+	if !strings.HasPrefix(h, "bytes ") {
+		return false
+	}
+	rest := strings.TrimSpace(strings.TrimPrefix(h, "bytes "))
+	dash := strings.IndexByte(rest, '-')
+	if dash <= 0 {
+		return false
+	}
+	start, err := strconv.ParseInt(strings.TrimSpace(rest[:dash]), 10, 64)
+	return err == nil && start == expectedStart
+}
+
+func readPartMeta(metaPath string) (metaURL, metaSha, validator string, ok bool) {
+	raw, err := os.ReadFile(metaPath)
+	if err != nil || len(raw) > 4096 {
+		return "", "", "", false
+	}
+	lines := strings.Split(string(raw), "\n")
+	if len(lines) < 3 {
+		return "", "", "", false
+	}
+	return strings.TrimSpace(lines[0]), strings.TrimSpace(lines[1]), strings.TrimSpace(lines[2]), true
+}
+
+func writePartMeta(metaPath, rawURL, wantSha, validator string) {
+	body := strings.TrimSpace(rawURL) + "\n" + strings.TrimSpace(wantSha) + "\n" + strings.TrimSpace(validator) + "\n"
+	_ = os.WriteFile(metaPath, []byte(body), 0o600)
+}
+
+// StartBackgroundDownload begins a verified installer/ZIP download in a detached goroutine
+// bound to the Manager lifecycle (not an HTTP request context), so closing the update modal
+// or switching tabs never interrupts the download.
+func (m *Manager) StartBackgroundDownload(req DownloadRequest) (StatusSnapshot, error) {
+	if err := m.validateURL(req.URL); err != nil {
+		return m.Status(), err
+	}
+	wantSha := strings.ToLower(strings.TrimSpace(req.ExpectedSHA256))
+	if wantSha != "" && !sha256HexRe.MatchString(wantSha) {
+		return m.Status(), errors.New("invalid expectedSha256 format")
+	}
+	fileName, _ := sanitizeDownloadFileName(req.FileName, req.URL, req.Version)
+	ver := strings.TrimSpace(req.Version)
+
+	dlCtx, cancel := context.WithCancel(m.bgCtx)
+	m.mu.Lock()
+	if m.downloading {
+		m.mu.Unlock()
+		cancel()
+		return m.Status(), errors.New("已有更新包正在下载中，请等待或先取消")
+	}
+	m.downloading = true
+	m.cancelFn = cancel
+	m.progress = ProgressEvent{Phase: "connecting", Total: -1, Percent: 0, FileName: fileName, Version: ver}
+	m.mu.Unlock()
+
+	go func() {
+		_, _ = m.downloadLockedAlreadyClaimed(dlCtx, cancel, req, fileName, ver, wantSha)
+	}()
+	return m.Status(), nil
+}
+
 // Download streams a Windows installer (.exe) or portable archive (.zip) into updatesDir,
-// validates file magic bytes & optional SHA-256, and atomically commits it for LaunchInstaller.
+// supporting HTTP Range/If-Range resume across interruptions, validating magic bytes & SHA-256,
+// and atomically committing it for LaunchInstaller.
 func (m *Manager) Download(ctx context.Context, req DownloadRequest) (*DownloadResult, error) {
 	if err := m.validateURL(req.URL); err != nil {
 		return nil, err
@@ -415,7 +548,8 @@ func (m *Manager) Download(ctx context.Context, req DownloadRequest) (*DownloadR
 		return nil, errors.New("invalid expectedSha256 format")
 	}
 
-	fileName, kind := sanitizeDownloadFileName(req.FileName, req.URL, req.Version)
+	fileName, _ := sanitizeDownloadFileName(req.FileName, req.URL, req.Version)
+	ver := strings.TrimSpace(req.Version)
 
 	dlCtx, cancel := context.WithCancel(ctx)
 	m.mu.Lock()
@@ -426,9 +560,19 @@ func (m *Manager) Download(ctx context.Context, req DownloadRequest) (*DownloadR
 	}
 	m.downloading = true
 	m.cancelFn = cancel
-	m.progress = ProgressEvent{Phase: "connecting", Total: -1, Percent: 0, FileName: fileName}
+	m.progress = ProgressEvent{Phase: "connecting", Total: -1, Percent: 0, FileName: fileName, Version: ver}
 	m.mu.Unlock()
 
+	return m.downloadLockedAlreadyClaimed(dlCtx, cancel, req, fileName, ver, wantSha)
+}
+
+func (m *Manager) downloadLockedAlreadyClaimed(
+	dlCtx context.Context,
+	cancel context.CancelFunc,
+	req DownloadRequest,
+	fileName, ver, wantSha string,
+) (*DownloadResult, error) {
+	_, kind := sanitizeDownloadFileName(fileName, req.URL, ver)
 	defer func() {
 		cancel()
 		m.mu.Lock()
@@ -437,63 +581,181 @@ func (m *Manager) Download(ctx context.Context, req DownloadRequest) (*DownloadR
 		m.mu.Unlock()
 	}()
 
-	m.setProgress(ProgressEvent{Phase: "connecting", Total: -1, Percent: 0, FileName: fileName})
+	m.setProgress(ProgressEvent{Phase: "connecting", Total: -1, Percent: 0, FileName: fileName, Version: ver})
 
 	if err := os.MkdirAll(m.updatesDir, 0o755); err != nil {
-		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Version: ver, Error: err.Error()})
 		return nil, err
 	}
 
-	httpReq, err := http.NewRequestWithContext(dlCtx, http.MethodGet, strings.TrimSpace(req.URL), nil)
-	if err != nil {
-		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
-		return nil, err
-	}
-	httpReq.Header.Set("User-Agent", "TympStudio-DesktopUpdater/1.7")
+	partPath := filepath.Join(m.updatesDir, fileName+".part")
+	metaPath := filepath.Join(m.updatesDir, fileName+".part.meta")
 
-	client := m.newHTTPClient(10 * time.Minute)
-	resp, err := client.Do(httpReq)
+	var existingBytes int64
+	var savedValidator string
+	if fi, err := os.Stat(partPath); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 && fi.Size() < MaxInstallerBytes {
+		mURL, mSha, mVal, ok := readPartMeta(metaPath)
+		if ok && mURL == strings.TrimSpace(req.URL) && strings.EqualFold(mSha, wantSha) {
+			existingBytes = fi.Size()
+			savedValidator = mVal
+		} else {
+			_ = os.Remove(partPath)
+			_ = os.Remove(metaPath)
+		}
+	}
+
+	openReq := func(rangeStart int64, validator string) (*http.Response, error) {
+		httpReq, err := http.NewRequestWithContext(dlCtx, http.MethodGet, strings.TrimSpace(req.URL), nil)
+		if err != nil {
+			return nil, err
+		}
+		httpReq.Header.Set("User-Agent", "TympStudio-DesktopUpdater/1.7")
+		if rangeStart > 0 {
+			httpReq.Header.Set("Range", fmt.Sprintf("bytes=%d-", rangeStart))
+			if validator != "" {
+				httpReq.Header.Set("If-Range", validator)
+			}
+		}
+		client := m.newHTTPClient(10 * time.Minute)
+		return client.Do(httpReq)
+	}
+
+	resp, err := openReq(existingBytes, savedValidator)
 	if err != nil {
 		if errors.Is(dlCtx.Err(), context.Canceled) {
-			m.setProgress(ProgressEvent{Phase: "cancelled", FileName: fileName})
+			m.setProgress(ProgressEvent{Phase: "cancelled", Downloaded: existingBytes, FileName: fileName, Version: ver})
 			return nil, errors.New("ERR_CANCELLED: download cancelled")
 		}
-		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Version: ver, Error: err.Error()})
 		return nil, err
+	}
+
+	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && existingBytes > 0 {
+		_ = resp.Body.Close()
+		_ = os.Remove(partPath)
+		_ = os.Remove(metaPath)
+		existingBytes = 0
+		resp, err = openReq(0, "")
+		if err != nil {
+			m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Version: ver, Error: err.Error()})
+			return nil, err
+		}
+	}
+
+	resumed := resp.StatusCode == http.StatusPartialContent && existingBytes > 0 && isMatchingContentRange(resp.Header.Get("Content-Range"), existingBytes)
+	if resp.StatusCode == http.StatusPartialContent && !resumed {
+		_ = resp.Body.Close()
+		_ = os.Remove(partPath)
+		_ = os.Remove(metaPath)
+		existingBytes = 0
+		resp, err = openReq(0, "")
+		if err != nil {
+			m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Version: ver, Error: err.Error()})
+			return nil, err
+		}
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		err = fmt.Errorf("下载服务器返回 HTTP %d", resp.StatusCode)
-		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
-		return nil, err
-	}
-	if resp.ContentLength > MaxInstallerBytes {
-		err = fmt.Errorf("安装包体积超限 (%d bytes)", resp.ContentLength)
-		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Version: ver, Error: err.Error()})
 		return nil, err
 	}
 
-	var rnd [8]byte
-	_, _ = rand.Read(rnd[:])
-	tmpPath := filepath.Join(m.updatesDir, ".tmp-"+hex.EncodeToString(rnd[:])+"-"+fileName)
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+	validator := strings.TrimSpace(resp.Header.Get("ETag"))
+	if validator == "" {
+		validator = strings.TrimSpace(resp.Header.Get("Last-Modified"))
+	}
+	writePartMeta(metaPath, req.URL, wantSha, validator)
+
+	total := resp.ContentLength
+	if resumed && total > 0 {
+		total = existingBytes + total
+	}
+	if total > MaxInstallerBytes {
+		err = fmt.Errorf("安装包体积超限 (%d bytes)", total)
+		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Version: ver, Error: err.Error()})
 		return nil, err
 	}
-	cleanupTmp := true
+
+	hasher := sha256.New()
+	var downloaded int64
+	var headBuf []byte
+
+	if resumed {
+		prevF, oerr := os.Open(partPath)
+		if oerr == nil {
+			pbuf := make([]byte, 32*1024)
+			for {
+				pn, perr := prevF.Read(pbuf)
+				if pn > 0 {
+					chunk := pbuf[:pn]
+					if len(headBuf) < 512 {
+						need := 512 - len(headBuf)
+						if need > len(chunk) {
+							need = len(chunk)
+						}
+						headBuf = append(headBuf, chunk[:need]...)
+					}
+					_, _ = hasher.Write(chunk)
+					downloaded += int64(pn)
+				}
+				if perr == io.EOF {
+					break
+				}
+				if perr != nil {
+					resumed = false
+					break
+				}
+			}
+			_ = prevF.Close()
+		} else {
+			resumed = false
+		}
+		if !resumed || downloaded != existingBytes {
+			_ = os.Remove(partPath)
+			_ = os.Remove(metaPath)
+			hasher.Reset()
+			headBuf = nil
+			downloaded = 0
+			resumed = false
+			_ = resp.Body.Close()
+			resp, err = openReq(0, "")
+			if err != nil {
+				m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Version: ver, Error: err.Error()})
+				return nil, err
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				err = fmt.Errorf("下载服务器返回 HTTP %d", resp.StatusCode)
+				m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Version: ver, Error: err.Error()})
+				return nil, err
+			}
+			total = resp.ContentLength
+		}
+	}
+
+	openFlags := os.O_CREATE | os.O_WRONLY
+	if resumed {
+		openFlags |= os.O_APPEND
+	} else {
+		openFlags |= os.O_TRUNC
+	}
+	f, err := os.OpenFile(partPath, openFlags, 0o600)
+	if err != nil {
+		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Version: ver, Error: err.Error()})
+		return nil, err
+	}
+	// Delete .part on corruption/HTML/SHA mismatch; keep .part on network/cancel error for resume!
+	removePartOnExit := false
 	defer func() {
 		_ = f.Close()
-		if cleanupTmp {
-			_ = os.Remove(tmpPath)
+		if removePartOnExit {
+			_ = os.Remove(partPath)
+			_ = os.Remove(metaPath)
 		}
 	}()
 
-	hasher := sha256.New()
-	total := resp.ContentLength
-	var downloaded int64
-	var headBuf []byte
 	buf := make([]byte, 32*1024)
 	lastEmit := time.Now()
 
@@ -508,19 +770,21 @@ func (m *Manager) Download(ctx context.Context, req DownloadRequest) (*DownloadR
 				}
 				headBuf = append(headBuf, chunk[:need]...)
 				if len(headBuf) >= 16 && looksLikeHTML(headBuf, resp.Header.Get("Content-Type")) {
+					removePartOnExit = true
 					err = errors.New("ERR_HTML_RESPONSE: download returned HTML page instead of binary package")
-					m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+					m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Version: ver, Error: err.Error()})
 					return nil, err
 				}
 			}
 			downloaded += int64(n)
 			if downloaded > MaxInstallerBytes {
+				removePartOnExit = true
 				err = errors.New("下载体积超过 300 MiB 安全上限")
-				m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+				m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Version: ver, Error: err.Error()})
 				return nil, err
 			}
 			if _, werr := f.Write(chunk); werr != nil {
-				m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: werr.Error()})
+				m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Version: ver, Error: werr.Error()})
 				return nil, werr
 			}
 			_, _ = hasher.Write(chunk)
@@ -539,6 +803,8 @@ func (m *Manager) Download(ctx context.Context, req DownloadRequest) (*DownloadR
 					Total:      total,
 					Percent:    pct,
 					FileName:   fileName,
+					Version:    ver,
+					Resumed:    resumed,
 				})
 				lastEmit = time.Now()
 			}
@@ -548,10 +814,10 @@ func (m *Manager) Download(ctx context.Context, req DownloadRequest) (*DownloadR
 		}
 		if rerr != nil {
 			if errors.Is(dlCtx.Err(), context.Canceled) {
-				m.setProgress(ProgressEvent{Phase: "cancelled", Downloaded: downloaded, Total: total, FileName: fileName})
+				m.setProgress(ProgressEvent{Phase: "cancelled", Downloaded: downloaded, Total: total, FileName: fileName, Version: ver})
 				return nil, errors.New("ERR_CANCELLED: download cancelled")
 			}
-			m.setProgress(ProgressEvent{Phase: "error", Downloaded: downloaded, Total: total, FileName: fileName, Error: rerr.Error()})
+			m.setProgress(ProgressEvent{Phase: "error", Downloaded: downloaded, Total: total, FileName: fileName, Version: ver, Error: rerr.Error()})
 			return nil, rerr
 		}
 	}
@@ -562,21 +828,26 @@ func (m *Manager) Download(ctx context.Context, req DownloadRequest) (*DownloadR
 		Total:      total,
 		Percent:    99,
 		FileName:   fileName,
+		Version:    ver,
+		Resumed:    resumed,
 	})
 
 	if downloaded < 64 || looksLikeHTML(headBuf, resp.Header.Get("Content-Type")) {
+		removePartOnExit = true
 		err = errors.New("ERR_HTML_RESPONSE: downloaded file is empty or HTML")
-		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Version: ver, Error: err.Error()})
 		return nil, err
 	}
 	if kind == "installer" && (len(headBuf) < 2 || headBuf[0] != 'M' || headBuf[1] != 'Z') {
+		removePartOnExit = true
 		err = errors.New("ERR_NOT_INSTALLER: downloaded .exe does not start with valid Windows PE (MZ) header")
-		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Version: ver, Error: err.Error()})
 		return nil, err
 	}
 	if kind == "portable-zip" && (len(headBuf) < 4 || headBuf[0] != 'P' || headBuf[1] != 'K' || headBuf[2] != 0x03 || headBuf[3] != 0x04) {
+		removePartOnExit = true
 		err = errors.New("ERR_NOT_ARCHIVE: downloaded .zip does not start with valid ZIP header")
-		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Version: ver, Error: err.Error()})
 		return nil, err
 	}
 
@@ -584,29 +855,30 @@ func (m *Manager) Download(ctx context.Context, req DownloadRequest) (*DownloadR
 	verified := false
 	if wantSha != "" {
 		if subtle.ConstantTimeCompare([]byte(gotSha), []byte(wantSha)) != 1 {
+			removePartOnExit = true
 			err = fmt.Errorf("ERR_SHA256_MISMATCH: expected %s, got %s", wantSha, gotSha)
-			m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+			m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Version: ver, Error: err.Error()})
 			return nil, err
 		}
 		verified = true
 	}
 
 	if err := f.Sync(); err != nil {
-		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Version: ver, Error: err.Error()})
 		return nil, err
 	}
 	if err := f.Close(); err != nil {
-		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Version: ver, Error: err.Error()})
 		return nil, err
 	}
 
 	dstPath := filepath.Join(m.updatesDir, fileName)
 	_ = os.Remove(dstPath)
-	if err := os.Rename(tmpPath, dstPath); err != nil {
-		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Error: err.Error()})
+	if err := os.Rename(partPath, dstPath); err != nil {
+		m.setProgress(ProgressEvent{Phase: "error", FileName: fileName, Version: ver, Error: err.Error()})
 		return nil, err
 	}
-	cleanupTmp = false
+	_ = os.Remove(metaPath)
 	m.pruneOldFiles(fileName)
 
 	res := &DownloadResult{
@@ -617,8 +889,9 @@ func (m *Manager) Download(ctx context.Context, req DownloadRequest) (*DownloadR
 		Bytes:          downloaded,
 		SHA256:         gotSha,
 		SHA256Verified: verified,
-		Version:        strings.TrimSpace(req.Version),
+		Version:        ver,
 	}
+	m.persistReady(res)
 	m.mu.Lock()
 	m.lastReady = res
 	m.progress = ProgressEvent{
@@ -627,6 +900,8 @@ func (m *Manager) Download(ctx context.Context, req DownloadRequest) (*DownloadR
 		Total:      downloaded,
 		Percent:    100,
 		FileName:   fileName,
+		Version:    ver,
+		Resumed:    resumed,
 	}
 	cb := m.onProgress
 	ev := m.progress
@@ -648,7 +923,7 @@ func (m *Manager) pruneOldFiles(keepName string) {
 			continue
 		}
 		n := e.Name()
-		if n == keepName || strings.HasPrefix(n, ".tmp-") {
+		if n == keepName || n == readyMetaFileName || strings.HasPrefix(n, ".tmp-") {
 			continue
 		}
 		_ = os.Remove(filepath.Join(m.updatesDir, n))

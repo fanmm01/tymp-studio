@@ -122,8 +122,25 @@ export const TopBar: React.FC<TopBarProps> = ({
   const toggleTheme = useStudioStore((s) => s.toggleTheme);
   const setModal = useStudioStore((s) => s.setModal);
   const appUpdateResult = useStudioStore((s) => s.appUpdateResult);
+  const appUpdateDownload = useStudioStore((s) => s.appUpdateDownload);
   const checkAppUpdate = useStudioStore((s) => s.checkAppUpdate);
   const hasAppUpdate = appUpdateResult?.status === 'update-available';
+  const updateDownloading = appUpdateDownload.active;
+  const updateReady =
+    !appUpdateDownload.active &&
+    (appUpdateDownload.phase === 'ready' || appUpdateDownload.phase === 'need_permission');
+  const updateBadgeLabel = (() => {
+    if (updateDownloading) {
+      if (appUpdateDownload.phase === 'patching') return `合成 ${Math.max(0, appUpdateDownload.percent)}%`;
+      if (appUpdateDownload.phase === 'verifying') return '校验中';
+      return appUpdateDownload.percent >= 0 ? `${appUpdateDownload.percent}%` : '下载中';
+    }
+    if (updateReady) {
+      const v = appUpdateDownload.version || appUpdateResult?.latestVersion || '';
+      return v ? `v${v} 就绪` : '更新就绪';
+    }
+    return hasAppUpdate ? `v${appUpdateResult?.latestVersion}` : '';
+  })();
   const setRightTab = useStudioStore((s) => s.setRightTab);
   const setBottomTab = useStudioStore((s) => s.setBottomTab);
   const logoutAccount = useStudioStore((s) => s.logoutAccount);
@@ -286,6 +303,19 @@ export const TopBar: React.FC<TopBarProps> = ({
             <Redo2 size={18} />
           </button>
 
+          {(updateDownloading || updateReady) && (
+            <button
+              className={`btn btn-sm ${updateReady ? 'btn-success' : 'btn-primary'}`}
+              style={{ padding: '3px 7px', fontSize: 11, gap: 4, flexShrink: 0 }}
+              onClick={() => setModal('app-update')}
+              title={updateDownloading ? '正在后台下载更新，点击查看进度' : '更新包已就绪，点击安装'}
+              data-testid="mobile-bg-update-pill"
+            >
+              <Download size={13} />
+              <span>{updateBadgeLabel}</span>
+            </button>
+          )}
+
           <button
             className="btn btn-icon"
             onClick={() => setOverflowOpen(true)}
@@ -406,16 +436,24 @@ export const TopBar: React.FC<TopBarProps> = ({
                   {getPresetMeta(themePreset).name}
                 </button>
                 <button
-                  className={`mobile-menu-tile ${hasAppUpdate ? 'active' : ''}`}
+                  className={`mobile-menu-tile ${hasAppUpdate || updateDownloading || updateReady ? 'active' : ''}`}
                   onClick={() => {
                     setOverflowOpen(false);
                     setModal('app-update');
-                    void checkAppUpdate({ manual: true, openModalOnUpdate: false });
+                    if (!updateDownloading && !updateReady) {
+                      void checkAppUpdate({ manual: true, openModalOnUpdate: false });
+                    }
                   }}
                   data-testid="mobile-check-update-tile"
                 >
                   <Download size={18} />
-                  {hasAppUpdate ? `新版本 v${appUpdateResult?.latestVersion}` : '检查更新'}
+                  {updateDownloading
+                    ? `后台下载 ${updateBadgeLabel}`
+                    : updateReady
+                      ? updateBadgeLabel
+                      : hasAppUpdate
+                        ? `新版本 v${appUpdateResult?.latestVersion}`
+                        : '检查更新'}
                 </button>
                 <button
                   className="mobile-menu-tile"
@@ -799,16 +837,26 @@ export const TopBar: React.FC<TopBarProps> = ({
               <Settings size={14} />
             </button>
             <button
-              className={`btn ${hasAppUpdate ? 'btn-primary btn-sm' : 'btn-icon'}`}
+              className={`btn ${updateReady ? 'btn-success btn-sm' : hasAppUpdate || updateDownloading ? 'btn-primary btn-sm' : 'btn-icon'}`}
               onClick={() => {
                 setModal('app-update');
-                void checkAppUpdate({ manual: true, openModalOnUpdate: false });
+                if (!updateDownloading && !updateReady) {
+                  void checkAppUpdate({ manual: true, openModalOnUpdate: false });
+                }
               }}
-              title={hasAppUpdate ? `发现新版本 v${appUpdateResult?.latestVersion}，点击查看更新` : '检查应用更新'}
+              title={
+                updateDownloading
+                  ? `后台更新下载中 (${updateBadgeLabel})，点击查看`
+                  : updateReady
+                    ? `新版本 ${updateBadgeLabel}，点击安装`
+                    : hasAppUpdate
+                      ? `发现新版本 v${appUpdateResult?.latestVersion}，点击查看更新`
+                      : '检查应用更新'
+              }
               data-testid="topbar-check-update-btn"
             >
               <Download size={14} />
-              {hasAppUpdate && <span>v{appUpdateResult?.latestVersion}</span>}
+              {(updateDownloading || updateReady || hasAppUpdate) && <span>{updateBadgeLabel}</span>}
             </button>
             <button className="btn btn-icon" onClick={() => setModal('keymap')} title="快捷键指南">
               <HelpCircle size={14} />
@@ -932,16 +980,20 @@ export const TopBar: React.FC<TopBarProps> = ({
                 </button>
                 <button
                   type="button"
-                  className={`desktop-overflow-item ${hasAppUpdate ? 'active' : ''}`}
+                  className={`desktop-overflow-item ${hasAppUpdate || updateDownloading || updateReady ? 'active' : ''}`}
                   onClick={() => {
                     setDesktopOverflowOpen(false);
                     setModal('app-update');
-                    void checkAppUpdate({ manual: true, openModalOnUpdate: false });
+                    if (!updateDownloading && !updateReady) {
+                      void checkAppUpdate({ manual: true, openModalOnUpdate: false });
+                    }
                   }}
                   data-testid="desktop-overflow-update"
                 >
-                  <Download size={13} /> <span>检查更新</span>
-                  {hasAppUpdate && <span className="desktop-overflow-hint">v{appUpdateResult?.latestVersion}</span>}
+                  <Download size={13} /> <span>{updateDownloading ? '后台下载中' : updateReady ? '安装更新' : '检查更新'}</span>
+                  {(updateDownloading || updateReady || hasAppUpdate) && (
+                    <span className="desktop-overflow-hint">{updateBadgeLabel}</span>
+                  )}
                 </button>
                 <button
                   type="button"

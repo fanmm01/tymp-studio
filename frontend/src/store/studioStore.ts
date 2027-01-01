@@ -3,8 +3,18 @@ import { api, desktopCloud, desktopExternal, engineController, isWailsDesktop, s
 import {
   clearAndroidSafWorkspace,
   getNetworkStatus,
+  nativeCancelApkDownload,
+  nativeGetUpdateDownloadStatus,
   pickAndroidSafWorkspace,
+  type NativeUpdateDownloadMode,
+  type NativeUpdateDownloadState,
 } from '../platform/mobileBridge';
+import {
+  desktopCancelUpdateDownload,
+  desktopGetUpdateStatus,
+  isDesktopUpdateSupported,
+  type DesktopDownloadResult,
+} from '../platform/desktopUpdaterBridge';
 import {
   checkForAppUpdate,
   loadUpdatePrefs,
@@ -163,6 +173,52 @@ export interface SaveConflictState {
   resolve?: (saved: boolean) => void;
 }
 
+export interface AppUpdateDownloadState {
+  active: boolean;
+  platform: 'desktop' | 'android' | null;
+  mode: 'desktop' | NativeUpdateDownloadMode | '';
+  phase: 'idle' | 'connecting' | 'downloading' | 'patching' | 'verifying' | 'need_permission' | 'ready' | 'error' | 'cancelled';
+  downloaded: number;
+  total: number;
+  percent: number;
+  version: string;
+  fileName: string;
+  bytes: number;
+  bytesSaved: number;
+  resumed: boolean;
+  usedFallbackFull: boolean;
+  fallbackNote: string;
+  sha256: string;
+  sha256Verified: boolean;
+  readyKind: 'installer' | 'portable-zip' | 'apk' | 'web-ota' | '';
+  readyDesktopFile: DesktopDownloadResult | null;
+  autoLaunchOnReady: boolean;
+  error: string;
+}
+
+export const INITIAL_APP_UPDATE_DOWNLOAD: AppUpdateDownloadState = {
+  active: false,
+  platform: null,
+  mode: '',
+  phase: 'idle',
+  downloaded: 0,
+  total: -1,
+  percent: 0,
+  version: '',
+  fileName: '',
+  bytes: 0,
+  bytesSaved: 0,
+  resumed: false,
+  usedFallbackFull: false,
+  fallbackNote: '',
+  sha256: '',
+  sha256Verified: false,
+  readyKind: '',
+  readyDesktopFile: null,
+  autoLaunchOnReady: false,
+  error: '',
+};
+
 interface StudioState {
   // Boot & auth
   booted: boolean;
@@ -234,10 +290,11 @@ interface StudioState {
   modal: ModalKind;
   arrangingToolsTab: ArrangingToolsTabKind;
 
-  // App APK auto-update (Gitee primary -> GitHub fallback)
+  // App APK / Desktop auto-update (Official Server -> Gitee -> GitHub) & background download state
   appUpdateResult: UpdateCheckResult | null;
   appUpdateChecking: boolean;
   appUpdatePrefs: UpdatePreferences;
+  appUpdateDownload: AppUpdateDownloadState;
 
   // Transport
   playing: boolean;
@@ -384,6 +441,11 @@ interface StudioState {
   setAppUpdatePrefs: (patch: Partial<UpdatePreferences>) => void;
   checkAppUpdate: (opts?: { manual?: boolean; openModalOnUpdate?: boolean }) => Promise<UpdateCheckResult | null>;
   skipAppUpdateVersion: (version: string) => void;
+  setAppUpdateDownload: (patch: Partial<AppUpdateDownloadState>) => void;
+  resetAppUpdateDownload: () => void;
+  applyNativeDownloadSnapshot: (snap: NativeUpdateDownloadState) => void;
+  syncAppUpdateDownloadStatus: () => Promise<void>;
+  cancelAppUpdateDownload: () => Promise<void>;
   showToast: (text: string, kind?: 'info' | 'warn' | 'success' | 'danger') => void;
 
   // Transport actions
@@ -884,6 +946,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
     appUpdateResult: null,
     appUpdateChecking: false,
     appUpdatePrefs: loadUpdatePrefs(),
+    appUpdateDownload: { ...INITIAL_APP_UPDATE_DOWNLOAD },
 
     playing: false,
     playCol: 0,
@@ -2301,6 +2364,106 @@ export const useStudioStore = create<StudioState>((set, get) => {
     skipAppUpdateVersion: (version) => {
       const next = saveUpdatePrefs({ skippedVersion: version.trim() || null });
       set({ appUpdatePrefs: next });
+    },
+
+    setAppUpdateDownload: (patch) => {
+      set((s) => ({ appUpdateDownload: { ...s.appUpdateDownload, ...patch } }));
+    },
+
+    resetAppUpdateDownload: () => {
+      set({ appUpdateDownload: { ...INITIAL_APP_UPDATE_DOWNLOAD } });
+    },
+
+    applyNativeDownloadSnapshot: (snap) => {
+      const prev = get().appUpdateDownload;
+      const next: AppUpdateDownloadState = {
+        ...prev,
+        active: Boolean(snap.active),
+        platform: 'android',
+        mode: snap.mode || prev.mode,
+        phase: snap.phase || 'idle',
+        downloaded: snap.downloaded ?? 0,
+        total: snap.total ?? -1,
+        percent: snap.percent ?? 0,
+        version: snap.version || prev.version,
+        fileName: snap.fileName || prev.fileName,
+        bytes: snap.bytes ?? 0,
+        bytesSaved: snap.bytesSaved ?? prev.bytesSaved,
+        usedFallbackFull: Boolean(snap.usedFallbackFull),
+        fallbackNote: snap.fallbackNote || '',
+        sha256: snap.sha256 || '',
+        sha256Verified: Boolean(snap.sha256Verified),
+        readyKind: snap.readyKind || '',
+        readyDesktopFile: null,
+        autoLaunchOnReady: Boolean(snap.autoLaunchOnReady),
+        error: snap.error || '',
+      };
+      set({ appUpdateDownload: next });
+    },
+
+    syncAppUpdateDownloadStatus: async () => {
+      if (isDesktopUpdateSupported()) {
+        const st = await desktopGetUpdateStatus();
+        if (!st) return;
+        if (st.downloading) {
+          set((s) => ({
+            appUpdateDownload: {
+              ...s.appUpdateDownload,
+              active: true,
+              platform: 'desktop',
+              mode: 'desktop',
+              phase: st.progress.phase || 'downloading',
+              downloaded: st.progress.downloaded ?? 0,
+              total: st.progress.total ?? -1,
+              percent: st.progress.percent ?? 0,
+              fileName: st.progress.fileName || s.appUpdateDownload.fileName,
+              version: st.progress.version || s.appUpdateDownload.version,
+              resumed: Boolean(st.progress.resumed),
+              error: '',
+            },
+          }));
+        } else if (st.readyFile) {
+          set((s) => ({
+            appUpdateDownload: {
+              ...s.appUpdateDownload,
+              active: false,
+              platform: 'desktop',
+              mode: 'desktop',
+              phase: 'ready',
+              downloaded: st.readyFile!.bytes,
+              total: st.readyFile!.bytes,
+              percent: 100,
+              version: st.readyFile!.version || s.appUpdateDownload.version,
+              fileName: st.readyFile!.fileName,
+              bytes: st.readyFile!.bytes,
+              sha256: st.readyFile!.sha256,
+              sha256Verified: st.readyFile!.sha256Verified,
+              readyKind: st.readyFile!.kind,
+              readyDesktopFile: st.readyFile!,
+              error: '',
+            },
+          }));
+        }
+        return;
+      }
+      const nativeSt = await nativeGetUpdateDownloadStatus();
+      if (nativeSt && (nativeSt.active || nativeSt.phase !== 'idle')) {
+        get().applyNativeDownloadSnapshot(nativeSt);
+      }
+    },
+
+    cancelAppUpdateDownload: async () => {
+      if (isDesktopUpdateSupported()) {
+        await desktopCancelUpdateDownload();
+      } else {
+        await nativeCancelApkDownload();
+      }
+      set({
+        appUpdateDownload: {
+          ...INITIAL_APP_UPDATE_DOWNLOAD,
+          phase: 'cancelled',
+        },
+      });
     },
 
     checkAppUpdate: async (opts) => {

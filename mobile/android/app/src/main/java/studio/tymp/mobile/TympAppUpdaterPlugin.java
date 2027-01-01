@@ -1,13 +1,17 @@
 package studio.tymp.mobile;
 
+import android.Manifest;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
 
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 import androidx.core.content.pm.PackageInfoCompat;
 
@@ -51,6 +55,10 @@ public class TympAppUpdaterPlugin extends Plugin {
     private static final int CONNECT_TIMEOUT_MS = 12_000;
     private static final int READ_TIMEOUT_MS = 25_000;
 
+    private static final String PREFS_APK_HASH = "TympInstalledApkHash";
+    private static volatile TympAppUpdaterPlugin ACTIVE_INSTANCE = null;
+    private static volatile boolean PENDING_OPEN_UPDATE_MODAL = false;
+
     private final ExecutorService metaExecutor = Executors.newFixedThreadPool(2);
     private final ExecutorService downloadExecutor = Executors.newSingleThreadExecutor();
     private final AtomicBoolean downloadInFlight = new AtomicBoolean(false);
@@ -58,24 +66,211 @@ public class TympAppUpdaterPlugin extends Plugin {
     private volatile HttpURLConnection activeDownloadConn = null;
     private volatile String pendingApkName = null;
 
+    private final TympUpdateDownloadService.StateListener bgListener = snapshot -> {
+        if (snapshot.readyKind.equals("apk") && !snapshot.fileName.isEmpty()) {
+            pendingApkName = snapshot.fileName;
+        }
+        emitProgress(snapshot.phase, snapshot.downloaded, snapshot.total, snapshot.percent);
+        notifyListeners("downloadState", snapshotToJS(snapshot));
+    };
+
+    @Override
+    public void load() {
+        super.load();
+        ACTIVE_INSTANCE = this;
+        TympUpdateDownloadService.addListener(bgListener);
+        if (PENDING_OPEN_UPDATE_MODAL) {
+            PENDING_OPEN_UPDATE_MODAL = false;
+            notifyListeners("openUpdateModal", new JSObject());
+        }
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        TympUpdateDownloadService.removeListener(bgListener);
+        if (ACTIVE_INSTANCE == this) {
+            ACTIVE_INSTANCE = null;
+        }
+        super.handleOnDestroy();
+    }
+
+    public static void notifyOpenUpdateModalRequested() {
+        TympAppUpdaterPlugin inst = ACTIVE_INSTANCE;
+        if (inst != null) {
+            inst.notifyListeners("openUpdateModal", new JSObject());
+        } else {
+            PENDING_OPEN_UPDATE_MODAL = true;
+        }
+    }
+
+    private static JSObject snapshotToJS(TympUpdateDownloadService.DownloadSnapshot s) {
+        JSObject obj = new JSObject();
+        obj.put("active", s.active);
+        obj.put("mode", s.mode);
+        obj.put("phase", s.phase);
+        obj.put("downloaded", s.downloaded);
+        obj.put("total", s.total);
+        obj.put("percent", s.percent);
+        obj.put("version", s.version);
+        obj.put("fileName", s.fileName);
+        obj.put("sha256", s.sha256);
+        obj.put("sha256Verified", s.sha256Verified);
+        obj.put("bytes", s.bytes);
+        obj.put("bytesSaved", s.bytesSaved);
+        obj.put("readyKind", s.readyKind);
+        obj.put("stagedWebPath", s.stagedWebPath);
+        obj.put("usedFallbackFull", s.usedFallbackFull);
+        obj.put("fallbackNote", s.fallbackNote);
+        obj.put("autoLaunchOnReady", s.autoLaunchOnReady);
+        obj.put("error", s.error);
+        return obj;
+    }
+
+    private String getOrComputeInstalledApkSha256(Context ctx, PackageInfo pi, long versionCode) {
+        try {
+            if (pi.applicationInfo == null || pi.applicationInfo.sourceDir == null) return "";
+            File baseApk = new File(pi.applicationInfo.sourceDir);
+            if (!baseApk.isFile()) return "";
+            String cacheKey = versionCode + ":" + pi.lastUpdateTime + ":" + baseApk.length();
+            SharedPreferences sp = ctx.getSharedPreferences(PREFS_APK_HASH, Context.MODE_PRIVATE);
+            String savedKey = sp.getString("key", "");
+            String savedSha = sp.getString("sha256", "");
+            if (cacheKey.equals(savedKey) && savedSha != null && savedSha.length() == 64) {
+                return savedSha;
+            }
+            String sha = TympDeltaPatcher.sha256Hex(baseApk, null);
+            sp.edit().putString("key", cacheKey).putString("sha256", sha).apply();
+            return sha;
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
     @PluginMethod
     public void getAppInfo(PluginCall call) {
-        try {
-            Context ctx = getContext();
-            PackageManager pm = ctx.getPackageManager();
-            PackageInfo pi = pm.getPackageInfo(ctx.getPackageName(), 0);
-            long versionCode = PackageInfoCompat.getLongVersionCode(pi);
-            boolean canInstall = Build.VERSION.SDK_INT < Build.VERSION_CODES.O
-                || pm.canRequestPackageInstalls();
-            JSObject ret = new JSObject();
-            ret.put("packageName", ctx.getPackageName());
-            ret.put("versionName", pi.versionName != null ? pi.versionName : "0.0.0");
-            ret.put("versionCode", versionCode);
-            ret.put("canRequestPackageInstalls", canInstall);
-            ret.put("sdkInt", Build.VERSION.SDK_INT);
-            call.resolve(ret);
-        } catch (Exception ex) {
-            call.reject("failed to read package info: " + ex.getMessage(), ex);
+        metaExecutor.execute(() -> {
+            try {
+                Context ctx = getContext();
+                PackageManager pm = ctx.getPackageManager();
+                PackageInfo pi = pm.getPackageInfo(ctx.getPackageName(), 0);
+                long versionCode = PackageInfoCompat.getLongVersionCode(pi);
+                boolean canInstall = Build.VERSION.SDK_INT < Build.VERSION_CODES.O
+                    || pm.canRequestPackageInstalls();
+                String installedSha = getOrComputeInstalledApkSha256(ctx, pi, versionCode);
+                long installedSize = 0L;
+                if (pi.applicationInfo != null && pi.applicationInfo.sourceDir != null) {
+                    File f = new File(pi.applicationInfo.sourceDir);
+                    if (f.isFile()) installedSize = f.length();
+                }
+                boolean notifGranted = Build.VERSION.SDK_INT < 33
+                    || ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS)
+                        == PackageManager.PERMISSION_GRANTED;
+                JSObject ret = new JSObject();
+                ret.put("packageName", ctx.getPackageName());
+                ret.put("versionName", pi.versionName != null ? pi.versionName : "0.0.0");
+                ret.put("versionCode", versionCode);
+                ret.put("canRequestPackageInstalls", canInstall);
+                ret.put("sdkInt", Build.VERSION.SDK_INT);
+                ret.put("installedApkSha256", installedSha);
+                ret.put("installedApkSize", installedSize);
+                ret.put("notificationsGranted", notifGranted);
+                call.resolve(ret);
+            } catch (Exception ex) {
+                call.reject("failed to read package info: " + ex.getMessage(), ex);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void startBackgroundDownload(PluginCall call) {
+        final String mode = call.getString("mode", "apk-full");
+        final String version = call.getString("version", "latest");
+        final String url = call.getString("url", "");
+        final String expectedSha256 = normalizeHexSha256(call.getString("expectedSha256", ""));
+        final String targetSha256 = normalizeHexSha256(call.getString("targetSha256", ""));
+        final String fallbackUrl = call.getString("fallbackUrl", "");
+        final String fallbackSha256 = normalizeHexSha256(call.getString("fallbackSha256", ""));
+        final long fullSize = call.getInt("fullSize", 0);
+        final long patchSize = call.getInt("patchSize", 0);
+        final long minNativeVersionCode = call.getInt("minNativeVersionCode", 0);
+        final boolean autoLaunchOnReady = call.getBoolean("autoLaunchOnReady", false);
+
+        if (!isAllowedDownloadUrl(url)) {
+            call.reject("ERR_UNTRUSTED_URL: 下载链接必须来自受信任的官方服务器、Gitee 或 GitHub");
+            return;
+        }
+        if (TympUpdateDownloadService.isInFlight() || downloadInFlight.get()) {
+            call.reject("ERR_BUSY: 已有更新下载任务正在进行中");
+            return;
+        }
+
+        // Request POST_NOTIFICATIONS non-blockingly on Android 13+ so system progress bar is visible
+        if (Build.VERSION.SDK_INT >= 33 && getActivity() != null) {
+            if (ContextCompat.checkSelfPermission(getContext(), Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+                try {
+                    ActivityCompat.requestPermissions(
+                        getActivity(),
+                        new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                        41010
+                    );
+                } catch (Exception ignored) {}
+            }
+        }
+
+        Intent intent = new Intent(getContext(), TympUpdateDownloadService.class);
+        intent.putExtra(TympUpdateDownloadService.EXTRA_MODE, mode);
+        intent.putExtra(TympUpdateDownloadService.EXTRA_VERSION, version);
+        intent.putExtra(TympUpdateDownloadService.EXTRA_URL, url);
+        intent.putExtra(TympUpdateDownloadService.EXTRA_EXPECTED_SHA256, expectedSha256);
+        intent.putExtra(TympUpdateDownloadService.EXTRA_TARGET_SHA256, targetSha256);
+        intent.putExtra(TympUpdateDownloadService.EXTRA_FALLBACK_URL, fallbackUrl);
+        intent.putExtra(TympUpdateDownloadService.EXTRA_FALLBACK_SHA256, fallbackSha256);
+        intent.putExtra(TympUpdateDownloadService.EXTRA_FULL_SIZE, fullSize);
+        intent.putExtra(TympUpdateDownloadService.EXTRA_PATCH_SIZE, patchSize);
+        intent.putExtra(TympUpdateDownloadService.EXTRA_MIN_NATIVE_CODE, minNativeVersionCode);
+        intent.putExtra(TympUpdateDownloadService.EXTRA_AUTO_LAUNCH, autoLaunchOnReady);
+        TympUpdateDownloadService.startDownloadService(getContext(), intent);
+
+        JSObject ret = new JSObject();
+        ret.put("started", true);
+        ret.put("state", snapshotToJS(TympUpdateDownloadService.getCurrentSnapshot()));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void getDownloadStatus(PluginCall call) {
+        TympUpdateDownloadService.DownloadSnapshot snap = TympUpdateDownloadService.getCurrentSnapshot();
+        call.resolve(snapshotToJS(snap));
+    }
+
+    @PluginMethod
+    public void applyReadyWebBundle(PluginCall call) {
+        TympUpdateDownloadService.DownloadSnapshot snap = TympUpdateDownloadService.getCurrentSnapshot();
+        if (!"web-ota".equals(snap.readyKind) || snap.stagedWebPath.isEmpty()) {
+            call.reject("ERR_NO_WEB_OTA: 没有待应用的前端热更新包");
+            return;
+        }
+        File targetDir = new File(snap.stagedWebPath);
+        File indexHtml = new File(targetDir, "index.html");
+        if (!indexHtml.isFile()) {
+            call.reject("ERR_NO_WEB_OTA: 暂存的前端热更新文件已失效，请重新下载");
+            return;
+        }
+        File otaRoot = new File(getContext().getFilesDir(), "web_ota");
+        WebOtaManager.markPendingOta(getContext(), snap.version, targetDir, snap.stagedNativeCode);
+        WebOtaManager.cleanupOldOtaDirs(otaRoot, targetDir);
+        TympUpdateDownloadService.clearStagedReadyState();
+
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        ret.put("version", snap.version);
+        ret.put("path", targetDir.getAbsolutePath());
+        call.resolve(ret);
+
+        if (getBridge() != null && getActivity() != null) {
+            final String pathToApply = targetDir.getAbsolutePath();
+            getActivity().runOnUiThread(() -> getBridge().setServerBasePath(pathToApply));
         }
     }
 
@@ -513,6 +708,7 @@ public class TympAppUpdaterPlugin extends Plugin {
     @PluginMethod
     public void cancelDownload(PluginCall call) {
         cancelRequested.set(true);
+        TympUpdateDownloadService.requestCancel(getContext());
         final HttpURLConnection c = activeDownloadConn;
         if (c != null) {
             metaExecutor.execute(() -> {
@@ -814,19 +1010,23 @@ public class TympAppUpdaterPlugin extends Plugin {
             || host.endsWith(".githubusercontent.com");
     }
 
-    private static boolean isAllowedDownloadUrl(String urlStr) {
+    static boolean isHttpsUrlPublic(String urlStr) {
+        return isHttpsUrl(urlStr);
+    }
+
+    static boolean isAllowedDownloadUrl(String urlStr) {
         // Official server (HTTPS or exact default IP release endpoint) plus Gitee/GitHub CDN redirects
         return isAllowedReleaseUrl(urlStr);
     }
 
-    private static String sanitizeFileToken(String raw) {
+    static String sanitizeFileToken(String raw) {
         if (raw == null || raw.isEmpty()) return "latest";
         String cleaned = raw.replaceAll("[^0-9A-Za-z._-]", "_");
         if (cleaned.length() > 40) cleaned = cleaned.substring(0, 40);
         return cleaned.isEmpty() ? "latest" : cleaned;
     }
 
-    private static String normalizeHexSha256(String raw) {
+    static String normalizeHexSha256(String raw) {
         if (raw == null) return "";
         String t = raw.trim().toLowerCase(Locale.ROOT);
         return t.matches("^[0-9a-f]{64}$") ? t : "";

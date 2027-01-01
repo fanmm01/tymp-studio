@@ -411,4 +411,95 @@ describe('appUpdater (Gitee primary + GitHub silent fallback)', () => {
     expect(res.windowsKind).toBe('installer');
     expect(res.windowsExpectedSha256).toBe(winSha);
   });
+
+  it('matches Android APK binary delta by installed SHA-256 & Web OTA delta by active version, and persists incremental/background prefs', async () => {
+    installMemoryLocalStorage();
+    const prefs0 = loadUpdatePrefs();
+    expect(prefs0.preferIncrementalUpdate).toBe(true);
+    expect(prefs0.allowBackgroundDownload).toBe(true);
+    const prefs1 = saveUpdatePrefs({ preferIncrementalUpdate: false, allowBackgroundDownload: false });
+    expect(prefs1.preferIncrementalUpdate).toBe(false);
+    expect(prefs1.allowBackgroundDownload).toBe(false);
+    expect(loadUpdatePrefs().preferIncrementalUpdate).toBe(false);
+    expect(loadUpdatePrefs().allowBackgroundDownload).toBe(false);
+
+    const baseApkSha = '1'.repeat(64);
+    const patchSha = '2'.repeat(64);
+    const targetApkSha = '3'.repeat(64);
+    const webFullSha = '4'.repeat(64);
+    const webDeltaSha = '5'.repeat(64);
+
+    const manifest = {
+      tag_name: 'v1.7.5',
+      name: 'Tymp Studio v1.7.5',
+      body: '- 增量更新与后台下载',
+      versionCode: 24,
+      assets: [
+        {
+          name: 'tymp-studio-1.7.5-release.apk',
+          browser_download_url: '/api/v1/releases/download/tymp-studio-1.7.5-release.apk',
+          size: 41_500_000,
+          sha256: targetApkSha,
+        },
+      ],
+      webBundle: {
+        version: '1.7.5',
+        url: '/api/v1/releases/download/tymp-studio-v1.7.5-web-ota.zip',
+        sha256: webFullSha,
+        size: 1_650_000,
+        minNativeVersionCode: 23,
+      },
+      apkDeltas: [
+        {
+          fromVersionCode: 23,
+          fromVersion: '1.7.4',
+          fromSha256: baseApkSha,
+          name: 'tymp-studio-1.7.4-to-1.7.5.apkdelta',
+          url: '/api/v1/releases/download/tymp-studio-1.7.4-to-1.7.5.apkdelta',
+          patchSha256: patchSha,
+          patchSize: 1_700_000,
+          targetSha256: targetApkSha,
+          targetSize: 41_500_000,
+        },
+      ],
+      webBundleDeltas: [
+        {
+          fromVersion: '1.7.4',
+          toVersion: '1.7.5',
+          name: 'tymp-studio-v1.7.4-to-1.7.5-web-ota-delta.zip',
+          url: '/api/v1/releases/download/tymp-studio-v1.7.4-to-1.7.5-web-ota-delta.zip',
+          sha256: webDeltaSha,
+          size: 380_000,
+          minNativeVersionCode: 23,
+        },
+      ],
+    };
+
+    // Exact match on installed base APK SHA-256 + version 1.7.4
+    const matched = await checkForAppUpdate({
+      policy: 'server-only',
+      currentVersion: '1.7.4',
+      currentVersionCode: 23,
+      installedApkSha256: baseApkSha,
+      serverBaseUrls: ['https://xingxu-fz.fun'],
+      fetchText: async () => ({ status: 200, text: JSON.stringify(manifest) }),
+    });
+    expect(matched.status).toBe('update-available');
+    expect(matched.apkDelta?.url).toBe('https://xingxu-fz.fun/api/v1/releases/download/tymp-studio-1.7.4-to-1.7.5.apkdelta');
+    expect(matched.apkDelta?.patchSize).toBe(1_700_000);
+    expect(matched.webBundleDelta?.url).toBe('https://xingxu-fz.fun/api/v1/releases/download/tymp-studio-v1.7.4-to-1.7.5-web-ota-delta.zip');
+    expect(matched.webBundleDelta?.size).toBe(380_000);
+
+    // Mismatched base APK SHA-256 must NOT return apkDelta (auto-falls back to full APK!)
+    const mismatched = await checkForAppUpdate({
+      policy: 'server-only',
+      currentVersion: '1.7.4',
+      currentVersionCode: 23,
+      installedApkSha256: 'f'.repeat(64),
+      serverBaseUrls: ['https://xingxu-fz.fun'],
+      fetchText: async () => ({ status: 200, text: JSON.stringify(manifest) }),
+    });
+    expect(mismatched.apkDelta).toBeNull();
+    expect(mismatched.apkUrl).toBe('https://xingxu-fz.fun/api/v1/releases/download/tymp-studio-1.7.5-release.apk');
+  });
 });

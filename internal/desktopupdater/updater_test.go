@@ -216,3 +216,70 @@ func TestDownloadVerifyMagicAndSHA256AndCancel(t *testing.T) {
 		t.Fatalf("expected ready progress phase, got: %v", phases)
 	}
 }
+
+func TestBackgroundDownloadRangeResumeAndReadyPersistence(t *testing.T) {
+	payload := append([]byte{'M', 'Z', 0x90, 0x00}, bytes.Repeat([]byte{0x5A}, 256*1024)...)
+	sum := sha256.Sum256(payload)
+	wantSha := hex.EncodeToString(sum[:])
+
+	var sawRange bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"v175-etag"`)
+		if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+			sawRange = true
+			http.ServeContent(w, r, "setup.exe", time.Now(), bytes.NewReader(payload))
+			return
+		}
+		http.ServeContent(w, r, "setup.exe", time.Now(), bytes.NewReader(payload))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	// Pre-seed half-downloaded .part + matching .part.meta to exercise HTTP Range resume!
+	half := len(payload) / 2
+	fileName := "tymp-studio-v1.7.5-windows-amd64-setup.exe"
+	if err := os.WriteFile(filepath.Join(dir, fileName+".part"), payload[:half], 0o600); err != nil {
+		t.Fatalf("seed .part: %v", err)
+	}
+	writePartMeta(filepath.Join(dir, fileName+".part.meta"), srv.URL+"/setup.exe", wantSha, `"v175-etag"`)
+
+	doneCh := make(chan ProgressEvent, 16)
+	mgr := New(dir, func(ev ProgressEvent) {
+		if ev.Phase == "ready" || ev.Phase == "error" {
+			doneCh <- ev
+		}
+	})
+	defer mgr.Close()
+	mgr.AllowTestHTTP = true
+
+	st, err := mgr.StartBackgroundDownload(DownloadRequest{
+		URL:            srv.URL + "/setup.exe",
+		Version:        "1.7.5",
+		FileName:       fileName,
+		ExpectedSHA256: wantSha,
+	})
+	if err != nil || !st.Downloading {
+		t.Fatalf("StartBackgroundDownload failed: st=%+v err=%v", st, err)
+	}
+
+	select {
+	case ev := <-doneCh:
+		if ev.Phase != "ready" || !ev.Resumed {
+			t.Fatalf("expected resumed ready event, got %+v", ev)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for background download")
+	}
+
+	if !sawRange {
+		t.Fatal("expected HTTP Range header during resume")
+	}
+
+	// Verify ready.json survives creating a brand-new Manager (app restart simulation)
+	mgr2 := New(dir, nil)
+	defer mgr2.Close()
+	st2 := mgr2.Status()
+	if st2.ReadyFile == nil || st2.ReadyFile.FileName != fileName || st2.ReadyFile.Version != "1.7.5" || !st2.ReadyFile.SHA256Verified {
+		t.Fatalf("expected persisted ready file restored across restart, got: %+v", st2.ReadyFile)
+	}
+}

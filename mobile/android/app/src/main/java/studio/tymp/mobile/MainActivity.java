@@ -1,5 +1,6 @@
 package studio.tymp.mobile;
 
+import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.res.Configuration;
 import android.os.Bundle;
@@ -60,6 +61,20 @@ public class MainActivity extends BridgeActivity {
         // HTTP by Android's <base-config cleartextTrafficPermitted="false">.
         if (webView != null) {
             webView.getSettings().setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        }
+        handleUpdateNotificationIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        handleUpdateNotificationIntent(intent);
+    }
+
+    private void handleUpdateNotificationIntent(Intent intent) {
+        if (intent != null && intent.getBooleanExtra(TympUpdateDownloadService.EXTRA_OPEN_UPDATE_MODAL, false)) {
+            intent.removeExtra(TympUpdateDownloadService.EXTRA_OPEN_UPDATE_MODAL);
+            TympAppUpdaterPlugin.notifyOpenUpdateModalRequested();
         }
     }
 

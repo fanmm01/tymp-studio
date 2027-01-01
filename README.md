@@ -428,6 +428,16 @@ Linux / macOS 用户可直接使用根目录 [`Makefile`](Makefile)：`make all`
 
 ## 版本更新日志（Changelog）
 
+### v1.7.5（2027-01-01）
+
+- **新增手机端双层增量更新（APK 二进制差分 + Web OTA 文件级差量）**：
+  - **APK 差分补丁（`TYMPDLT1` / `.apkdelta`）**：新增零依赖纯 Java 流式合成器 [`TympDeltaPatcher.java`](mobile/android/app/src/main/java/studio/tymp/mobile/TympDeltaPatcher.java) 与自校验生成工具 [`scripts/build_incremental_patches.py`](scripts/build_incremental_patches.py)，直接基于本机已装 `base.apk`（`sourceDir`）完成基线 SHA-256 核验、低内存流式合成及目标 APK 逐字节 SHA-256 验真（100% 完整保留 APK V2 签名），将 ~40 MB 全量安装包压缩至 ~1.5–2 MB（省流最高 95%+）；若基线不匹配或校验异常则自动无感回退全量下载。
+  - **前端热更新文件级差量（`web-ota-delta.zip`）**：扩展 [`WebOtaManager.java`](mobile/android/app/src/main/java/studio/tymp/mobile/WebOtaManager.java)，仅拉取变动/新增文件与 `delta-manifest.json`，复用本地未改动资源并逐文件核验 SHA-256，保留双次启动失败自动回滚看门狗与全量回退机制；服务端 `/api/v1/releases/latest` 同步支持 `apkDeltas` 与 `webBundleDeltas` 清单及 `.apkdelta` 分发。
+- **新增手机端与电脑端真后台下载与断点续传**：
+  - **Android 前台服务后台下载**：新增 [`TympUpdateDownloadService.java`](mobile/android/app/src/main/java/studio/tymp/mobile/TympUpdateDownloadService.java)（`foregroundServiceType="dataSync"` + 限时 `WakeLock` + 系统通知栏实时进度/取消按钮/下载完成点击通知直达安装，兼容 Android 10–16 后台弹窗限制），关闭更新弹窗、切换应用或息屏均不中断下载；Android `versionCode` 升级至 `24`。
+  - **Windows 电脑端独立后台下载与断点续传**：[`internal/desktopupdater`](internal/desktopupdater/updater.go) 新增独立生命周期后台协程（`POST /api/v1/desktop/update/download-start`）、HTTP `Range`/`If-Range` `.part` 断点续传与 `ready.json` 跨重启持久化。
+  - **全新非阻塞更新交互**：下载状态上提至全局 Store，弹窗解除下载锁定并支持一键「转入后台下载」；桌面端与移动端顶栏实时展示后台下载进度胶囊与就绪徽标，且下载完成时不打断未保存乐谱编辑。
+
 ### v1.7.4（2026-12-31）
 
 - **全新设计 Windows 电脑版专属桌面图标与安装向导视觉**：

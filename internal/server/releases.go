@@ -34,18 +34,42 @@ type hostedWebBundle struct {
 	MinNativeVersionCode int    `json:"minNativeVersionCode,omitempty"`
 }
 
+type hostedApkDelta struct {
+	FromVersionCode int    `json:"fromVersionCode"`
+	FromVersion     string `json:"fromVersion,omitempty"`
+	FromSHA256      string `json:"fromSha256"`
+	Name            string `json:"name,omitempty"`
+	URL             string `json:"url"`
+	PatchSHA256     string `json:"patchSha256"`
+	PatchSize       int64  `json:"patchSize,omitempty"`
+	TargetSHA256    string `json:"targetSha256"`
+	TargetSize      int64  `json:"targetSize,omitempty"`
+}
+
+type hostedWebBundleDelta struct {
+	FromVersion          string `json:"fromVersion"`
+	ToVersion            string `json:"toVersion,omitempty"`
+	Name                 string `json:"name,omitempty"`
+	URL                  string `json:"url"`
+	SHA256               string `json:"sha256"`
+	Size                 int64  `json:"size,omitempty"`
+	MinNativeVersionCode int    `json:"minNativeVersionCode,omitempty"`
+}
+
 type hostedReleaseManifest struct {
-	TagName     string               `json:"tag_name"`
-	Name        string               `json:"name,omitempty"`
-	Body        string               `json:"body,omitempty"`
-	HTMLURL     string               `json:"html_url,omitempty"`
-	PublishedAt string               `json:"published_at,omitempty"`
-	CreatedAt   string               `json:"created_at,omitempty"`
-	Prerelease  bool                 `json:"prerelease,omitempty"`
-	Draft       bool                 `json:"draft,omitempty"`
-	VersionCode int                  `json:"versionCode,omitempty"`
-	WebBundle   *hostedWebBundle     `json:"webBundle,omitempty"`
-	Assets      []hostedReleaseAsset `json:"assets"`
+	TagName         string                 `json:"tag_name"`
+	Name            string                 `json:"name,omitempty"`
+	Body            string                 `json:"body,omitempty"`
+	HTMLURL         string                 `json:"html_url,omitempty"`
+	PublishedAt     string                 `json:"published_at,omitempty"`
+	CreatedAt       string                 `json:"created_at,omitempty"`
+	Prerelease      bool                   `json:"prerelease,omitempty"`
+	Draft           bool                   `json:"draft,omitempty"`
+	VersionCode     int                    `json:"versionCode,omitempty"`
+	WebBundle       *hostedWebBundle       `json:"webBundle,omitempty"`
+	WebBundleDeltas []hostedWebBundleDelta `json:"webBundleDeltas,omitempty"`
+	ApkDeltas       []hostedApkDelta       `json:"apkDeltas,omitempty"`
+	Assets          []hostedReleaseAsset   `json:"assets"`
 }
 
 // SetReleasesDir configures an optional local directory hosting self-distributed
@@ -134,6 +158,7 @@ func isAllowedReleaseAssetFile(name string) bool {
 	}
 	allowedSuffixes := []string{
 		".apk",
+		".apkdelta",
 		".sha256",
 		".txt",
 		".zip",
@@ -283,6 +308,56 @@ func (s *HTTPServer) registerReleaseRoutes() {
 				}
 			}
 			manifest.WebBundle = &wb
+		}
+
+		if len(manifest.ApkDeltas) > 0 {
+			resolvedDeltas := make([]hostedApkDelta, 0, len(manifest.ApkDeltas))
+			for _, d := range manifest.ApkDeltas {
+				dName := strings.TrimSpace(d.Name)
+				dURL := strings.TrimSpace(d.URL)
+				if dURL == "" && dName != "" && isAllowedReleaseAssetFile(dName) {
+					dURL = "/api/v1/releases/download/" + url.PathEscape(dName)
+				}
+				if strings.HasPrefix(dURL, "/") && baseURL != "" {
+					dURL = baseURL + dURL
+				}
+				d.Name = dName
+				d.URL = dURL
+				if d.PatchSize <= 0 && dName != "" && isAllowedReleaseAssetFile(dName) {
+					if p, serr := resolveSafeReleaseFile(s.releasesDir, dName); serr == nil {
+						if st, sterr := os.Stat(p); sterr == nil {
+							d.PatchSize = st.Size()
+						}
+					}
+				}
+				resolvedDeltas = append(resolvedDeltas, d)
+			}
+			manifest.ApkDeltas = resolvedDeltas
+		}
+
+		if len(manifest.WebBundleDeltas) > 0 {
+			resolvedWDs := make([]hostedWebBundleDelta, 0, len(manifest.WebBundleDeltas))
+			for _, d := range manifest.WebBundleDeltas {
+				dName := strings.TrimSpace(d.Name)
+				dURL := strings.TrimSpace(d.URL)
+				if dURL == "" && dName != "" && isAllowedReleaseAssetFile(dName) {
+					dURL = "/api/v1/releases/download/" + url.PathEscape(dName)
+				}
+				if strings.HasPrefix(dURL, "/") && baseURL != "" {
+					dURL = baseURL + dURL
+				}
+				d.Name = dName
+				d.URL = dURL
+				if d.Size <= 0 && dName != "" && isAllowedReleaseAssetFile(dName) {
+					if p, serr := resolveSafeReleaseFile(s.releasesDir, dName); serr == nil {
+						if st, sterr := os.Stat(p); sterr == nil {
+							d.Size = st.Size()
+						}
+					}
+				}
+				resolvedWDs = append(resolvedWDs, d)
+			}
+			manifest.WebBundleDeltas = resolvedWDs
 		}
 
 		if r.Method == http.MethodHead {

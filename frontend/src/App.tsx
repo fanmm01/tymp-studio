@@ -49,9 +49,16 @@ import {
   registerOpenWithHandler,
   subscribeCapacitorAppStateChange,
   subscribeCapacitorBackButton,
+  subscribeNativeOpenUpdateModal,
+  subscribeNativeUpdateDownloadState,
   subscribeNetworkStatus,
   syncNativeStatusBar,
 } from './platform/mobileBridge';
+import {
+  desktopGetUpdateStatus,
+  isDesktopUpdateSupported,
+  subscribeDesktopUpdateProgress,
+} from './platform/desktopUpdaterBridge';
 import { CrashRecoveryPanel } from './components/CrashRecoveryPanel';
 import { inspectSvpBytes, type SvpImportOptions, type SvpInspectResult } from './import/svpToTymp';
 import { shouldAutoCheckNow } from './platform/appUpdater';
@@ -290,6 +297,118 @@ const StudioInner: React.FC = () => {
       void useStudioStore.getState().checkAppUpdate({ manual: false, openModalOnUpdate: true });
     }, 2500);
     return () => window.clearTimeout(timer);
+  }, [booted]);
+
+  // Global background update download listener (Desktop Go + Android Foreground Service)
+  // Keeps progress alive across AppUpdateModal close/reopen and notifies user upon completion.
+  useEffect(() => {
+    if (!booted) return;
+    const isDesktop = isDesktopUpdateSupported();
+    const isAndroid = isCapacitorNative() && getPlatformKind() === 'android';
+    if (!isDesktop && !isAndroid) return;
+
+    void useStudioStore.getState().syncAppUpdateDownloadStatus();
+    const cleanups: Array<() => void> = [];
+
+    if (isDesktop) {
+      cleanups.push(
+        subscribeDesktopUpdateProgress((ev) => {
+          const st = useStudioStore.getState();
+          const prevActive = st.appUpdateDownload.active;
+          if (ev.phase === 'connecting' || ev.phase === 'downloading' || ev.phase === 'verifying') {
+            st.setAppUpdateDownload({
+              active: true,
+              platform: 'desktop',
+              mode: 'desktop',
+              phase: ev.phase,
+              downloaded: ev.downloaded,
+              total: ev.total,
+              percent: ev.percent,
+              fileName: ev.fileName || st.appUpdateDownload.fileName,
+              version: ev.version || st.appUpdateDownload.version,
+              resumed: Boolean(ev.resumed),
+              error: '',
+            });
+          } else if (ev.phase === 'ready') {
+            void desktopGetUpdateStatus().then((snap) => {
+              const cur = useStudioStore.getState();
+              const rf = snap?.readyFile ?? null;
+              cur.setAppUpdateDownload({
+                active: false,
+                platform: 'desktop',
+                mode: 'desktop',
+                phase: 'ready',
+                downloaded: ev.downloaded,
+                total: ev.total,
+                percent: 100,
+                fileName: rf?.fileName || ev.fileName || cur.appUpdateDownload.fileName,
+                version: rf?.version || ev.version || cur.appUpdateDownload.version,
+                bytes: rf?.bytes ?? ev.downloaded,
+                sha256: rf?.sha256 ?? '',
+                sha256Verified: Boolean(rf?.sha256Verified),
+                readyKind: rf?.kind ?? 'installer',
+                readyDesktopFile: rf,
+                error: '',
+              });
+              if (prevActive && cur.modal !== 'app-update') {
+                const verLabel = rf?.version || ev.version || cur.appUpdateResult?.latestVersion || '';
+                cur.showToast(
+                  `v${verLabel} 安装包已在后台下载并校验完成，点击顶栏更新按钮即可安装`,
+                  'success'
+                );
+              }
+            });
+          } else if (ev.phase === 'error') {
+            st.setAppUpdateDownload({
+              active: false,
+              phase: 'error',
+              error: ev.error || '后台下载失败',
+            });
+            if (prevActive && st.modal !== 'app-update') {
+              st.showToast('后台下载更新失败，请点击顶栏更新按钮查看详情', 'warn');
+            }
+          } else if (ev.phase === 'cancelled') {
+            st.setAppUpdateDownload({ active: false, phase: 'cancelled', error: '' });
+          }
+        })
+      );
+    }
+
+    if (isAndroid) {
+      cleanups.push(
+        subscribeNativeUpdateDownloadState((snap) => {
+          const st = useStudioStore.getState();
+          const prevActive = st.appUpdateDownload.active;
+          st.applyNativeDownloadSnapshot(snap);
+          if (prevActive && !snap.active && (snap.phase === 'ready' || snap.phase === 'need_permission')) {
+            if (st.modal !== 'app-update') {
+              const ver = snap.version || st.appUpdateResult?.latestVersion || '';
+              const label = snap.readyKind === 'web-ota' ? '前端热更新' : '安装包';
+              st.showToast(`v${ver} ${label}已在后台准备就绪，点击顶栏即可应用`, 'success');
+            }
+          } else if (prevActive && !snap.active && snap.phase === 'error' && st.modal !== 'app-update') {
+            st.showToast('后台更新下载失败，请点击顶栏更新按钮查看详情', 'warn');
+          }
+        })
+      );
+      cleanups.push(
+        subscribeNativeOpenUpdateModal(() => {
+          void useStudioStore.getState().syncAppUpdateDownloadStatus();
+          useStudioStore.getState().setModal('app-update');
+        })
+      );
+      cleanups.push(
+        subscribeCapacitorAppStateChange((state) => {
+          if (state.isActive) {
+            void useStudioStore.getState().syncAppUpdateDownloadStatus();
+          }
+        })
+      );
+    }
+
+    return () => {
+      cleanups.forEach((fn) => fn());
+    };
   }, [booted]);
   const playing = useStudioStore((s) => s.playing);
   const tempoScale = useStudioStore((s) => s.tempoScale);

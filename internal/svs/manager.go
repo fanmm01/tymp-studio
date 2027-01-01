@@ -818,7 +818,7 @@ func downloadZipOnce(
 	if err != nil {
 		return 0, 0, err
 	}
-	req.Header.Set("User-Agent", "TympStudio-SVS/1.7.4")
+	req.Header.Set("User-Agent", "TympStudio-SVS/1.7.5")
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, 0, err

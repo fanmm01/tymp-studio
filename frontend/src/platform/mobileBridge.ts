@@ -91,6 +91,9 @@ interface CapWindow extends Window {
           versionCode: number;
           canRequestPackageInstalls: boolean;
           sdkInt: number;
+          installedApkSha256?: string;
+          installedApkSize?: number;
+          notificationsGranted?: boolean;
         }>;
         fetchText: (opts: { url: string }) => Promise<{
           status: number;
@@ -109,6 +112,21 @@ interface CapWindow extends Window {
           sha256Verified: boolean;
           fileName: string;
         }>;
+        startBackgroundDownload?: (opts: {
+          mode: NativeUpdateDownloadMode;
+          version: string;
+          url: string;
+          expectedSha256?: string;
+          targetSha256?: string;
+          fallbackUrl?: string;
+          fallbackSha256?: string;
+          fullSize?: number;
+          patchSize?: number;
+          minNativeVersionCode?: number;
+          autoLaunchOnReady?: boolean;
+        }) => Promise<{ started: boolean; state: NativeUpdateDownloadState }>;
+        getDownloadStatus?: () => Promise<NativeUpdateDownloadState>;
+        applyReadyWebBundle?: () => Promise<{ ok: boolean; version: string; path: string }>;
         cancelDownload: () => Promise<{ cancelled: boolean }>;
         openInstallPermissionSettings: () => Promise<{ opened: boolean }>;
         installDownloadedApk: (opts?: { fileName?: string }) => Promise<{
@@ -131,8 +149,8 @@ interface CapWindow extends Window {
           minNativeVersionCode?: number;
         }) => Promise<{ ok: boolean; version: string; files: number; sha256: string; path: string }>;
         addListener?: (
-          ev: 'downloadProgress',
-          cb: (ev: ApkDownloadProgress) => void
+          ev: 'downloadProgress' | 'downloadState' | 'openUpdateModal',
+          cb: (ev: any) => void
         ) => CapListenerResult;
       };
       TympSvs?: {
@@ -503,13 +521,39 @@ export interface NativeAppInfo {
   versionCode: number;
   canRequestPackageInstalls: boolean;
   sdkInt: number;
+  installedApkSha256?: string;
+  installedApkSize?: number;
+  notificationsGranted?: boolean;
 }
 
+export type NativeUpdateDownloadMode = 'apk-delta' | 'apk-full' | 'web-delta' | 'web-full';
+
 export interface ApkDownloadProgress {
-  phase: 'connecting' | 'downloading' | 'verifying' | 'need_permission' | 'ready' | 'error';
+  phase: 'idle' | 'connecting' | 'downloading' | 'patching' | 'verifying' | 'need_permission' | 'ready' | 'error' | 'cancelled';
   downloaded: number;
   total: number;
   percent: number;
+}
+
+export interface NativeUpdateDownloadState {
+  active: boolean;
+  mode: NativeUpdateDownloadMode | '';
+  phase: ApkDownloadProgress['phase'];
+  downloaded: number;
+  total: number;
+  percent: number;
+  version: string;
+  fileName: string;
+  sha256: string;
+  sha256Verified: boolean;
+  bytes: number;
+  bytesSaved: number;
+  readyKind: 'apk' | 'web-ota' | '';
+  stagedWebPath: string;
+  usedFallbackFull: boolean;
+  fallbackNote: string;
+  autoLaunchOnReady: boolean;
+  error: string;
 }
 
 export interface ApkInstallResult {
@@ -522,6 +566,10 @@ export interface ApkInstallResult {
 
 export function hasNativeApkUpdater(): boolean {
   return Boolean(isCapacitorNative() && getCap()?.Plugins?.TympAppUpdater?.downloadAndInstallApk);
+}
+
+export function hasNativeBackgroundUpdater(): boolean {
+  return Boolean(isCapacitorNative() && getCap()?.Plugins?.TympAppUpdater?.startBackgroundDownload);
 }
 
 export function hasNativeWebOtaUpdater(): boolean {
@@ -599,6 +647,52 @@ export async function nativeFetchReleaseText(url: string): Promise<{
 
 export function subscribeApkDownloadProgress(cb: (ev: ApkDownloadProgress) => void): () => void {
   return attachCapListener<ApkDownloadProgress>(getCap()?.Plugins?.TympAppUpdater, 'downloadProgress', cb);
+}
+
+export function subscribeNativeUpdateDownloadState(cb: (st: NativeUpdateDownloadState) => void): () => void {
+  return attachCapListener<NativeUpdateDownloadState>(getCap()?.Plugins?.TympAppUpdater, 'downloadState', cb);
+}
+
+export function subscribeNativeOpenUpdateModal(cb: () => void): () => void {
+  return attachCapListener<unknown>(getCap()?.Plugins?.TympAppUpdater, 'openUpdateModal', () => cb());
+}
+
+export async function nativeStartBackgroundUpdateDownload(opts: {
+  mode: NativeUpdateDownloadMode;
+  version: string;
+  url: string;
+  expectedSha256?: string;
+  targetSha256?: string;
+  fallbackUrl?: string;
+  fallbackSha256?: string;
+  fullSize?: number;
+  patchSize?: number;
+  minNativeVersionCode?: number;
+  autoLaunchOnReady?: boolean;
+}): Promise<{ started: boolean; state: NativeUpdateDownloadState }> {
+  const updater = getCap()?.Plugins?.TympAppUpdater;
+  if (!isCapacitorNative() || !updater?.startBackgroundDownload) {
+    throw new Error('当前客户端版本暂不支持原生后台下载服务，请升级至最新版本');
+  }
+  return await updater.startBackgroundDownload(opts);
+}
+
+export async function nativeGetUpdateDownloadStatus(): Promise<NativeUpdateDownloadState | null> {
+  const updater = getCap()?.Plugins?.TympAppUpdater;
+  if (!isCapacitorNative() || !updater?.getDownloadStatus) return null;
+  try {
+    return await updater.getDownloadStatus();
+  } catch {
+    return null;
+  }
+}
+
+export async function nativeApplyReadyWebBundle(): Promise<{ ok: boolean; version: string; path: string }> {
+  const updater = getCap()?.Plugins?.TympAppUpdater;
+  if (!isCapacitorNative() || !updater?.applyReadyWebBundle) {
+    throw new Error('当前客户端不支持应用已暂存的前端热更新');
+  }
+  return await updater.applyReadyWebBundle();
 }
 
 export async function nativeDownloadAndInstallApk(opts: {

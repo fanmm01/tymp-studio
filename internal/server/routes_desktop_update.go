@@ -62,6 +62,24 @@ func (s *HTTPServer) registerDesktopUpdateRoutes() {
 		writeJSON(w, http.StatusOK, res)
 	})
 
+	s.mux.HandleFunc("/api/v1/desktop/update/download-start", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		var req desktopupdater.DownloadRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		st, err := s.svc.DesktopUpdater.StartBackgroundDownload(req)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, st)
+	})
+
 	s.mux.HandleFunc("/api/v1/desktop/update/cancel", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed)
